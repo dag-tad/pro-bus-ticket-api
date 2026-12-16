@@ -1,0 +1,701 @@
+/**
+ * Integration and concurrency tests for trip-scoped seat inventory
+ * (TRIP_SEAT_INVENTORY_REMEDIATION_PLAN.md §10). They need a real, disposable
+ * PostgreSQL: row locks, SKIP LOCKED and conditional updates cannot be
+ * reproduced with an in-memory database.
+ *
+ *   npm run test:db:up
+ *   TEST_DB_URL=postgres://bticket_test:bticket_test@127.0.0.1:55442/bticket_test npm run test:integration
+ *   npm run test:db:down
+ *
+ * The schema is DROPPED and recreated at the start of the run. A guard refuses
+ * any database that is not on this machine or that equals DB_URL.
+ */
+import { randomUUID } from 'crypto';
+import { ConflictException } from '@nestjs/common';
+import { DataSource, EntityManager } from 'typeorm';
+import { BookingService } from 'src/booking/booking.service';
+import { SeatInventoryService } from 'src/booking/seat-inventory.service';
+import { CreateBookingDTO } from 'src/dto/create-booking.dto';
+import { BookingStatus } from 'src/enums/booking-status.enum';
+import { TripSeatStatus } from 'src/enums/trip-seat-status.enum';
+import { REGION } from 'src/enums/region.enum';
+import { BookingPassenger } from 'src/entity/booking-passenger.entity';
+import { Booking } from 'src/entity/booking.entity';
+import { BusModel } from 'src/entity/bus-model.entity';
+import { BusModel_Company } from 'src/entity/bus-model_company.entity';
+import { Bus } from 'src/entity/bus.entity';
+import { CancellationPolicyTier } from 'src/entity/cancellation-policy-tiers.entity';
+import { CancellationPolicy } from 'src/entity/cancellation-policy.entity';
+import { City } from 'src/entity/cities.entity';
+import { CompanyRating } from 'src/entity/company-rating.entity';
+import { CompanySubscription } from 'src/entity/company-subscription.entity';
+import { CompanyDocument } from 'src/entity/document.entity';
+import { DriverBus } from 'src/entity/driver-bus.entity';
+import { Driver } from 'src/entity/driver.entity';
+import { Passenger } from 'src/entity/passenger.entity';
+import { Payment } from 'src/entity/payment.entity';
+import { CompanyPayout } from 'src/entity/payout.entity';
+import { Refund } from 'src/entity/refund.entity';
+import { Route } from 'src/entity/route.entity';
+import { Terminal } from 'src/entity/terminal.entity';
+import { TransportCompany } from 'src/entity/transport-company.entity';
+import { TripSeat } from 'src/entity/trip-seat.entity';
+import { Trip } from 'src/entity/trip.entity';
+import { User } from 'src/entity/user.entity';
+
+const mockedPost = jest.fn();
+const mockedSendSMS = jest.fn((...args: unknown[]) => {
+  void args;
+  return Promise.resolve();
+});
+
+// Factories reference the mocks lazily (at call time), so hoisting is safe.
+jest.mock('axios', () => ({
+  __esModule: true,
+  default: { post: (...args: unknown[]) => mockedPost(...args) as unknown },
+}));
+jest.mock('src/util/send-message', () => ({
+  sendSMS: (...args: unknown[]) => mockedSendSMS(...args),
+}));
+
+function testDatabaseUrl(): string {
+  const url = process.env.TEST_DB_URL;
+  if (!url) {
+    throw new Error('TEST_DB_URL is not set. See the header of this file.');
+  }
+  if (process.env.DB_URL && url === process.env.DB_URL) {
+    throw new Error('TEST_DB_URL must not equal DB_URL.');
+  }
+  const host = new URL(url).hostname;
+  if (host !== 'localhost' && host !== '127.0.0.1') {
+    throw new Error(
+      `Refusing to run against non-local database host "${host}".`,
+    );
+  }
+  return url;
+}
+
+let ds: DataSource;
+let seatInventory: SeatInventoryService;
+let service: BookingService;
+let orderCounter = 0;
+let cityA: string;
+let cityB: string;
+
+beforeAll(async () => {
+  ds = new DataSource({
+    type: 'postgres',
+    url: testDatabaseUrl(),
+    entities: [
+      Booking,
+      BookingPassenger,
+      BusModel,
+      BusModel_Company,
+      Bus,
+      CancellationPolicyTier,
+      CancellationPolicy,
+      City,
+      CompanyRating,
+      CompanySubscription,
+      CompanyDocument,
+      DriverBus,
+      Driver,
+      Passenger,
+      Payment,
+      CompanyPayout,
+      Refund,
+      Route,
+      Terminal,
+      TransportCompany,
+      TripSeat,
+      Trip,
+      User,
+    ],
+    dropSchema: true,
+    synchronize: true,
+    extra: { max: 30 },
+  });
+  await ds.initialize();
+
+  // Trips reference buses, routes, drivers, terminals and companies, which
+  // these tests do not exercise. In this throwaway database only, drop those
+  // foreign keys (cities stay). Every constraint on bookings, booking
+  // passengers and trip seats is kept.
+  await ds.query(`
+    DO $$
+    DECLARE r record;
+    BEGIN
+      FOR r IN
+        SELECT c.conname
+        FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
+        JOIN pg_class f ON f.oid = c.confrelid
+        WHERE c.contype = 'f' AND t.relname = 'trips' AND f.relname <> 'cities'
+      LOOP
+        EXECUTE format('ALTER TABLE trips DROP CONSTRAINT %I', r.conname);
+      END LOOP;
+    END $$;
+  `);
+
+  seatInventory = new SeatInventoryService();
+  service = new BookingService(
+    ds.getRepository(Trip),
+    ds.getRepository(BookingPassenger),
+    ds.getRepository(Booking),
+    ds.getRepository(CancellationPolicy),
+    ds,
+    seatInventory,
+  );
+});
+
+afterAll(async () => {
+  await ds?.destroy();
+});
+
+beforeEach(async () => {
+  const tables = ds.entityMetadatas.map((m) => `"${m.tableName}"`).join(', ');
+  await ds.query(`TRUNCATE ${tables} RESTART IDENTITY CASCADE`);
+
+  const [a, b] = await ds.getRepository(City).save([
+    { region: REGION.ADDIS_ABABA, cityName: 'Origin' },
+    { region: REGION.OROMIA, cityName: 'Destination' },
+  ]);
+  cityA = a.id;
+  cityB = b.id;
+
+  jest.clearAllMocks();
+  mockedPost.mockImplementation(() =>
+    Promise.resolve({
+      data: { data: { order_id: `ORD-${++orderCounter}` } },
+    }),
+  );
+});
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+const SEATS = ['10', '11', '12', '13', '3', '4'];
+
+/** A trip with its seats. Bus, route, driver, terminals and company are not seeded (see beforeAll). */
+async function createTrip(seatNumbers: string[] = SEATS): Promise<string> {
+  const id = randomUUID();
+  await ds.transaction(async (m) => {
+    await m.insert(Trip, {
+      id,
+      originCityId: cityA,
+      destinationCityId: cityB,
+      originTerminalId: randomUUID(),
+      destinationTerminalId: randomUUID(),
+      departureTime: new Date(Date.now() + 24 * 3600 * 1000),
+      arrivalTime: new Date(Date.now() + 30 * 3600 * 1000),
+      baseFare: 100,
+      currentFare: 100,
+      totalSeats: seatNumbers.length,
+      availableSeats: seatNumbers.length,
+      bookedSeats: 0,
+      routeId: randomUUID(),
+      driverId: randomUUID(),
+      busId: randomUUID(),
+      companyId: randomUUID(),
+    });
+    await m.insert(
+      TripSeat,
+      seatNumbers.map((seatNumber) => ({ tripId: id, seatNumber })),
+    );
+  });
+  return id;
+}
+
+/** Books seats on a trip through the real service; returns the StarPay order id. */
+async function book(tripId: string, seatNumbers: string[]): Promise<string> {
+  const result = await service.createBooking({
+    tripId,
+    contactPersonName: 'Contact',
+    contactPersonPhone: '0900000000',
+    passengers: seatNumbers.map((seatNumber) => ({
+      fullName: `Passenger ${seatNumber}`,
+      phone: '0900000000',
+      seatNumber,
+      idNumber: '',
+    })),
+  } as CreateBookingDTO);
+  return String(result.data?.order_id);
+}
+
+function bookingByOrder(orderNumber: string) {
+  return ds.getRepository(Booking).findOneByOrFail({ orderNumber });
+}
+
+async function seatsOf(tripId: string) {
+  const seats = await ds.getRepository(TripSeat).findBy({ tripId });
+  return Object.fromEntries(
+    seats.map((s) => [
+      s.seatNumber,
+      { status: s.status, bookingId: s.bookingId },
+    ]),
+  );
+}
+
+function tripRow(tripId: string) {
+  return ds.getRepository(Trip).findOneByOrFail({ id: tripId });
+}
+
+async function expire(orderNumber: string) {
+  await ds.query(
+    `UPDATE bookings SET "expiresAt" = NOW() - interval '1 minute' WHERE "orderNumber" = $1`,
+    [orderNumber],
+  );
+}
+
+/** Counters must equal the seat rows (plan I9). */
+async function expectCountersMatchRows(tripId: string) {
+  const trip = await tripRow(tripId);
+  const seats = await ds.getRepository(TripSeat).findBy({ tripId });
+  expect(trip.availableSeats).toBe(
+    seats.filter((s) => s.status === TripSeatStatus.AVAILABLE).length,
+  );
+  expect(trip.bookedSeats).toBe(
+    seats.filter((s) => s.status === TripSeatStatus.BOOKED).length,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// integration
+// ---------------------------------------------------------------------------
+
+describe('trip-scoped seat inventory (integration)', () => {
+  it('I1: paying for seat 12 on Trip A leaves seat 12 on Trip B untouched', async () => {
+    const tripA = await createTrip();
+    const tripB = await createTrip();
+    const tripC = await createTrip();
+    const orderA = await book(tripA, ['12']);
+    const orderB = await book(tripB, ['12']);
+    const bookingB = await bookingByOrder(orderB);
+
+    const res = await service.starpayCallback({
+      billRefNo: orderA,
+      status: 'PAID',
+    });
+
+    expect(res.outcome).toBe('confirmed');
+    expect((await seatsOf(tripA))['12'].status).toBe(TripSeatStatus.BOOKED);
+    expect((await seatsOf(tripB))['12']).toEqual({
+      status: TripSeatStatus.HELD,
+      bookingId: bookingB.id,
+    });
+    expect((await seatsOf(tripC))['12'].status).toBe(TripSeatStatus.AVAILABLE);
+    expect((await bookingByOrder(orderA)).status).toBe(BookingStatus.CONFIRMED);
+    await expectCountersMatchRows(tripA);
+    await expectCountersMatchRows(tripB);
+    await expectCountersMatchRows(tripC);
+  });
+
+  it('I2: a multi-seat booking changes exactly its own seats on its own trip', async () => {
+    const tripA = await createTrip();
+    const tripB = await createTrip();
+    const order = await book(tripA, ['10', '11', '12']);
+
+    await service.starpayCallback({ billRefNo: order, status: 'PAID' });
+
+    const a = await seatsOf(tripA);
+    expect(['10', '11', '12'].map((n) => a[n].status)).toEqual([
+      TripSeatStatus.BOOKED,
+      TripSeatStatus.BOOKED,
+      TripSeatStatus.BOOKED,
+    ]);
+    expect(a['13'].status).toBe(TripSeatStatus.AVAILABLE);
+    expect(
+      Object.values(await seatsOf(tripB)).every(
+        (s) => s.status === TripSeatStatus.AVAILABLE,
+      ),
+    ).toBe(true);
+    await expectCountersMatchRows(tripA);
+  });
+
+  it("I3: a booking whose passenger points at another trip's seat is not confirmed", async () => {
+    const tripA = await createTrip();
+    const tripB = await createTrip();
+    const order = await book(tripA, ['12']);
+    const booking = await bookingByOrder(order);
+    const seatB12 = await ds.getRepository(TripSeat).findOneByOrFail({
+      tripId: tripB,
+      seatNumber: '12',
+    });
+    await ds
+      .getRepository(BookingPassenger)
+      .update({ bookingId: booking.id }, { tripSeatId: seatB12.id });
+
+    const res = await service.starpayCallback({
+      billRefNo: order,
+      status: 'PAID',
+    });
+
+    expect(res.outcome).toBe('review_required');
+    expect((await seatsOf(tripB))['12'].status).toBe(TripSeatStatus.AVAILABLE);
+    expect((await seatsOf(tripA))['12'].status).toBe(TripSeatStatus.HELD);
+    const after = await bookingByOrder(order);
+    expect(after.status).toBe(BookingStatus.PENDING);
+    expect(after.reviewRequired).toBe(true);
+  });
+
+  it('I4: a seat held by another booking cannot be allocated', async () => {
+    const tripA = await createTrip();
+    const orderX = await book(tripA, ['12']);
+    const orderY = await book(tripA, ['13']);
+    const bookingX = await bookingByOrder(orderX);
+    const bookingY = await bookingByOrder(orderY);
+    const seat12 = await ds.getRepository(TripSeat).findOneByOrFail({
+      tripId: tripA,
+      seatNumber: '12',
+    });
+    await ds
+      .getRepository(BookingPassenger)
+      .update(
+        { bookingId: bookingY.id },
+        { tripSeatId: seat12.id, seatNumber: '12' },
+      );
+
+    const res = await service.starpayCallback({
+      billRefNo: orderY,
+      status: 'PAID',
+    });
+
+    expect(res.outcome).toBe('review_required');
+    expect((await seatsOf(tripA))['12']).toEqual({
+      status: TripSeatStatus.HELD,
+      bookingId: bookingX.id,
+    });
+  });
+
+  it('I5: a duplicate PAID callback changes nothing and sends nothing', async () => {
+    const tripA = await createTrip();
+    const order = await book(tripA, ['10', '11']);
+
+    const first = await service.starpayCallback({
+      billRefNo: order,
+      status: 'PAID',
+    });
+    const smsAfterFirst = mockedSendSMS.mock.calls.length;
+    const second = await service.starpayCallback({
+      billRefNo: order,
+      status: 'PAID',
+    });
+
+    expect(first.outcome).toBe('confirmed');
+    expect(second.outcome).toBe('already_confirmed');
+    expect(mockedSendSMS.mock.calls.length).toBe(smsAfterFirst);
+    expect((await tripRow(tripA)).bookedSeats).toBe(2);
+    await expectCountersMatchRows(tripA);
+  });
+
+  it("I6: releasing BOOKED seats frees only that booking's seats on its trip", async () => {
+    const tripA = await createTrip();
+    const tripB = await createTrip();
+    const orderA = await book(tripA, ['12']);
+    const orderB = await book(tripB, ['12']);
+    await service.starpayCallback({ billRefNo: orderA, status: 'PAID' });
+    await service.starpayCallback({ billRefNo: orderB, status: 'PAID' });
+    const bookingA = await bookingByOrder(orderA);
+    const bpA = await ds
+      .getRepository(BookingPassenger)
+      .findBy({ bookingId: bookingA.id });
+
+    await ds.transaction((m: EntityManager) =>
+      seatInventory.releaseSeats(
+        m,
+        tripA,
+        bpA.map((bp) => bp.tripSeatId),
+        bookingA.id,
+        TripSeatStatus.BOOKED,
+        true,
+      ),
+    );
+
+    expect((await seatsOf(tripA))['12'].status).toBe(TripSeatStatus.AVAILABLE);
+    expect((await seatsOf(tripB))['12'].status).toBe(TripSeatStatus.BOOKED);
+    await expectCountersMatchRows(tripA);
+    await expectCountersMatchRows(tripB);
+  });
+
+  it("I7: expiry releases only the expired booking's seats and credits its own trip", async () => {
+    const tripA = await createTrip();
+    const tripB = await createTrip();
+    const orderA = await book(tripA, ['12']);
+    const orderB = await book(tripB, ['12']);
+    await expire(orderA);
+
+    // Viewing Trip B triggers expiry; the credit must go to Trip A.
+    await service.getTripDetail(tripB);
+
+    expect((await seatsOf(tripA))['12'].status).toBe(TripSeatStatus.AVAILABLE);
+    expect((await seatsOf(tripB))['12'].status).toBe(TripSeatStatus.HELD);
+    expect((await bookingByOrder(orderA)).status).toBe(BookingStatus.EXPIRED);
+    expect((await bookingByOrder(orderB)).status).toBe(BookingStatus.PENDING);
+    const bookingA = await bookingByOrder(orderA);
+    expect(
+      await ds
+        .getRepository(BookingPassenger)
+        .countBy({ bookingId: bookingA.id }),
+    ).toBe(1);
+    await expectCountersMatchRows(tripA);
+    await expectCountersMatchRows(tripB);
+  });
+
+  it('I8: a failure after the seat update leaves no partial inventory', async () => {
+    const tripA = await createTrip();
+    const order = await book(tripA, ['10', '11']);
+    const before = await tripRow(tripA);
+    // SeatInventoryService is stateless, so a separate instance performs the
+    // real update inside the same transaction (same EntityManager argument).
+    const realInventory = new SeatInventoryService();
+    const spy = jest
+      .spyOn(seatInventory, 'confirmSeats')
+      .mockImplementation(async (...args) => {
+        await realInventory.confirmSeats(...args);
+        throw new Error('simulated failure after seat update');
+      });
+
+    await expect(
+      service.starpayCallback({ billRefNo: order, status: 'PAID' }),
+    ).rejects.toThrow('simulated failure');
+    spy.mockRestore();
+
+    const seats = await seatsOf(tripA);
+    expect(seats['10'].status).toBe(TripSeatStatus.HELD);
+    expect(seats['11'].status).toBe(TripSeatStatus.HELD);
+    expect((await bookingByOrder(order)).status).toBe(BookingStatus.PENDING);
+    expect((await tripRow(tripA)).bookedSeats).toBe(before.bookedSeats);
+    expect(mockedSendSMS).not.toHaveBeenCalled();
+  });
+
+  it('I9: availability stays consistent through hold, confirm, fail and expire', async () => {
+    const tripA = await createTrip();
+    const o1 = await book(tripA, ['10']);
+    const o2 = await book(tripA, ['11']);
+    const o3 = await book(tripA, ['12', '13']);
+    await expectCountersMatchRows(tripA);
+    expect((await tripRow(tripA)).availableSeats).toBe(SEATS.length - 4);
+
+    await service.starpayCallback({ billRefNo: o1, status: 'PAID' });
+    await service.starpayCallback({ billRefNo: o2, status: 'FAILED' });
+    await expire(o3);
+    await service.releaseExpiredHolds();
+
+    await expectCountersMatchRows(tripA);
+    const detail = (await service.getTripDetail(tripA)) as {
+      tripSeats: Record<string, unknown>[];
+    };
+    expect(detail.tripSeats).toHaveLength(SEATS.length);
+    expect(Object.keys(detail.tripSeats[0]).sort()).toEqual([
+      'id',
+      'seatNumber',
+      'status',
+    ]);
+  });
+
+  it('I10: a FAILED callback releases the seats immediately and cancels the booking', async () => {
+    const tripA = await createTrip();
+    const order = await book(tripA, ['10']);
+
+    const res = await service.starpayCallback({
+      billRefNo: order,
+      status: 'FAILED',
+    });
+
+    expect(res.outcome).toBe('payment_failed');
+    expect((await seatsOf(tripA))['10']).toEqual({
+      status: TripSeatStatus.AVAILABLE,
+      bookingId: null,
+    });
+    const booking = await bookingByOrder(order);
+    expect(booking.status).toBe(BookingStatus.CANCELLED);
+    expect(booking.cancellationReason).toBe('Payment failed');
+    await expectCountersMatchRows(tripA);
+  });
+
+  it('I11: late payment on an expired booking whose seat was resold is flagged, not confirmed', async () => {
+    const tripA = await createTrip();
+    const orderA = await book(tripA, ['12']);
+    await expire(orderA);
+    await service.releaseExpiredHolds();
+    const orderB = await book(tripA, ['12']);
+    const bookingB = await bookingByOrder(orderB);
+
+    const res = await service.starpayCallback({
+      billRefNo: orderA,
+      status: 'PAID',
+    });
+
+    expect(res.outcome).toBe('review_required');
+    const bookingA = await bookingByOrder(orderA);
+    expect(bookingA.status).toBe(BookingStatus.EXPIRED);
+    expect(bookingA.reviewRequired).toBe(true);
+    expect((await seatsOf(tripA))['12']).toEqual({
+      status: TripSeatStatus.HELD,
+      bookingId: bookingB.id,
+    });
+  });
+
+  it('unknown order and unknown status are acknowledged, not errors', async () => {
+    const tripA = await createTrip();
+    const order = await book(tripA, ['10']);
+
+    await expect(
+      service.starpayCallback({ billRefNo: 'ORD-unknown', status: 'PAID' }),
+    ).resolves.toEqual({ received: true, outcome: 'unmatched' });
+    await expect(
+      service.starpayCallback({ billRefNo: order, status: 'REVERSED' }),
+    ).resolves.toEqual({ received: true, outcome: 'review_required' });
+    expect((await seatsOf(tripA))['10'].status).toBe(TripSeatStatus.HELD);
+  });
+
+  it('a StarPay failure releases the hold instead of leaving the seat blocked', async () => {
+    const tripA = await createTrip();
+    mockedPost.mockRejectedValueOnce(new Error('timeout'));
+
+    await expect(book(tripA, ['10'])).rejects.toThrow(
+      'Unable to initiate payment',
+    );
+
+    expect((await seatsOf(tripA))['10'].status).toBe(TripSeatStatus.AVAILABLE);
+    const bookings = await ds.getRepository(Booking).find();
+    expect(bookings).toHaveLength(1);
+    expect(bookings[0].status).toBe(BookingStatus.CANCELLED);
+    await expectCountersMatchRows(tripA);
+  });
+
+  it('a seat number that is not on the trip is rejected with 400', async () => {
+    const tripA = await createTrip(['1', '2']);
+    await expect(book(tripA, ['99'])).rejects.toThrow(
+      'does not exist on this trip',
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// concurrency
+// ---------------------------------------------------------------------------
+
+describe('trip-scoped seat inventory (concurrency)', () => {
+  it('C-1: 20 parallel holds of one seat → exactly one wins', async () => {
+    const tripA = await createTrip();
+
+    const results = await Promise.allSettled(
+      Array.from({ length: 20 }, () => book(tripA, ['12'])),
+    );
+
+    const ok = results.filter((r) => r.status === 'fulfilled');
+    const failed = results.filter(
+      (r): r is PromiseRejectedResult => r.status === 'rejected',
+    );
+    expect(ok).toHaveLength(1);
+    expect(failed.every((r) => r.reason instanceof ConflictException)).toBe(
+      true,
+    );
+    expect((await seatsOf(tripA))['12'].status).toBe(TripSeatStatus.HELD);
+    await expectCountersMatchRows(tripA);
+  });
+
+  it('C-2: overlapping seat sets in opposite order never deadlock', async () => {
+    for (let round = 0; round < 10; round++) {
+      const tripA = await createTrip();
+      const results = await Promise.allSettled([
+        book(tripA, ['3', '4']),
+        book(tripA, ['4', '3']),
+      ]);
+      const failed = results.filter(
+        (r): r is PromiseRejectedResult => r.status === 'rejected',
+      );
+      expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+      expect(failed.every((r) => r.reason instanceof ConflictException)).toBe(
+        true,
+      );
+    }
+  });
+
+  it('C-3: parallel duplicate PAID callbacks apply once', async () => {
+    const tripA = await createTrip();
+    const order = await book(tripA, ['10', '11']);
+
+    const results = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        service.starpayCallback({ billRefNo: order, status: 'PAID' }),
+      ),
+    );
+
+    const outcomes = results.map((r) => r.outcome).sort();
+    expect(outcomes.filter((o) => o === 'confirmed')).toHaveLength(1);
+    expect(outcomes.filter((o) => o === 'already_confirmed')).toHaveLength(4);
+    expect(mockedSendSMS).toHaveBeenCalledTimes(2); // one per passenger
+    expect((await tripRow(tripA)).bookedSeats).toBe(2);
+    await expectCountersMatchRows(tripA);
+  });
+
+  it('C-4: PAID callback racing expiry ends in one consistent state', async () => {
+    for (let round = 0; round < 10; round++) {
+      const tripA = await createTrip();
+      const order = await book(tripA, ['10']);
+      await expire(order);
+
+      await Promise.all([
+        service.starpayCallback({ billRefNo: order, status: 'PAID' }),
+        service.releaseExpiredHolds(),
+      ]);
+
+      const booking = await bookingByOrder(order);
+      const seat = (await seatsOf(tripA))['10'];
+      if (booking.status === BookingStatus.CONFIRMED) {
+        expect(seat).toEqual({
+          status: TripSeatStatus.BOOKED,
+          bookingId: booking.id,
+        });
+      } else {
+        expect(booking.status).toBe(BookingStatus.EXPIRED);
+        expect(booking.reviewRequired).toBe(true);
+        expect(seat).toEqual({
+          status: TripSeatStatus.AVAILABLE,
+          bookingId: null,
+        });
+      }
+      await expectCountersMatchRows(tripA);
+    }
+  });
+
+  it('C-5: parallel expiry runs release each booking once', async () => {
+    const tripA = await createTrip();
+    const orders = [await book(tripA, ['10']), await book(tripA, ['11'])];
+    for (const order of orders) {
+      await expire(order);
+    }
+
+    await Promise.all([
+      service.releaseExpiredHolds(),
+      service.releaseExpiredHolds(),
+      service.getTripDetail(tripA),
+    ]);
+
+    expect((await tripRow(tripA)).availableSeats).toBe(SEATS.length);
+    await expectCountersMatchRows(tripA);
+  });
+
+  it('C-6: hold on Trip A and payment on Trip B for the same seat number are independent', async () => {
+    const tripA = await createTrip();
+    const tripB = await createTrip();
+    const orderB = await book(tripB, ['12']);
+
+    const [orderA, callback] = await Promise.all([
+      book(tripA, ['12']),
+      service.starpayCallback({ billRefNo: orderB, status: 'PAID' }),
+    ]);
+
+    expect(callback.outcome).toBe('confirmed');
+    const bookingA = await bookingByOrder(orderA);
+    expect((await seatsOf(tripA))['12']).toEqual({
+      status: TripSeatStatus.HELD,
+      bookingId: bookingA.id,
+    });
+    expect((await seatsOf(tripB))['12'].status).toBe(TripSeatStatus.BOOKED);
+  });
+});

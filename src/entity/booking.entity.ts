@@ -129,6 +129,16 @@ export class Booking {
   })
   cancellationPolicyId?: string;
 
+  /**
+   * Set when a payment event could not be applied automatically (for example a
+   * PAID callback for an expired or cancelled booking) and staff must review it.
+   */
+  @Column({ type: 'boolean', nullable: true, default: false })
+  reviewRequired?: boolean | null;
+
+  @Column({ type: 'text', nullable: true })
+  reviewReason?: string | null;
+
   // ---------------------------------------------------------
   // Booker
   // ---------------------------------------------------------
