@@ -21,6 +21,9 @@
     "test:cov": "jest --coverage",
     "test:debug": "node --inspect-brk -r tsconfig-paths/register -r ts-node/register node_modules/.bin/jest --runInBand",
     "test:e2e": "jest --config ./test/jest-e2e.json",
+    "test:db:up": "docker run -d --rm --name bticket-test-pg -e POSTGRES_USER=bticket_test -e POSTGRES_PASSWORD=bticket_test -e POSTGRES_DB=bticket_test -p 127.0.0.1:55442:5432 postgres:18",
+    "test:db:down": "docker rm -f bticket-test-pg",
+    "test:integration": "jest --config ./test/jest-integration.json --runInBand",
     "typeorm": "npm run build && npx typeorm -d dist/db/data-source.js",
     "migration:generate": "npm run typeorm -- migration:generate",
     "migration:run": "npm run typeorm -- migration:run",
@@ -102,6 +105,9 @@
       "ts"
     ],
     "rootDir": "src",
+    "moduleNameMapper": {
+      "^src/(.*)$": "<rootDir>/$1"
+    },
     "testRegex": ".*\\.spec\\.ts$",
     "transform": {
       "^.+\\.(t|j)s$": "ts-jest"

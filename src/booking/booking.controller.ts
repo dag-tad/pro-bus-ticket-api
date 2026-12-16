@@ -15,6 +15,7 @@ import { PaginationDto } from 'src/dto/pagination.dto';
 import { ApiBody, ApiOperation, ApiResponse } from '@nestjs/swagger';
 import { CreateBookingDTO } from 'src/dto/create-booking.dto';
 import { CancellationPolicy } from 'src/entity/cancellation-policy.entity';
+import { PaymentCallbackDTO } from 'src/dto/payment-callback.dto';
 
 @Controller('booking')
 export class BookingController {
@@ -93,9 +94,7 @@ export class BookingController {
   }
 
   @Post('payment-callback')
-  async paymentCallback(
-    @Body() data: { billRefNo?: string; status: 'PAID' | 'FAILED' },
-  ) {
+  async paymentCallback(@Body() data: PaymentCallbackDTO) {
     return await this.service.starpayCallback(data);
   }
 }
