@@ -36,9 +36,10 @@ import {
   withoutTls,
 } from './support/test-db';
 
+// sendSMS never throws and resolves to whether the provider accepted it.
 const mockedSendSMS = jest.fn((...args: unknown[]) => {
   void args;
-  return Promise.resolve();
+  return Promise.resolve(true);
 });
 jest.mock('src/util/send-message', () => ({
   sendSMS: (...args: unknown[]) => mockedSendSMS(...args),
