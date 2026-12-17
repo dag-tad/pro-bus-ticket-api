@@ -4,410 +4,500 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
-  Query,
 } from '@nestjs/common';
-import { InjectRepository } from '@nestjs/typeorm';
-import { Bus } from '../entity/bus.entity';
-import { Repository } from 'typeorm';
 import { CreateBusModelDTO } from 'src/dto/bus-model.dto';
-import { BusModel } from 'src/entity/bus-model.entity';
 import { CreateBusDTO } from 'src/dto/create-bus.dto';
 import { BusStatus } from 'src/enums/bus-status.enum';
 import { PaginationDto } from 'src/dto/pagination.dto';
 import { PaginatedResponse } from 'src/interfaces/paginatedResponse.interface';
-import { User } from 'src/entity/user.entity';
-import { TransportCompany } from 'src/entity/transport-company.entity';
 import { DuplicateBusDTO } from 'src/dto/duplicate-bus.dto';
 import { UpdateBusDTO } from 'src/dto/update-bus.dto';
+import { PrismaService } from 'src/prisma/prisma.service';
+import { Prisma } from 'src/generated/prisma/client';
+import {
+  BusClass as DbBusClass,
+  BusStatus as DbBusStatus,
+  FuelType as DbFuelType,
+} from 'src/generated/prisma/enums';
+import { buildPaginatedResponse, toSkipTake } from 'src/common/pagination';
+import { resolveSort } from 'src/common/sorting';
+import {
+  TransportCompanyRow,
+  toTransportCompanyResponse,
+  userPublicSelect,
+} from 'src/prisma/selects';
+
+// Bus and BusModel entities declare every column, so rows are returned whole.
+const BUS_SORT_FIELDS = [
+  'id',
+  'companyId',
+  'busModelId',
+  'plateNumber',
+  'busNumber',
+  'status',
+  'createdById',
+  'updatedById',
+  'createdAt',
+  'updatedAt',
+] as const;
+
+const BUS_MODEL_SORT_FIELDS = [
+  'id',
+  'model',
+  'manufacturer',
+  'yearOfManufacture',
+  'totalSeats',
+  'class',
+  'fuelType',
+  'description',
+  'enabled',
+  'createdById',
+  'updatedById',
+  'createdAt',
+  'updatedAt',
+] as const;
+
+const busListInclude = {
+  createdBy: { select: userPublicSelect },
+  updatedBy: { select: userPublicSelect },
+  model: true,
+  company: true,
+} satisfies Prisma.BusInclude;
+
+const busDetailInclude = {
+  model: true,
+  company: true,
+  createdBy: { select: userPublicSelect },
+} satisfies Prisma.BusInclude;
+
+const busWithModelInclude = {
+  model: true,
+  company: true,
+} satisfies Prisma.BusInclude;
+
+type BusListRow = Prisma.BusGetPayload<{ include: typeof busListInclude }>;
+type BusDetailRow = Prisma.BusGetPayload<{ include: typeof busDetailInclude }>;
+type BusWithModelRow = Prisma.BusGetPayload<{
+  include: typeof busWithModelInclude;
+}>;
+
+/** commissionValue is a Decimal: keep the "7.50" format TypeORM returned. */
+function withCompany<T extends { company: TransportCompanyRow }>(row: T) {
+  return { ...row, company: toTransportCompanyResponse(row.company) };
+}
+
+export type BusListResponse = ReturnType<typeof withCompany<BusListRow>>;
+export type BusDetailResponse = ReturnType<typeof withCompany<BusDetailRow>>;
+export type BusWithModelResponse = ReturnType<
+  typeof withCompany<BusWithModelRow>
+>;
+export type BusRow = Prisma.BusGetPayload<object>;
+export type BusModelRow = Prisma.BusModelGetPayload<object>;
+export type BusModelWithCreatorRow = Prisma.BusModelGetPayload<{
+  include: { createdBy: { select: typeof userPublicSelect } };
+}>;
+
+const toDbBusStatus = (status: BusStatus) => status as string as DbBusStatus;
+
+/** JSON column input: plain data (request DTOs are class-transformer instances). */
+const json = (value: unknown) =>
+  JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
+
+/**
+ * Bus model columns a client may set. The controller takes the body as `any`, and
+ * TypeORM wrote every entity property in it (for example `enabled` or `id`) and
+ * failed with a 500 on unknown keys; now only these fields are written.
+ */
+function busModelData(
+  data: Partial<CreateBusModelDTO> & { description?: string },
+) {
+  return {
+    model: data.model,
+    manufacturer: data.manufacturer,
+    yearOfManufacture: data.yearOfManufacture,
+    totalSeats: data.totalSeats,
+    class: data.class as string as DbBusClass | undefined,
+    fuelType: data.fuelType as string as DbFuelType | undefined,
+    seatLayout:
+      data.seatLayout === undefined ? undefined : json(data.seatLayout),
+    amenities: data.amenities === undefined ? undefined : json(data.amenities),
+    description: data.description,
+  };
+}
 
 @Injectable()
 export class BusService {
-  constructor(
-    @InjectRepository(Bus) private busRepo: Repository<Bus>,
-    @InjectRepository(BusModel) private modelRepo: Repository<BusModel>,
-    @InjectRepository(TransportCompany)
-    private companyRepo: Repository<TransportCompany>,
-    @InjectRepository(User) private userRepository: Repository<User>,
-  ) {}
+  constructor(private readonly prisma: PrismaService) {}
 
   async findAllBusses(
     options: PaginationDto,
     companyId?: string,
-  ): Promise<PaginatedResponse<Bus>> {
+  ): Promise<PaginatedResponse<BusListResponse>> {
     const { page = 1, limit = 10, search, sortBy, sortOrder } = options;
-    const skip = (page - 1) * limit;
+    const orderBy = resolveSort(
+      sortBy,
+      sortOrder,
+      BUS_SORT_FIELDS,
+      'createdAt',
+    );
 
-    const queryBuilder = this.busRepo.createQueryBuilder('buses');
-
-    if (search) {
-      queryBuilder.where(
-        `buses.name ILIKE :search OR buses.name ILIKE :search`,
-        { search: `%${search}%` },
-      );
-    }
-
-    if (companyId) {
-      queryBuilder.andWhere('buses.companyId = :companyId', { companyId });
-    }
-
-    queryBuilder.leftJoinAndSelect('buses.createdBy', 'createdBy');
-    queryBuilder.leftJoinAndSelect('buses.updatedBy', 'updatedBy');
-    queryBuilder.leftJoinAndSelect('buses.model', 'model');
-    queryBuilder.leftJoinAndSelect('buses.company', 'company');
-
-    const [data, totalItems] = await queryBuilder
-      .orderBy(`buses.${sortBy}`, sortOrder)
-      .skip(skip)
-      .take(limit)
-      .getManyAndCount();
-
-    const totalPages = Math.ceil(totalItems / limit!);
-    const hasNextPage = page! < totalPages;
-    const hasPreviousPage = page! > 1;
-
-    return {
-      data,
-      meta: {
-        limit: limit!,
-        totalItems,
-        totalPages,
-        hasNextPage,
-        hasPreviousPage,
-        page: page!,
-      },
+    // TypeORM searched a `name` column that buses do not have (every search was a
+    // 500); search the plate and bus numbers instead.
+    const where: Prisma.BusWhereInput = {
+      ...(companyId ? { companyId } : {}),
+      ...(search
+        ? {
+            OR: [
+              { plateNumber: { contains: search, mode: 'insensitive' } },
+              { busNumber: { contains: search, mode: 'insensitive' } },
+            ],
+          }
+        : {}),
     };
+
+    const [rows, totalItems] = await this.prisma.$transaction([
+      this.prisma.bus.findMany({
+        where,
+        include: busListInclude,
+        orderBy,
+        ...toSkipTake(page, limit),
+      }),
+      this.prisma.bus.count({ where }),
+    ]);
+
+    return buildPaginatedResponse(
+      rows.map((row) => withCompany(row)),
+      totalItems,
+      page,
+      limit,
+    );
   }
 
   async findAllModels(
-    @Query() options: PaginationDto,
-  ): Promise<PaginatedResponse<BusModel>> {
+    options: PaginationDto,
+  ): Promise<PaginatedResponse<BusModelWithCreatorRow>> {
     const { page = 1, limit = 10, search, sortBy, sortOrder } = options;
-    const skip = (page - 1) * limit;
+    const orderBy = resolveSort(
+      sortBy,
+      sortOrder,
+      BUS_MODEL_SORT_FIELDS,
+      'createdAt',
+    );
 
-    const queryBuilder = this.modelRepo.createQueryBuilder('bus_models');
+    // TypeORM searched a `name` column that bus models do not have (every search
+    // was a 500); search the model and manufacturer instead.
+    const where: Prisma.BusModelWhereInput = search
+      ? {
+          OR: [
+            { model: { contains: search, mode: 'insensitive' } },
+            { manufacturer: { contains: search, mode: 'insensitive' } },
+          ],
+        }
+      : {};
 
-    if (search) {
-      queryBuilder.where(
-        `bus_models.name ILIKE :search OR bus_models.name ILIKE :search`,
-        { search: `%${search}%` },
+    const [data, totalItems] = await this.prisma.$transaction([
+      this.prisma.busModel.findMany({
+        where,
+        include: { createdBy: { select: userPublicSelect } },
+        orderBy,
+        ...toSkipTake(page, limit),
+      }),
+      this.prisma.busModel.count({ where }),
+    ]);
+
+    return buildPaginatedResponse(data, totalItems, page, limit);
+  }
+
+  async getBusById(id: string): Promise<BusDetailResponse | null> {
+    const bus = await this.prisma.bus.findUnique({
+      where: { id },
+      include: busDetailInclude,
+    });
+    return bus && withCompany(bus);
+  }
+
+  async getBusModelById(id: string): Promise<BusModelRow | null> {
+    return this.prisma.busModel.findUnique({ where: { id } });
+  }
+
+  private async userExists(userId: string): Promise<boolean> {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true },
+    });
+    return user !== null;
+  }
+
+  private async findCompanyId(companyId: string): Promise<string | null> {
+    const company = await this.prisma.transportCompany.findUnique({
+      where: { id: companyId },
+      select: { id: true },
+    });
+    return company?.id ?? null;
+  }
+
+  private async findBusWithModel(
+    id: string,
+  ): Promise<BusWithModelResponse | null> {
+    const bus = await this.prisma.bus.findUnique({
+      where: { id },
+      include: busWithModelInclude,
+    });
+    return bus && withCompany(bus);
+  }
+
+  async create(data: {
+    userId: string;
+    bus: CreateBusDTO;
+    companyId: string;
+  }): Promise<BusWithModelResponse | null | undefined> {
+    const { userId, bus: _bus, companyId } = data;
+
+    if (!userId) return undefined;
+
+    if (!(await this.userExists(userId))) {
+      throw new ForbiddenException(`Forbbiden or session timeout`);
+    }
+
+    let company: string | null = null;
+    if (companyId) {
+      company = await this.findCompanyId(companyId);
+      if (!company) {
+        throw new NotFoundException(`Company not found.`);
+      }
+    }
+
+    const existingBus = await this.prisma.bus.findUnique({
+      where: { plateNumber: _bus.plateNumber },
+      select: { id: true },
+    });
+    if (existingBus) {
+      throw new BadRequestException(
+        `Bus with plate number ${_bus.plateNumber} already exists`,
       );
     }
 
-    queryBuilder.leftJoinAndSelect('bus_models.createdBy', 'createdBy');
-
-    const [data, totalItems] = await queryBuilder
-      .orderBy(`bus_models.${sortBy}`, sortOrder)
-      .skip(skip)
-      .take(limit)
-      .getManyAndCount();
-
-    const totalPages = Math.ceil(totalItems / limit!);
-    const hasNextPage = page! < totalPages;
-    const hasPreviousPage = page! > 1;
-
-    return {
-      data,
-      meta: {
-        limit: limit!,
-        totalItems,
-        totalPages,
-        hasNextPage,
-        hasPreviousPage,
-        page: page!,
-      },
-    };
-  }
-
-  async getBusById(id: string): Promise<Bus | null> {
-    return await this.busRepo.findOne({
-      where: { id },
-      relations: ['model', 'company', 'createdBy'],
-    });
-  }
-
-  async getBusModelById(id: string): Promise<BusModel | null> {
-    return await this.modelRepo.findOneBy({ id });
-  }
-
-  async create(data: { userId: string; bus: CreateBusDTO; companyId: string }) {
-    const { userId, bus: _bus, companyId } = data;
-
-    let user: User | null = null;
-    if (userId) {
-      user = await this.userRepository.findOne({
-        where: { id: userId },
-      });
-
-      if (!user) {
-        throw new ForbiddenException(`Forbbiden or session timeout`);
-      }
-
-      let company: TransportCompany | null = null;
-      if (companyId) {
-        company = await this.companyRepo.findOne({
-          where: { id: companyId },
-        });
-
-        if (!company) {
-          throw new NotFoundException(`Company not found.`);
-        }
-      }
-
-      const existingBus = await this.busRepo.findOne({
-        where: { plateNumber: _bus.plateNumber },
-      });
-
-      if (existingBus) {
-        throw new BadRequestException(
-          `Bus with plate number ${_bus.plateNumber} already exists`,
-        );
-      }
-
-      const newBus = this.busRepo.create({
+    const saved = await this.prisma.bus.create({
+      data: {
         plateNumber: _bus.plateNumber,
         busNumber: _bus.busNumber,
         busModelId: _bus.busModelId,
-        seatLayout: _bus.seatLayout,
-        status: BusStatus.ACTIVE,
-        company: company!,
-        createdById: userId!,
-      });
+        seatLayout: json(_bus.seatLayout),
+        status: toDbBusStatus(BusStatus.ACTIVE),
+        // As before, a missing company fails in the database (companyId is NOT NULL).
+        companyId: company as string,
+        createdById: userId,
+      },
+      select: { id: true },
+    });
 
-      const savedBus = await this.busRepo.save(newBus);
-
-      return await this.busRepo.findOne({
-        where: { id: savedBus.id },
-        relations: ['model', 'company'],
-      });
-    }
+    return this.findBusWithModel(saved.id);
   }
 
   async update(data: {
     id: string;
     userId: string;
     bus: UpdateBusDTO;
-    companyId: string;
-  }) {
+    companyId: string | null;
+  }): Promise<BusRow[]> {
     const { id, userId, bus, companyId } = data;
     const { busModelId, plateNumber, busNumber, seatLayout, applyForAll } = bus;
 
-    const user = await this.userRepository.findOne({
-      where: {
-        id: userId,
-      },
-    });
-
-    if (!user) {
+    if (!(await this.userExists(userId))) {
       throw new ForbiddenException(`Forbbiden or session timeout`);
     }
 
-    const existingBus = await this.busRepo.findOne({
-      where: { id },
-    });
-
+    const existingBus = await this.prisma.bus.findUnique({ where: { id } });
     if (!existingBus) {
       throw new NotFoundException(`Bus not found`);
     }
 
-    const company = await this.companyRepo.findOne({
-      where: { id: companyId },
-    });
-
-    if (!company) {
+    // Without a company id (a system user who sent none), TypeORM ignored the
+    // filter: the check accepted any company, and applyForAll updated the buses of
+    // every company. The bus's own company is used instead.
+    const scopeCompanyId = companyId || existingBus.companyId;
+    if (!(await this.findCompanyId(scopeCompanyId))) {
       throw new NotFoundException(`Company not found.`);
     }
-    
-    if (applyForAll) {
-      await this.busRepo.update(
-        { busModelId: existingBus.busModelId, companyId },
-        { seatLayout, busModelId },
-      );
-    }
 
-    await this.busRepo.update(
-      { id },
-      { seatLayout, plateNumber, busNumber, busModelId },
-    );
+    const layout = seatLayout === undefined ? undefined : json(seatLayout);
+    await this.prisma.$transaction([
+      ...(applyForAll
+        ? [
+            this.prisma.bus.updateMany({
+              where: {
+                busModelId: existingBus.busModelId,
+                companyId: scopeCompanyId,
+              },
+              data: { seatLayout: layout, busModelId },
+            }),
+          ]
+        : []),
+      this.prisma.bus.updateMany({
+        where: { id },
+        data: { seatLayout: layout, plateNumber, busNumber, busModelId },
+      }),
+    ]);
 
-    return await this.busRepo.findBy({ id });
+    return this.prisma.bus.findMany({ where: { id } });
   }
 
   async duplicateBus(data: {
     userId: string;
     bus: DuplicateBusDTO;
     companyId: string;
-  }) {
+  }): Promise<BusWithModelResponse | null | undefined> {
     const { userId, bus: _bus, companyId } = data;
 
     if (!userId) {
       throw new ForbiddenException(`Forbbiden or session timeout`);
     }
 
-    let user: User | null = null;
-    user = await this.userRepository.findOne({
-      where: { id: userId },
-    });
-
-    if (!user) {
+    if (!(await this.userExists(userId))) {
       throw new ForbiddenException(`Forbbiden or session timeout`);
     }
 
-    let company: TransportCompany | null = null;
+    let company: string | null = null;
     if (companyId) {
-      company = await this.companyRepo.findOne({
-        where: { id: companyId },
-      });
-
+      company = await this.findCompanyId(companyId);
       if (!company) {
         throw new NotFoundException(`Company not found.`);
       }
     }
 
-    let bus: Bus | null = null;
-    if (data.bus.busId) {
-      bus = await this.busRepo.findOne({
-        where: { id: data.bus.busId },
-      });
+    if (!_bus.busId) return undefined;
 
-      if (!bus) {
-        throw new NotFoundException(`Source bus not found.`);
-      }
-
-      if (
-        bus.plateNumber === data.bus.plateNumber ||
-        bus.busNumber === data.bus.busNumber
-      ) {
-        throw new BadRequestException(`Duplicate bus number or plate number`);
-      }
-
-      const newBus = this.busRepo.create({
-        plateNumber: _bus.plateNumber,
-        busNumber: bus.busNumber,
-        busModelId: bus.busModelId,
-        seatLayout: bus.seatLayout,
-        status: BusStatus.ACTIVE,
-        company: company!,
-        createdById: userId!,
-      });
-
-      const savedBus = await this.busRepo.save(newBus);
-
-      return await this.busRepo.findOne({
-        where: { id: savedBus.id },
-        relations: ['model', 'company'],
-      });
+    const source = await this.prisma.bus.findUnique({
+      where: { id: _bus.busId },
+    });
+    if (!source) {
+      throw new NotFoundException(`Source bus not found.`);
     }
+
+    if (
+      source.plateNumber === _bus.plateNumber ||
+      source.busNumber === _bus.busNumber
+    ) {
+      throw new BadRequestException(`Duplicate bus number or plate number`);
+    }
+
+    const saved = await this.prisma.bus.create({
+      data: {
+        plateNumber: _bus.plateNumber,
+        // Kept as before: the copy takes the source's bus number, not the requested one.
+        busNumber: source.busNumber,
+        busModelId: source.busModelId,
+        seatLayout:
+          source.seatLayout === null ? Prisma.DbNull : json(source.seatLayout),
+        status: toDbBusStatus(BusStatus.ACTIVE),
+        companyId: company as string,
+        createdById: userId,
+      },
+      select: { id: true },
+    });
+
+    return this.findBusWithModel(saved.id);
   }
 
   async createBusModel(_data: CreateBusModelDTO, userId: string) {
-    const user = await this.userRepository.findOne({
-      where: { id: userId },
-    });
-
-    if (!user) {
+    if (!(await this.userExists(userId))) {
       throw new NotFoundException(`User with ID ${userId} not found`);
     }
 
-    const existingModel = await this.modelRepo.findOne({
+    const existingModel = await this.prisma.busModel.findFirst({
       where: { model: _data.model },
+      select: { id: true },
     });
-
     if (existingModel) {
       throw new ConflictException(`Bus model "${_data.model}" already exists`);
     }
 
-    const busModel = this.modelRepo.create({
-      ..._data,
-
-      createdById: userId,
-      createdBy: user,
+    const values = busModelData(_data);
+    return this.prisma.busModel.create({
+      data: {
+        ...values,
+        model: values.model as string,
+        manufacturer: values.manufacturer as string,
+        yearOfManufacture: values.yearOfManufacture as number,
+        totalSeats: values.totalSeats as number,
+        createdById: userId,
+      },
+      include: { createdBy: { select: userPublicSelect } },
     });
-
-    return await this.modelRepo.save(busModel);
   }
 
-  async updateBusModel(id: string, _data: CreateBusModelDTO, userId: string) {
-    const user = await this.userRepository.findOne({
-      where: { id: userId },
-    });
-
-    if (!user) {
+  async updateBusModel(
+    id: string,
+    _data: CreateBusModelDTO,
+    userId: string,
+  ): Promise<BusModelRow | null> {
+    if (!(await this.userExists(userId))) {
       throw new NotFoundException(`User with ID ${userId} not found`);
     }
 
-    const result = await this.modelRepo.update(id, {
-      ..._data,
-      updatedById: userId,
-      updatedBy: user,
+    const result = await this.prisma.busModel.updateMany({
+      where: { id },
+      data: { ...busModelData(_data), updatedById: userId },
     });
-
-    if (result.affected === 0) {
+    if (result.count === 0) {
       throw new NotFoundException(`Bus model with ID ${id} not found`);
     }
 
-    return this.modelRepo.findOne({ where: { id } });
+    return this.prisma.busModel.findUnique({ where: { id } });
   }
 
-  async toggleBusModelStatus(id: string, userId: string) {
-    const user = await this.userRepository.findOne({
-      where: { id: userId },
-    });
-
-    if (!user) {
+  async toggleBusModelStatus(
+    id: string,
+    userId: string,
+  ): Promise<BusModelRow | null> {
+    if (!(await this.userExists(userId))) {
       throw new NotFoundException(`Invalid user`);
     }
 
-    const busModel = await this.modelRepo.findOne({
+    const busModel = await this.prisma.busModel.findUnique({
       where: { id },
+      select: { enabled: true },
     });
-
     if (!busModel) {
       throw new NotFoundException(`Bus model with ID ${id} not found`);
     }
 
-    const result = await this.modelRepo.update(id, {
-      enabled: !busModel.enabled,
-      updatedById: userId,
-      updatedBy: user,
+    const result = await this.prisma.busModel.updateMany({
+      where: { id },
+      data: { enabled: !busModel.enabled, updatedById: userId },
     });
-
-    if (result.affected === 0) {
+    if (result.count === 0) {
       throw new NotFoundException(`Bus model with ID ${id} not found`);
     }
 
-    const model = await this.modelRepo.findOne({ where: { id } });
-
-    return model;
+    return this.prisma.busModel.findUnique({ where: { id } });
   }
 
-  async toggleBusStatus(id: string, userId: string, status: BusStatus) {
-    const user = await this.userRepository.findOne({
-      where: { id: userId },
-    });
-    if (!user) {
+  async toggleBusStatus(
+    id: string,
+    userId: string,
+    status: BusStatus,
+  ): Promise<BusRow | null> {
+    if (!(await this.userExists(userId))) {
       throw new NotFoundException(`Invalid user`);
     }
 
-    const bus = await this.busRepo.findOne({
+    const bus = await this.prisma.bus.findUnique({
       where: { id },
+      select: { id: true },
     });
-
     if (!bus) {
       throw new NotFoundException(`Bus with ID ${id} not found`);
     }
 
-    const result = await this.busRepo.update(id, {
-      status,
-      updatedById: userId,
-      updatedBy: user,
+    const result = await this.prisma.bus.updateMany({
+      where: { id },
+      data: { status: toDbBusStatus(status), updatedById: userId },
     });
-
-    if (result.affected === 0) {
+    if (result.count === 0) {
       throw new NotFoundException(`Bus with ID ${id} not found`);
     }
 
-    const _bus = await this.busRepo.findOne({ where: { id } });
-
-    return _bus;
+    return this.prisma.bus.findUnique({ where: { id } });
   }
 }

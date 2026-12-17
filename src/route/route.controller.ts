@@ -26,10 +26,9 @@ import { CreateRouteDto } from 'src/dto/create-route.dto';
 import { User } from 'src/entity/user.entity';
 import { REALM } from 'src/enums/realm.enum';
 import { ROLE } from 'src/enums/role.enum';
-import { RouteService } from './route.service';
+import { RouteRecord, RouteService } from './route.service';
 import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
 import { PaginationDto } from 'src/dto/pagination.dto';
-import { Route } from 'src/entity/route.entity';
 
 @ApiTags('route')
 @ApiBearerAuth('accessToken')
@@ -114,7 +113,7 @@ export class RouteController {
   async toggleRouteStatus(
     @CurrentUser('userId') userId: string,
     @Param('id', ParseUUIDPipe) id: string,
-  ): Promise<Route | null> {
+  ): Promise<RouteRecord | null> {
     return await this.service.toggleRouteStatus(id, userId);
   }
 

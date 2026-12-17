@@ -1,0 +1,1824 @@
+// Jest Snapshot v1, https://jestjs.io/docs/snapshot-testing
+
+exports[`BusService reads findAllBusses: defaults, every company 1`] = `
+{
+  "data": [
+    {
+      "busModelId": "<model1>",
+      "busNumber": "103",
+      "company": {
+        "city": "Addis Ababa",
+        "commissionType": "percentage",
+        "commissionValue": "7.50",
+        "createdAt": "2026-01-01T08:30:00.000Z",
+        "id": "<company1>",
+        "licenseNumber": "LIC-1",
+        "name": "Selam Bus",
+        "phoneNumber": "0911111111",
+        "region": "Addis Ababa",
+        "settings": {
+          "maxSeats": 10,
+        },
+        "status": "ACTIVE",
+        "updatedAt": "2026-01-01T08:30:00.000Z",
+      },
+      "companyId": "<company1>",
+      "createdAt": "2026-01-04T08:30:00.000Z",
+      "createdBy": {
+        "createdAt": "2026-01-01T08:30:00.000Z",
+        "email": "ada@example.com",
+        "enable2FA": false,
+        "enabled": true,
+        "firstName": "Ada",
+        "id": "<admin>",
+        "lastName": "Admin",
+        "notificationMethod": "SMS",
+        "passwordSet": false,
+        "phone": "0911000000",
+        "profilePictureUrl": "https://img/ada.png",
+        "realm": "SYSTEM",
+        "role": "SUPER_ADMIN",
+        "updatedAt": "2026-01-01T08:30:00.000Z",
+      },
+      "createdById": "<admin>",
+      "id": "<bus4>",
+      "model": {
+        "amenities": {
+          "ac": true,
+          "readingLight": true,
+          "recliningSeats": false,
+          "restroom": true,
+          "tv": true,
+          "usbCharging": true,
+          "wifi": false,
+        },
+        "class": "standard",
+        "createdAt": "2026-01-01T08:30:00.000Z",
+        "createdById": "<admin>",
+        "description": "Mid size",
+        "enabled": true,
+        "fuelType": "diesel",
+        "id": "<model1>",
+        "manufacturer": "Toyota",
+        "model": "Coaster",
+        "seatLayout": [
+          [
+            {
+              "type": "driver",
+            },
+            {
+              "type": "door",
+            },
+          ],
+          [
+            {
+              "seatNumber": "1",
+              "type": "seat",
+            },
+            {
+              "type": "aisle",
+            },
+            {
+              "seatNumber": "2",
+              "type": "seat",
+            },
+          ],
+        ],
+        "totalSeats": 30,
+        "updatedAt": "2026-01-01T08:30:00.000Z",
+        "yearOfManufacture": 2019,
+      },
+      "plateNumber": "AA-4",
+      "seatLayout": [
+        [
+          {
+            "type": "driver",
+          },
+          {
+            "type": "door",
+          },
+        ],
+        [
+          {
+            "seatNumber": "1",
+            "type": "seat",
+          },
+          {
+            "type": "aisle",
+          },
+          {
+            "seatNumber": "2",
+            "type": "seat",
+          },
+        ],
+      ],
+      "status": "active",
+      "updatedAt": "2026-01-04T08:30:00.000Z",
+    },
+    {
+      "busModelId": "<model2>",
+      "busNumber": "102",
+      "company": {
+        "city": "Addis Ababa",
+        "commissionType": "percentage",
+        "commissionValue": "7.50",
+        "createdAt": "2026-01-01T08:30:00.000Z",
+        "id": "<company1>",
+        "licenseNumber": "LIC-1",
+        "name": "Selam Bus",
+        "phoneNumber": "0911111111",
+        "region": "Addis Ababa",
+        "settings": {
+          "maxSeats": 10,
+        },
+        "status": "ACTIVE",
+        "updatedAt": "2026-01-01T08:30:00.000Z",
+      },
+      "companyId": "<company1>",
+      "createdAt": "2026-01-03T08:30:00.000Z",
+      "createdBy": {
+        "createdAt": "2026-01-01T08:30:00.000Z",
+        "email": "ada@example.com",
+        "enable2FA": false,
+        "enabled": true,
+        "firstName": "Ada",
+        "id": "<admin>",
+        "lastName": "Admin",
+        "notificationMethod": "SMS",
+        "passwordSet": false,
+        "phone": "0911000000",
+        "profilePictureUrl": "https://img/ada.png",
+        "realm": "SYSTEM",
+        "role": "SUPER_ADMIN",
+        "updatedAt": "2026-01-01T08:30:00.000Z",
+      },
+      "createdById": "<admin>",
+      "id": "<bus3>",
+      "model": {
+        "class": "vip",
+        "createdAt": "2026-01-02T08:30:00.000Z",
+        "createdById": "<admin>",
+        "enabled": true,
+        "id": "<model2>",
+        "manufacturer": "Hyundai",
+        "model": "Universe",
+        "totalSeats": 49,
+        "updatedAt": "2026-01-03T08:30:00.000Z",
+        "updatedById": "<admin>",
+        "yearOfManufacture": 2022,
+      },
+      "plateNumber": "AA-3",
+      "status": "maintenance",
+      "updatedAt": "2026-01-04T08:30:00.000Z",
+      "updatedBy": {
+        "createdAt": "2026-01-01T08:30:00.000Z",
+        "email": "ada@example.com",
+        "enable2FA": false,
+        "enabled": true,
+        "firstName": "Ada",
+        "id": "<admin>",
+        "lastName": "Admin",
+        "notificationMethod": "SMS",
+        "passwordSet": false,
+        "phone": "0911000000",
+        "profilePictureUrl": "https://img/ada.png",
+        "realm": "SYSTEM",
+        "role": "SUPER_ADMIN",
+        "updatedAt": "2026-01-01T08:30:00.000Z",
+      },
+      "updatedById": "<admin>",
+    },
+    {
+      "busModelId": "<model1>",
+      "busNumber": "201",
+      "company": {
+        "city": "Addis Ababa",
+        "commissionType": "percentage",
+        "commissionValue": "7.50",
+        "createdAt": "2026-01-02T08:30:00.000Z",
+        "id": "<company2>",
+        "licenseNumber": "LIC-2",
+        "name": "Sky Bus",
+        "phoneNumber": "0911111111",
+        "region": "Addis Ababa",
+        "settings": {
+          "maxSeats": 10,
+        },
+        "status": "ACTIVE",
+        "updatedAt": "2026-01-02T08:30:00.000Z",
+      },
+      "companyId": "<company2>",
+      "createdAt": "2026-01-02T08:30:00.000Z",
+      "createdBy": {
+        "createdAt": "2026-01-01T08:30:00.000Z",
+        "email": "ada@example.com",
+        "enable2FA": false,
+        "enabled": true,
+        "firstName": "Ada",
+        "id": "<admin>",
+        "lastName": "Admin",
+        "notificationMethod": "SMS",
+        "passwordSet": false,
+        "phone": "0911000000",
+        "profilePictureUrl": "https://img/ada.png",
+        "realm": "SYSTEM",
+        "role": "SUPER_ADMIN",
+        "updatedAt": "2026-01-01T08:30:00.000Z",
+      },
+      "createdById": "<admin>",
+      "id": "<bus2>",
+      "model": {
+        "amenities": {
+          "ac": true,
+          "readingLight": true,
+          "recliningSeats": false,
+          "restroom": true,
+          "tv": true,
+          "usbCharging": true,
+          "wifi": false,
+        },
+        "class": "standard",
+        "createdAt": "2026-01-01T08:30:00.000Z",
+        "createdById": "<admin>",
+        "description": "Mid size",
+        "enabled": true,
+        "fuelType": "diesel",
+        "id": "<model1>",
+        "manufacturer": "Toyota",
+        "model": "Coaster",
+        "seatLayout": [
+          [
+            {
+              "type": "driver",
+            },
+            {
+              "type": "door",
+            },
+          ],
+          [
+            {
+              "seatNumber": "1",
+              "type": "seat",
+            },
+            {
+              "type": "aisle",
+            },
+            {
+              "seatNumber": "2",
+              "type": "seat",
+            },
+          ],
+        ],
+        "totalSeats": 30,
+        "updatedAt": "2026-01-01T08:30:00.000Z",
+        "yearOfManufacture": 2019,
+      },
+      "plateNumber": "AA-2",
+      "seatLayout": [
+        [
+          {
+            "type": "driver",
+          },
+          {
+            "type": "door",
+          },
+        ],
+        [
+          {
+            "seatNumber": "1",
+            "type": "seat",
+          },
+          {
+            "type": "aisle",
+          },
+          {
+            "seatNumber": "2",
+            "type": "seat",
+          },
+        ],
+      ],
+      "status": "active",
+      "updatedAt": "2026-01-02T08:30:00.000Z",
+    },
+    {
+      "busModelId": "<model1>",
+      "busNumber": "101",
+      "company": {
+        "city": "Addis Ababa",
+        "commissionType": "percentage",
+        "commissionValue": "7.50",
+        "createdAt": "2026-01-01T08:30:00.000Z",
+        "id": "<company1>",
+        "licenseNumber": "LIC-1",
+        "name": "Selam Bus",
+        "phoneNumber": "0911111111",
+        "region": "Addis Ababa",
+        "settings": {
+          "maxSeats": 10,
+        },
+        "status": "ACTIVE",
+        "updatedAt": "2026-01-01T08:30:00.000Z",
+      },
+      "companyId": "<company1>",
+      "createdAt": "2026-01-01T08:30:00.000Z",
+      "createdBy": {
+        "createdAt": "2026-01-01T08:30:00.000Z",
+        "email": "ada@example.com",
+        "enable2FA": false,
+        "enabled": true,
+        "firstName": "Ada",
+        "id": "<admin>",
+        "lastName": "Admin",
+        "notificationMethod": "SMS",
+        "passwordSet": false,
+        "phone": "0911000000",
+        "profilePictureUrl": "https://img/ada.png",
+        "realm": "SYSTEM",
+        "role": "SUPER_ADMIN",
+        "updatedAt": "2026-01-01T08:30:00.000Z",
+      },
+      "createdById": "<admin>",
+      "id": "<bus1>",
+      "model": {
+        "amenities": {
+          "ac": true,
+          "readingLight": true,
+          "recliningSeats": false,
+          "restroom": true,
+          "tv": true,
+          "usbCharging": true,
+          "wifi": false,
+        },
+        "class": "standard",
+        "createdAt": "2026-01-01T08:30:00.000Z",
+        "createdById": "<admin>",
+        "description": "Mid size",
+        "enabled": true,
+        "fuelType": "diesel",
+        "id": "<model1>",
+        "manufacturer": "Toyota",
+        "model": "Coaster",
+        "seatLayout": [
+          [
+            {
+              "type": "driver",
+            },
+            {
+              "type": "door",
+            },
+          ],
+          [
+            {
+              "seatNumber": "1",
+              "type": "seat",
+            },
+            {
+              "type": "aisle",
+            },
+            {
+              "seatNumber": "2",
+              "type": "seat",
+            },
+          ],
+        ],
+        "totalSeats": 30,
+        "updatedAt": "2026-01-01T08:30:00.000Z",
+        "yearOfManufacture": 2019,
+      },
+      "plateNumber": "AA-1",
+      "seatLayout": [
+        [
+          {
+            "type": "driver",
+          },
+          {
+            "type": "door",
+          },
+        ],
+        [
+          {
+            "seatNumber": "1",
+            "type": "seat",
+          },
+          {
+            "type": "aisle",
+          },
+          {
+            "seatNumber": "2",
+            "type": "seat",
+          },
+        ],
+      ],
+      "status": "active",
+      "updatedAt": "2026-01-01T08:30:00.000Z",
+    },
+  ],
+  "meta": {
+    "hasNextPage": false,
+    "hasPreviousPage": false,
+    "limit": 10,
+    "page": 1,
+    "totalItems": 4,
+    "totalPages": 1,
+  },
+}
+`;
+
+exports[`BusService reads findAllBusses: one company, plateNumber ASC, page 2 1`] = `
+{
+  "data": [
+    {
+      "busModelId": "<model2>",
+      "busNumber": "102",
+      "company": {
+        "city": "Addis Ababa",
+        "commissionType": "percentage",
+        "commissionValue": "7.50",
+        "createdAt": "2026-01-01T08:30:00.000Z",
+        "id": "<company1>",
+        "licenseNumber": "LIC-1",
+        "name": "Selam Bus",
+        "phoneNumber": "0911111111",
+        "region": "Addis Ababa",
+        "settings": {
+          "maxSeats": 10,
+        },
+        "status": "ACTIVE",
+        "updatedAt": "2026-01-01T08:30:00.000Z",
+      },
+      "companyId": "<company1>",
+      "createdAt": "2026-01-03T08:30:00.000Z",
+      "createdBy": {
+        "createdAt": "2026-01-01T08:30:00.000Z",
+        "email": "ada@example.com",
+        "enable2FA": false,
+        "enabled": true,
+        "firstName": "Ada",
+        "id": "<admin>",
+        "lastName": "Admin",
+        "notificationMethod": "SMS",
+        "passwordSet": false,
+        "phone": "0911000000",
+        "profilePictureUrl": "https://img/ada.png",
+        "realm": "SYSTEM",
+        "role": "SUPER_ADMIN",
+        "updatedAt": "2026-01-01T08:30:00.000Z",
+      },
+      "createdById": "<admin>",
+      "id": "<bus3>",
+      "model": {
+        "class": "vip",
+        "createdAt": "2026-01-02T08:30:00.000Z",
+        "createdById": "<admin>",
+        "enabled": true,
+        "id": "<model2>",
+        "manufacturer": "Hyundai",
+        "model": "Universe",
+        "totalSeats": 49,
+        "updatedAt": "2026-01-03T08:30:00.000Z",
+        "updatedById": "<admin>",
+        "yearOfManufacture": 2022,
+      },
+      "plateNumber": "AA-3",
+      "status": "maintenance",
+      "updatedAt": "2026-01-04T08:30:00.000Z",
+      "updatedBy": {
+        "createdAt": "2026-01-01T08:30:00.000Z",
+        "email": "ada@example.com",
+        "enable2FA": false,
+        "enabled": true,
+        "firstName": "Ada",
+        "id": "<admin>",
+        "lastName": "Admin",
+        "notificationMethod": "SMS",
+        "passwordSet": false,
+        "phone": "0911000000",
+        "profilePictureUrl": "https://img/ada.png",
+        "realm": "SYSTEM",
+        "role": "SUPER_ADMIN",
+        "updatedAt": "2026-01-01T08:30:00.000Z",
+      },
+      "updatedById": "<admin>",
+    },
+  ],
+  "meta": {
+    "hasNextPage": true,
+    "hasPreviousPage": true,
+    "limit": 1,
+    "page": 2,
+    "totalItems": 3,
+    "totalPages": 3,
+  },
+}
+`;
+
+exports[`BusService reads findAllModels: defaults 1`] = `
+{
+  "data": [
+    {
+      "class": "vip",
+      "createdAt": "2026-01-02T08:30:00.000Z",
+      "createdBy": {
+        "createdAt": "2026-01-01T08:30:00.000Z",
+        "email": "ada@example.com",
+        "enable2FA": false,
+        "enabled": true,
+        "firstName": "Ada",
+        "id": "<admin>",
+        "lastName": "Admin",
+        "notificationMethod": "SMS",
+        "passwordSet": false,
+        "phone": "0911000000",
+        "profilePictureUrl": "https://img/ada.png",
+        "realm": "SYSTEM",
+        "role": "SUPER_ADMIN",
+        "updatedAt": "2026-01-01T08:30:00.000Z",
+      },
+      "createdById": "<admin>",
+      "enabled": true,
+      "id": "<model2>",
+      "manufacturer": "Hyundai",
+      "model": "Universe",
+      "totalSeats": 49,
+      "updatedAt": "2026-01-03T08:30:00.000Z",
+      "updatedById": "<admin>",
+      "yearOfManufacture": 2022,
+    },
+    {
+      "amenities": {
+        "ac": true,
+        "readingLight": true,
+        "recliningSeats": false,
+        "restroom": true,
+        "tv": true,
+        "usbCharging": true,
+        "wifi": false,
+      },
+      "class": "standard",
+      "createdAt": "2026-01-01T08:30:00.000Z",
+      "createdBy": {
+        "createdAt": "2026-01-01T08:30:00.000Z",
+        "email": "ada@example.com",
+        "enable2FA": false,
+        "enabled": true,
+        "firstName": "Ada",
+        "id": "<admin>",
+        "lastName": "Admin",
+        "notificationMethod": "SMS",
+        "passwordSet": false,
+        "phone": "0911000000",
+        "profilePictureUrl": "https://img/ada.png",
+        "realm": "SYSTEM",
+        "role": "SUPER_ADMIN",
+        "updatedAt": "2026-01-01T08:30:00.000Z",
+      },
+      "createdById": "<admin>",
+      "description": "Mid size",
+      "enabled": true,
+      "fuelType": "diesel",
+      "id": "<model1>",
+      "manufacturer": "Toyota",
+      "model": "Coaster",
+      "seatLayout": [
+        [
+          {
+            "type": "driver",
+          },
+          {
+            "type": "door",
+          },
+        ],
+        [
+          {
+            "seatNumber": "1",
+            "type": "seat",
+          },
+          {
+            "type": "aisle",
+          },
+          {
+            "seatNumber": "2",
+            "type": "seat",
+          },
+        ],
+      ],
+      "totalSeats": 30,
+      "updatedAt": "2026-01-01T08:30:00.000Z",
+      "yearOfManufacture": 2019,
+    },
+  ],
+  "meta": {
+    "hasNextPage": false,
+    "hasPreviousPage": false,
+    "limit": 10,
+    "page": 1,
+    "totalItems": 2,
+    "totalPages": 1,
+  },
+}
+`;
+
+exports[`BusService reads getBusById: found and not found 1`] = `
+{
+  "busModelId": "<model2>",
+  "busNumber": "102",
+  "company": {
+    "city": "Addis Ababa",
+    "commissionType": "percentage",
+    "commissionValue": "7.50",
+    "createdAt": "2026-01-01T08:30:00.000Z",
+    "id": "<company1>",
+    "licenseNumber": "LIC-1",
+    "name": "Selam Bus",
+    "phoneNumber": "0911111111",
+    "region": "Addis Ababa",
+    "settings": {
+      "maxSeats": 10,
+    },
+    "status": "ACTIVE",
+    "updatedAt": "2026-01-01T08:30:00.000Z",
+  },
+  "companyId": "<company1>",
+  "createdAt": "2026-01-03T08:30:00.000Z",
+  "createdBy": {
+    "createdAt": "2026-01-01T08:30:00.000Z",
+    "email": "ada@example.com",
+    "enable2FA": false,
+    "enabled": true,
+    "firstName": "Ada",
+    "id": "<admin>",
+    "lastName": "Admin",
+    "notificationMethod": "SMS",
+    "passwordSet": false,
+    "phone": "0911000000",
+    "profilePictureUrl": "https://img/ada.png",
+    "realm": "SYSTEM",
+    "role": "SUPER_ADMIN",
+    "updatedAt": "2026-01-01T08:30:00.000Z",
+  },
+  "createdById": "<admin>",
+  "id": "<bus3>",
+  "model": {
+    "class": "vip",
+    "createdAt": "2026-01-02T08:30:00.000Z",
+    "createdById": "<admin>",
+    "enabled": true,
+    "id": "<model2>",
+    "manufacturer": "Hyundai",
+    "model": "Universe",
+    "totalSeats": 49,
+    "updatedAt": "2026-01-03T08:30:00.000Z",
+    "updatedById": "<admin>",
+    "yearOfManufacture": 2022,
+  },
+  "plateNumber": "AA-3",
+  "status": "maintenance",
+  "updatedAt": "2026-01-04T08:30:00.000Z",
+  "updatedById": "<admin>",
+}
+`;
+
+exports[`BusService reads getBusModelById: found and not found 1`] = `
+{
+  "amenities": {
+    "ac": true,
+    "readingLight": true,
+    "recliningSeats": false,
+    "restroom": true,
+    "tv": true,
+    "usbCharging": true,
+    "wifi": false,
+  },
+  "class": "standard",
+  "createdAt": "2026-01-01T08:30:00.000Z",
+  "createdById": "<admin>",
+  "description": "Mid size",
+  "enabled": true,
+  "fuelType": "diesel",
+  "id": "<model1>",
+  "manufacturer": "Toyota",
+  "model": "Coaster",
+  "seatLayout": [
+    [
+      {
+        "type": "driver",
+      },
+      {
+        "type": "door",
+      },
+    ],
+    [
+      {
+        "seatNumber": "1",
+        "type": "seat",
+      },
+      {
+        "type": "aisle",
+      },
+      {
+        "seatNumber": "2",
+        "type": "seat",
+      },
+    ],
+  ],
+  "totalSeats": 30,
+  "updatedAt": "2026-01-01T08:30:00.000Z",
+  "yearOfManufacture": 2019,
+}
+`;
+
+exports[`BusService writes create: errors and the missing user id 1`] = `
+{
+  "error": "BadRequestException",
+  "message": "Bus with plate number AA-1 already exists",
+  "status": 400,
+}
+`;
+
+exports[`BusService writes create: errors and the missing user id 2`] = `
+{
+  "error": "NotFoundException",
+  "message": "Company not found.",
+  "status": 404,
+}
+`;
+
+exports[`BusService writes create: errors and the missing user id 3`] = `
+{
+  "error": "ForbiddenException",
+  "message": "Forbbiden or session timeout",
+  "status": 403,
+}
+`;
+
+exports[`BusService writes create: returns the bus with model and company 1`] = `
+{
+  "busModelId": "<model2>",
+  "busNumber": "202",
+  "company": {
+    "city": "Addis Ababa",
+    "commissionType": "percentage",
+    "commissionValue": "7.50",
+    "createdAt": "2026-01-02T08:30:00.000Z",
+    "id": "<company2>",
+    "licenseNumber": "LIC-2",
+    "name": "Sky Bus",
+    "phoneNumber": "0911111111",
+    "region": "Addis Ababa",
+    "settings": {
+      "maxSeats": 10,
+    },
+    "status": "ACTIVE",
+    "updatedAt": "2026-01-02T08:30:00.000Z",
+  },
+  "companyId": "<company2>",
+  "createdAt": "<date>",
+  "createdById": "<admin>",
+  "id": "<uuid>",
+  "model": {
+    "class": "vip",
+    "createdAt": "2026-01-02T08:30:00.000Z",
+    "createdById": "<admin>",
+    "enabled": true,
+    "id": "<model2>",
+    "manufacturer": "Hyundai",
+    "model": "Universe",
+    "totalSeats": 49,
+    "updatedAt": "2026-01-03T08:30:00.000Z",
+    "updatedById": "<admin>",
+    "yearOfManufacture": 2022,
+  },
+  "plateNumber": "AA-7",
+  "seatLayout": [
+    [
+      {
+        "seatNumber": "1",
+        "type": "seat",
+      },
+      {
+        "seatNumber": "2",
+        "type": "seat",
+      },
+    ],
+  ],
+  "status": "active",
+  "updatedAt": "<date>",
+}
+`;
+
+exports[`BusService writes createBusModel: errors 1`] = `
+{
+  "error": "ConflictException",
+  "message": "Bus model "Coaster" already exists",
+  "status": 409,
+}
+`;
+
+exports[`BusService writes createBusModel: errors 2`] = `
+{
+  "error": "NotFoundException",
+  "message": "User with ID <uuid> not found",
+  "status": 404,
+}
+`;
+
+exports[`BusService writes createBusModel: returns the saved model with its creator 1`] = `
+{
+  "amenities": {
+    "ac": true,
+    "readingLight": true,
+    "recliningSeats": false,
+    "restroom": true,
+    "tv": true,
+    "usbCharging": true,
+    "wifi": false,
+  },
+  "class": "lexury",
+  "createdAt": "<date>",
+  "createdBy": {
+    "createdAt": "2026-01-01T08:30:00.000Z",
+    "email": "ada@example.com",
+    "enable2FA": false,
+    "enabled": true,
+    "firstName": "Ada",
+    "id": "<admin>",
+    "lastName": "Admin",
+    "notificationMethod": "SMS",
+    "passwordSet": false,
+    "phone": "0911000000",
+    "profilePictureUrl": "https://img/ada.png",
+    "realm": "SYSTEM",
+    "role": "SUPER_ADMIN",
+    "updatedAt": "2026-01-01T08:30:00.000Z",
+  },
+  "createdById": "<admin>",
+  "description": "Long distance",
+  "enabled": true,
+  "fuelType": "diesel",
+  "id": "<uuid>",
+  "manufacturer": "Yutong",
+  "model": "ZK6122",
+  "seatLayout": [
+    [
+      {
+        "seatNumber": "1",
+        "type": "seat",
+      },
+      {
+        "seatNumber": "2",
+        "type": "seat",
+      },
+    ],
+  ],
+  "totalSeats": 51,
+  "updatedAt": "<date>",
+  "yearOfManufacture": 2024,
+}
+`;
+
+exports[`BusService writes duplicateBus: copies the source (including its bus number) 1`] = `
+{
+  "busModelId": "<model1>",
+  "busNumber": "201",
+  "company": {
+    "city": "Addis Ababa",
+    "commissionType": "percentage",
+    "commissionValue": "7.50",
+    "createdAt": "2026-01-01T08:30:00.000Z",
+    "id": "<company1>",
+    "licenseNumber": "LIC-1",
+    "name": "Selam Bus",
+    "phoneNumber": "0911111111",
+    "region": "Addis Ababa",
+    "settings": {
+      "maxSeats": 10,
+    },
+    "status": "ACTIVE",
+    "updatedAt": "2026-01-01T08:30:00.000Z",
+  },
+  "companyId": "<company1>",
+  "createdAt": "<date>",
+  "createdById": "<admin>",
+  "id": "<uuid>",
+  "model": {
+    "amenities": {
+      "ac": true,
+      "readingLight": true,
+      "recliningSeats": false,
+      "restroom": true,
+      "tv": true,
+      "usbCharging": true,
+      "wifi": false,
+    },
+    "class": "standard",
+    "createdAt": "2026-01-01T08:30:00.000Z",
+    "createdById": "<admin>",
+    "description": "Mid size",
+    "enabled": true,
+    "fuelType": "diesel",
+    "id": "<model1>",
+    "manufacturer": "Toyota",
+    "model": "Coaster",
+    "seatLayout": [
+      [
+        {
+          "type": "driver",
+        },
+        {
+          "type": "door",
+        },
+      ],
+      [
+        {
+          "seatNumber": "1",
+          "type": "seat",
+        },
+        {
+          "type": "aisle",
+        },
+        {
+          "seatNumber": "2",
+          "type": "seat",
+        },
+      ],
+    ],
+    "totalSeats": 30,
+    "updatedAt": "2026-01-01T08:30:00.000Z",
+    "yearOfManufacture": 2019,
+  },
+  "plateNumber": "AA-9",
+  "seatLayout": [
+    [
+      {
+        "type": "driver",
+      },
+      {
+        "type": "door",
+      },
+    ],
+    [
+      {
+        "seatNumber": "1",
+        "type": "seat",
+      },
+      {
+        "type": "aisle",
+      },
+      {
+        "seatNumber": "2",
+        "type": "seat",
+      },
+    ],
+  ],
+  "status": "active",
+  "updatedAt": "<date>",
+}
+`;
+
+exports[`BusService writes duplicateBus: errors and the missing source id 1`] = `
+{
+  "error": "ForbiddenException",
+  "message": "Forbbiden or session timeout",
+  "status": 403,
+}
+`;
+
+exports[`BusService writes duplicateBus: errors and the missing source id 2`] = `
+{
+  "error": "ForbiddenException",
+  "message": "Forbbiden or session timeout",
+  "status": 403,
+}
+`;
+
+exports[`BusService writes duplicateBus: errors and the missing source id 3`] = `
+{
+  "error": "NotFoundException",
+  "message": "Company not found.",
+  "status": 404,
+}
+`;
+
+exports[`BusService writes duplicateBus: errors and the missing source id 4`] = `
+{
+  "error": "NotFoundException",
+  "message": "Source bus not found.",
+  "status": 404,
+}
+`;
+
+exports[`BusService writes duplicateBus: errors and the missing source id 5`] = `
+{
+  "error": "BadRequestException",
+  "message": "Duplicate bus number or plate number",
+  "status": 400,
+}
+`;
+
+exports[`BusService writes duplicateBus: errors and the missing source id 6`] = `
+{
+  "error": "BadRequestException",
+  "message": "Duplicate bus number or plate number",
+  "status": 400,
+}
+`;
+
+exports[`BusService writes toggleBusModelStatus: flips enabled; errors 1`] = `
+{
+  "amenities": {
+    "ac": true,
+    "readingLight": true,
+    "recliningSeats": false,
+    "restroom": true,
+    "tv": true,
+    "usbCharging": true,
+    "wifi": false,
+  },
+  "class": "standard",
+  "createdAt": "2026-01-01T08:30:00.000Z",
+  "createdById": "<admin>",
+  "description": "Mid size",
+  "enabled": false,
+  "fuelType": "diesel",
+  "id": "<model1>",
+  "manufacturer": "Toyota",
+  "model": "Coaster",
+  "seatLayout": [
+    [
+      {
+        "type": "driver",
+      },
+      {
+        "type": "door",
+      },
+    ],
+    [
+      {
+        "seatNumber": "1",
+        "type": "seat",
+      },
+      {
+        "type": "aisle",
+      },
+      {
+        "seatNumber": "2",
+        "type": "seat",
+      },
+    ],
+  ],
+  "totalSeats": 30,
+  "updatedAt": "2026-01-01T08:30:00.000Z",
+  "updatedById": "<admin>",
+  "yearOfManufacture": 2019,
+}
+`;
+
+exports[`BusService writes toggleBusModelStatus: flips enabled; errors 2`] = `
+{
+  "error": "NotFoundException",
+  "message": "Bus model with ID <uuid> not found",
+  "status": 404,
+}
+`;
+
+exports[`BusService writes toggleBusModelStatus: flips enabled; errors 3`] = `
+{
+  "error": "NotFoundException",
+  "message": "Invalid user",
+  "status": 404,
+}
+`;
+
+exports[`BusService writes toggleBusStatus: sets the status; errors 1`] = `
+{
+  "busModelId": "<model2>",
+  "busNumber": "103",
+  "companyId": "<company1>",
+  "createdAt": "2026-01-04T08:30:00.000Z",
+  "createdById": "<admin>",
+  "id": "<bus4>",
+  "plateNumber": "AA-4",
+  "seatLayout": [
+    [
+      {
+        "seatNumber": "1",
+        "type": "seat",
+      },
+      {
+        "seatNumber": "2",
+        "type": "seat",
+      },
+    ],
+  ],
+  "status": "retired",
+  "updatedAt": "<date>",
+  "updatedById": "<admin>",
+}
+`;
+
+exports[`BusService writes toggleBusStatus: sets the status; errors 2`] = `
+{
+  "error": "NotFoundException",
+  "message": "Bus with ID <uuid> not found",
+  "status": 404,
+}
+`;
+
+exports[`BusService writes toggleBusStatus: sets the status; errors 3`] = `
+{
+  "error": "NotFoundException",
+  "message": "Invalid user",
+  "status": 404,
+}
+`;
+
+exports[`BusService writes update: applyForAll changes every company bus of the old model 1`] = `
+[
+  {
+    "busModelId": "<model2>",
+    "busNumber": "101X",
+    "companyId": "<company1>",
+    "createdAt": "2026-01-01T08:30:00.000Z",
+    "createdById": "<admin>",
+    "id": "<bus1>",
+    "plateNumber": "AA-1X",
+    "seatLayout": [
+      [
+        {
+          "seatNumber": "1",
+          "type": "seat",
+        },
+        {
+          "seatNumber": "2",
+          "type": "seat",
+        },
+      ],
+    ],
+    "status": "active",
+    "updatedAt": "<date>",
+  },
+]
+`;
+
+exports[`BusService writes update: applyForAll changes every company bus of the old model 2`] = `
+{
+  "bus2OtherCompany": {
+    "busModelId": "<model1>",
+    "busNumber": "201",
+    "plateNumber": "AA-2",
+    "seatLayout": [
+      [
+        {
+          "type": "driver",
+        },
+        {
+          "type": "door",
+        },
+      ],
+      [
+        {
+          "seatNumber": "1",
+          "type": "seat",
+        },
+        {
+          "type": "aisle",
+        },
+        {
+          "seatNumber": "2",
+          "type": "seat",
+        },
+      ],
+    ],
+  },
+  "bus3OtherModel": {
+    "busModelId": "<model2>",
+    "busNumber": "102",
+    "plateNumber": "AA-3",
+  },
+  "bus4": {
+    "busModelId": "<model2>",
+    "busNumber": "103",
+    "plateNumber": "AA-4",
+    "seatLayout": [
+      [
+        {
+          "seatNumber": "1",
+          "type": "seat",
+        },
+        {
+          "seatNumber": "2",
+          "type": "seat",
+        },
+      ],
+    ],
+  },
+}
+`;
+
+exports[`BusService writes update: errors 1`] = `
+{
+  "error": "ForbiddenException",
+  "message": "Forbbiden or session timeout",
+  "status": 403,
+}
+`;
+
+exports[`BusService writes update: errors 2`] = `
+{
+  "error": "NotFoundException",
+  "message": "Bus not found",
+  "status": 404,
+}
+`;
+
+exports[`BusService writes update: errors 3`] = `
+{
+  "error": "NotFoundException",
+  "message": "Company not found.",
+  "status": 404,
+}
+`;
+
+exports[`BusService writes update: one bus only 1`] = `
+[
+  {
+    "busModelId": "<model1>",
+    "busNumber": "102B",
+    "companyId": "<company1>",
+    "createdAt": "2026-01-03T08:30:00.000Z",
+    "createdById": "<admin>",
+    "id": "<bus3>",
+    "plateNumber": "AA-3",
+    "seatLayout": [
+      [
+        {
+          "type": "driver",
+        },
+        {
+          "type": "door",
+        },
+      ],
+      [
+        {
+          "seatNumber": "1",
+          "type": "seat",
+        },
+        {
+          "type": "aisle",
+        },
+        {
+          "seatNumber": "2",
+          "type": "seat",
+        },
+      ],
+    ],
+    "status": "maintenance",
+    "updatedAt": "<date>",
+    "updatedById": "<admin>",
+  },
+]
+`;
+
+exports[`BusService writes update: one bus only 2`] = `
+{
+  "busModelId": "<model2>",
+  "busNumber": "103",
+  "plateNumber": "AA-4",
+  "seatLayout": [
+    [
+      {
+        "seatNumber": "1",
+        "type": "seat",
+      },
+      {
+        "seatNumber": "2",
+        "type": "seat",
+      },
+    ],
+  ],
+}
+`;
+
+exports[`BusService writes updateBusModel: partial update, returns the model 1`] = `
+{
+  "class": "vip",
+  "createdAt": "2026-01-02T08:30:00.000Z",
+  "createdById": "<admin>",
+  "description": "Refitted",
+  "enabled": true,
+  "id": "<model2>",
+  "manufacturer": "Hyundai",
+  "model": "Universe",
+  "totalSeats": 45,
+  "updatedAt": "2026-01-03T08:30:00.000Z",
+  "updatedById": "<admin>",
+  "yearOfManufacture": 2022,
+}
+`;
+
+exports[`BusService writes updateBusModel: partial update, returns the model 2`] = `
+{
+  "error": "NotFoundException",
+  "message": "Bus model with ID <uuid> not found",
+  "status": 404,
+}
+`;
+
+exports[`BusService writes updateBusModel: partial update, returns the model 3`] = `
+{
+  "error": "NotFoundException",
+  "message": "User with ID <uuid> not found",
+  "status": 404,
+}
+`;
+
+exports[`RouteService reads getRouteDetail: stops resolved through cities; empty stops; not found 1`] = `
+{
+  "createdAt": "2026-01-05T08:30:00.000Z",
+  "createdBy": {
+    "email": "ada@example.com",
+    "firstName": "Ada",
+    "id": "<admin>",
+    "lastName": "Admin",
+    "phone": "0911000000",
+    "profilePictureUrl": "https://img/ada.png",
+  },
+  "description": "Express",
+  "destinationCity": {
+    "cityName": "Adama",
+    "id": "<cityAdama>",
+    "region": "Oromia",
+  },
+  "destinationTerminal": {
+    "id": "<terminalAdama>",
+    "latitude": 8.54,
+    "longitude": 39.27,
+    "name": "Adama Main",
+  },
+  "distance": 100,
+  "duration": 120,
+  "estimatedDurationMinutes": 120,
+  "id": "<route1>",
+  "isActive": true,
+  "originCity": {
+    "cityName": "Addis Ababa",
+    "id": "<cityAddis>",
+    "region": "Addis Ababa",
+  },
+  "originTerminal": {
+    "id": "<terminalAddis>",
+    "latitude": 9.03,
+    "longitude": 38.79,
+    "name": "Lamberet",
+  },
+  "price": "350.50",
+  "stops": [
+    {
+      "cityId": "<cityHawassa>",
+      "cityName": "Hawassa",
+      "distanceFromOrigin": 50,
+    },
+  ],
+  "updatedAt": "2026-01-05T08:30:00.000Z",
+  "updatedBy": {},
+}
+`;
+
+exports[`RouteService reads getRouteDetail: stops resolved through cities; empty stops; not found 2`] = `
+{
+  "createdAt": "2026-01-06T08:30:00.000Z",
+  "createdBy": {
+    "email": "ada@example.com",
+    "firstName": "Ada",
+    "id": "<admin>",
+    "lastName": "Admin",
+    "phone": "0911000000",
+    "profilePictureUrl": "https://img/ada.png",
+  },
+  "destinationCity": {
+    "cityName": "Hawassa",
+    "id": "<cityHawassa>",
+    "region": "Sidama",
+  },
+  "destinationTerminal": {
+    "id": "<terminalHawassa>",
+    "latitude": 7.06,
+    "longitude": 38.48,
+    "name": "Hawassa Station",
+  },
+  "distance": 180,
+  "duration": 200,
+  "estimatedDurationMinutes": 200,
+  "id": "<route2>",
+  "isActive": false,
+  "originCity": {
+    "cityName": "Adama",
+    "id": "<cityAdama>",
+    "region": "Oromia",
+  },
+  "originTerminal": {
+    "id": "<terminalAdama>",
+    "latitude": 8.54,
+    "longitude": 39.27,
+    "name": "Adama Main",
+  },
+  "price": "100.00",
+  "stops": [],
+  "updatedAt": "2026-01-07T08:30:00.000Z",
+  "updatedBy": {
+    "email": "ada@example.com",
+    "firstName": "Ada",
+    "id": "<admin>",
+    "lastName": "Admin",
+    "phone": "0911000000",
+    "profilePictureUrl": "https://img/ada.png",
+  },
+}
+`;
+
+exports[`RouteService reads getRouteDetail: stops resolved through cities; empty stops; not found 3`] = `
+{
+  "error": "NotFoundException",
+  "message": "Route with id = <uuid> not found.",
+  "status": 404,
+}
+`;
+
+exports[`RouteService reads getRoutes: defaults 1`] = `
+{
+  "data": [
+    {
+      "createdAt": "2026-01-06T08:30:00.000Z",
+      "createdBy": {
+        "email": "ada@example.com",
+        "firstName": "Ada",
+        "id": "d.createdBy.id",
+        "lastName": "Admin",
+        "phone": "0911000000",
+        "profilePictureUrl": "https://img/ada.png",
+      },
+      "destinationCity": {
+        "cityName": "Hawassa",
+        "id": "<cityHawassa>",
+        "region": "Sidama",
+      },
+      "destinationTerminal": {
+        "id": "<terminalHawassa>",
+        "latitude": 7.06,
+        "longitude": 38.48,
+        "name": "Hawassa Station",
+      },
+      "distance": 180,
+      "estimatedDurationMinutes": 200,
+      "id": "<route2>",
+      "isActive": false,
+      "originCity": {
+        "cityName": "Adama",
+        "id": "<cityAdama>",
+        "region": "Oromia",
+      },
+      "originTerminal": {
+        "id": "<terminalAdama>",
+        "latitude": 8.54,
+        "longitude": 39.27,
+        "name": "Adama Main",
+      },
+      "price": "100.00",
+      "stops": [],
+      "updatedAt": "2026-01-07T08:30:00.000Z",
+      "updatedBy": {
+        "email": "ada@example.com",
+        "firstName": "Ada",
+        "id": "<admin>",
+        "lastName": "Admin",
+        "phone": "0911000000",
+        "profilePictureUrl": "https://img/ada.png",
+      },
+    },
+    {
+      "createdAt": "2026-01-05T08:30:00.000Z",
+      "createdBy": {
+        "email": "ada@example.com",
+        "firstName": "Ada",
+        "id": "d.createdBy.id",
+        "lastName": "Admin",
+        "phone": "0911000000",
+        "profilePictureUrl": "https://img/ada.png",
+      },
+      "description": "Express",
+      "destinationCity": {
+        "cityName": "Adama",
+        "id": "<cityAdama>",
+        "region": "Oromia",
+      },
+      "destinationTerminal": {
+        "id": "<terminalAdama>",
+        "latitude": 8.54,
+        "longitude": 39.27,
+        "name": "Adama Main",
+      },
+      "distance": 100,
+      "estimatedDurationMinutes": 120,
+      "id": "<route1>",
+      "isActive": true,
+      "originCity": {
+        "cityName": "Addis Ababa",
+        "id": "<cityAddis>",
+        "region": "Addis Ababa",
+      },
+      "originTerminal": {
+        "id": "<terminalAddis>",
+        "latitude": 9.03,
+        "longitude": 38.79,
+        "name": "Lamberet",
+      },
+      "price": "350.50",
+      "stops": [
+        {
+          "cityId": "<cityHawassa>",
+          "cityName": "Hawassa",
+          "distanceFromOrigin": 50,
+        },
+      ],
+      "updatedAt": "2026-01-05T08:30:00.000Z",
+      "updatedBy": {},
+    },
+  ],
+  "meta": {
+    "hasNextPage": false,
+    "hasPreviousPage": false,
+    "limit": 10,
+    "page": 1,
+    "totalItems": 2,
+    "totalPages": 1,
+  },
+}
+`;
+
+exports[`RouteService reads getRoutes: distance ASC, page 2 1`] = `
+{
+  "data": [
+    {
+      "createdAt": "2026-01-06T08:30:00.000Z",
+      "createdBy": {
+        "email": "ada@example.com",
+        "firstName": "Ada",
+        "id": "d.createdBy.id",
+        "lastName": "Admin",
+        "phone": "0911000000",
+        "profilePictureUrl": "https://img/ada.png",
+      },
+      "destinationCity": {
+        "cityName": "Hawassa",
+        "id": "<cityHawassa>",
+        "region": "Sidama",
+      },
+      "destinationTerminal": {
+        "id": "<terminalHawassa>",
+        "latitude": 7.06,
+        "longitude": 38.48,
+        "name": "Hawassa Station",
+      },
+      "distance": 180,
+      "estimatedDurationMinutes": 200,
+      "id": "<route2>",
+      "isActive": false,
+      "originCity": {
+        "cityName": "Adama",
+        "id": "<cityAdama>",
+        "region": "Oromia",
+      },
+      "originTerminal": {
+        "id": "<terminalAdama>",
+        "latitude": 8.54,
+        "longitude": 39.27,
+        "name": "Adama Main",
+      },
+      "price": "100.00",
+      "stops": [],
+      "updatedAt": "2026-01-07T08:30:00.000Z",
+      "updatedBy": {
+        "email": "ada@example.com",
+        "firstName": "Ada",
+        "id": "<admin>",
+        "lastName": "Admin",
+        "phone": "0911000000",
+        "profilePictureUrl": "https://img/ada.png",
+      },
+    },
+  ],
+  "meta": {
+    "hasNextPage": false,
+    "hasPreviousPage": true,
+    "limit": 1,
+    "page": 2,
+    "totalItems": 2,
+    "totalPages": 2,
+  },
+}
+`;
+
+exports[`RouteService writes create: a database error is a 500 1`] = `
+{
+  "error": "InternalServerErrorException",
+  "message": "Internal Server Error",
+  "status": 500,
+}
+`;
+
+exports[`RouteService writes create: rejections are returned, not thrown 1`] = `
+{
+  "message": "Route already exists",
+  "name": "BadRequestException",
+  "options": {},
+  "response": {
+    "error": "Bad Request",
+    "message": "Route already exists",
+    "statusCode": 400,
+  },
+  "status": 400,
+}
+`;
+
+exports[`RouteService writes create: rejections are returned, not thrown 2`] = `
+{
+  "message": "Forbbiden or session timeout",
+  "name": "ForbiddenException",
+  "options": {},
+  "response": {
+    "error": "Forbidden",
+    "message": "Forbbiden or session timeout",
+    "statusCode": 403,
+  },
+  "status": 403,
+}
+`;
+
+exports[`RouteService writes create: returns the saved route 1`] = `
+{
+  "companyId": "<company1>",
+  "createdAt": "<date>",
+  "createdById": "<admin>",
+  "description": "Return",
+  "destinationCityId": "<cityAddis>",
+  "destinationTerminalId": "<terminalAddis>",
+  "distance": 100,
+  "estimatedDurationMinutes": 90,
+  "id": "<uuid>",
+  "isActive": true,
+  "originCityId": "<cityAdama>",
+  "originTerminalId": "<terminalAdama>",
+  "price": "250.00",
+  "stops": [
+    {
+      "cityName": "Mojo",
+      "distanceFromOrigin": 30,
+    },
+  ],
+  "updatedAt": "<date>",
+}
+`;
+
+exports[`RouteService writes getRouteDetail: stops saved by create have no cityId 1`] = `
+{
+  "createdAt": "<date>",
+  "createdBy": {
+    "email": "ada@example.com",
+    "firstName": "Ada",
+    "id": "<admin>",
+    "lastName": "Admin",
+    "phone": "0911000000",
+    "profilePictureUrl": "https://img/ada.png",
+  },
+  "description": "Return",
+  "destinationCity": {
+    "cityName": "Addis Ababa",
+    "id": "<cityAddis>",
+    "region": "Addis Ababa",
+  },
+  "destinationTerminal": {
+    "id": "<terminalAddis>",
+    "latitude": 9.03,
+    "longitude": 38.79,
+    "name": "Lamberet",
+  },
+  "distance": 100,
+  "duration": 90,
+  "estimatedDurationMinutes": 90,
+  "id": "<uuid>",
+  "isActive": true,
+  "originCity": {
+    "cityName": "Adama",
+    "id": "<cityAdama>",
+    "region": "Oromia",
+  },
+  "originTerminal": {
+    "id": "<terminalAdama>",
+    "latitude": 8.54,
+    "longitude": 39.27,
+    "name": "Adama Main",
+  },
+  "price": "250.00",
+  "stops": [
+    {
+      "distanceFromOrigin": 30,
+    },
+  ],
+  "updatedAt": "<date>",
+  "updatedBy": {},
+}
+`;
+
+exports[`RouteService writes getRouteDetail: stops saved by create have no cityId 2`] = `"no error"`;
+
+exports[`RouteService writes toggleRouteStatus: flips isActive; errors 1`] = `
+{
+  "companyId": "<company1>",
+  "createdAt": "2026-01-05T08:30:00.000Z",
+  "createdById": "<admin>",
+  "description": "Express",
+  "destinationCityId": "<cityAdama>",
+  "destinationTerminalId": "<terminalAdama>",
+  "distance": 100,
+  "estimatedDurationMinutes": 120,
+  "id": "<route1>",
+  "isActive": false,
+  "originCityId": "<cityAddis>",
+  "originTerminalId": "<terminalAddis>",
+  "price": "350.50",
+  "stops": [
+    {
+      "cityId": "<cityHawassa>",
+      "cityName": "Hawassa",
+      "distanceFromOrigin": 50,
+      "stopOrder": 1,
+    },
+  ],
+  "updatedAt": "<date>",
+  "updatedById": "<admin>",
+}
+`;
+
+exports[`RouteService writes toggleRouteStatus: flips isActive; errors 2`] = `
+{
+  "error": "NotFoundException",
+  "message": "Route with ID <uuid> not found",
+  "status": 404,
+}
+`;
+
+exports[`RouteService writes toggleRouteStatus: flips isActive; errors 3`] = `
+{
+  "error": "NotFoundException",
+  "message": "Invalid user",
+  "status": 404,
+}
+`;
+
+exports[`RouteService writes update: rejections are returned, not thrown 1`] = `
+{
+  "message": "Route not found",
+  "name": "BadRequestException",
+  "options": {},
+  "response": {
+    "error": "Bad Request",
+    "message": "Route not found",
+    "statusCode": 400,
+  },
+  "status": 400,
+}
+`;
+
+exports[`RouteService writes update: rejections are returned, not thrown 2`] = `
+{
+  "message": "Forbbiden or session timeout",
+  "name": "ForbiddenException",
+  "options": {},
+  "response": {
+    "error": "Forbidden",
+    "message": "Forbbiden or session timeout",
+    "statusCode": 403,
+  },
+  "status": 403,
+}
+`;
+
+exports[`RouteService writes update: returns the route; terminals and company are not changed 1`] = `
+{
+  "companyId": "<company2>",
+  "createdAt": "2026-01-06T08:30:00.000Z",
+  "createdById": "<admin>",
+  "destinationCityId": "<cityAdama>",
+  "destinationTerminalId": "<terminalHawassa>",
+  "distance": 100,
+  "estimatedDurationMinutes": 90,
+  "id": "<route2>",
+  "isActive": false,
+  "originCityId": "<cityHawassa>",
+  "originTerminalId": "<terminalAdama>",
+  "price": "120.25",
+  "stops": [],
+  "updatedAt": "<date>",
+  "updatedById": "<admin>",
+}
+`;

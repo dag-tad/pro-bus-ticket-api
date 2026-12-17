@@ -10,7 +10,12 @@ import {
   Query,
   UseGuards,
 } from '@nestjs/common';
-import { BusService } from './bus.service';
+import {
+  BusDetailResponse,
+  BusModelRow,
+  BusRow,
+  BusService,
+} from './bus.service';
 import { AccessGuard } from '../auth/guard/access.guard';
 import { AccessTokenJWTGuard } from '../auth/guard/access-token-jwt.guard';
 import { RequireAccess } from '../decorators/access.decorator';
@@ -29,9 +34,7 @@ import { CreateBusDTO } from 'src/dto/create-bus.dto';
 import { CurrentUser } from 'src/decorators/current-user.decorator';
 import { PaginationDto } from 'src/dto/pagination.dto';
 import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
-import { BusModel } from 'src/entity/bus-model.entity';
 import { User } from 'src/entity/user.entity';
-import { Bus } from 'src/entity/bus.entity';
 import { DuplicateBusDTO } from 'src/dto/duplicate-bus.dto';
 import { UpdateBusDTO } from 'src/dto/update-bus.dto';
 import { UpdateBusStatusDto } from 'src/dto/update-bus-status.dto';
@@ -60,7 +63,7 @@ export class BusController {
   @Get('detail/:id')
   async getBusById(
     @Param('id', ParseUUIDPipe) id: string,
-  ): Promise<{ data: Bus }> {
+  ): Promise<{ data: BusDetailResponse }> {
     const result = await this.busService.getBusById(id);
 
     if (!result) {
@@ -153,7 +156,7 @@ export class BusController {
   @Get('model/:id')
   async getBusModelById(
     @Param('id', ParseUUIDPipe) id: string,
-  ): Promise<{ data: BusModel }> {
+  ): Promise<{ data: BusModelRow }> {
     const result = await this.busService.getBusModelById(id);
 
     if (!result) {
@@ -267,7 +270,7 @@ export class BusController {
     @CurrentUser('userId') userId: string,
     @Param('id', ParseUUIDPipe) id: string,
     @Body() data: UpdateBusStatusDto
-  ): Promise<{ data: Bus }> {
+  ): Promise<{ data: BusRow }> {
     const result = await this.busService.toggleBusStatus(id, userId, data.status);
 
     if (!result) {

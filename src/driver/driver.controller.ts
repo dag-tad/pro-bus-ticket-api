@@ -28,11 +28,9 @@ import { REALM } from 'src/enums/realm.enum';
 import { ROLE } from 'src/enums/role.enum';
 import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
 import { PaginationDto } from 'src/dto/pagination.dto';
-import { Route } from 'src/entity/route.entity';
 import { DriverService } from './driver.service';
 import { CreateDriverDTO } from 'src/dto/create-driver.dto';
 import { AssignDriverToBusDTO } from 'src/dto/assign-driver-to-bus.dto';
-import { Driver } from 'src/entity/driver.entity';
 import { DriverStatus } from 'src/enums/driver-status.enum';
 import { UpdateDriverStatusSchema } from 'src/dto/update-driver-status.dto';
 
@@ -149,8 +147,8 @@ export class DriverController {
     return {
       data: {
         id: result.id,
-        companyId: result.companyId,
-        userId: result.userId,
+        // companyId and userId were listed here but never loaded, so they were
+        // always missing from the response; they are left out explicitly.
         licenseNumber: result.licenseNumber,
         licenseClass: result.licenseClass,
         status: result.status,

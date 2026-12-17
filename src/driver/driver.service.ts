@@ -3,35 +3,121 @@ import {
   Injectable,
   InternalServerErrorException,
 } from '@nestjs/common';
-import { InjectRepository } from '@nestjs/typeorm';
 import { CreateDriverDTO } from 'src/dto/create-driver.dto';
 import { PaginationDto } from 'src/dto/pagination.dto';
-import { DriverBus } from 'src/entity/driver-bus.entity';
-import { Driver } from 'src/entity/driver.entity';
-import { TransportCompany } from 'src/entity/transport-company.entity';
-import { User } from 'src/entity/user.entity';
 import { DriverStatus } from 'src/enums/driver-status.enum';
-import { REALM } from 'src/enums/realm.enum';
-import { ROLE } from 'src/enums/role.enum';
-import { CompanyStatus } from 'src/enums/transport-company.enum';
 import { PaginatedResponse } from 'src/interfaces/paginatedResponse.interface';
-import { DataSource, getConnection, Repository } from 'typeorm';
+import { PrismaService } from 'src/prisma/prisma.service';
+import { Prisma } from 'src/generated/prisma/client';
+import { DriverStatus as DbDriverStatus } from 'src/generated/prisma/enums';
+import { buildPaginatedResponse, toSkipTake } from 'src/common/pagination';
+import {
+  toTransportCompanyResponse,
+  userPublicSelect,
+} from 'src/prisma/selects';
+
+/**
+ * The fields TypeORM selected for the driver list and detail. `userId` and
+ * `companyId` were not selected (the controller's `userId`/`companyId` were always
+ * undefined), and the bus `model` relation was never loaded.
+ */
+const driverBusSelect = {
+  id: true,
+  isActive: true,
+  assignedAt: true,
+  unassignedAt: true,
+  bus: { select: { id: true, plateNumber: true, busNumber: true } },
+} satisfies Prisma.DriverBusSelect;
+
+const driverFields = {
+  id: true,
+  licenseNumber: true,
+  licenseClass: true,
+  status: true,
+  drivingLicensIssuedOn: true,
+  drivingLicenseExpresOn: true,
+  createdAt: true,
+  updatedAt: true,
+} satisfies Prisma.DriverSelect;
+
+const driverListSelect = {
+  ...driverFields,
+  user: {
+    select: {
+      id: true,
+      firstName: true,
+      lastName: true,
+      phone: true,
+      email: true,
+      profilePictureUrl: true,
+    },
+  },
+  driverBuses: { select: driverBusSelect },
+} satisfies Prisma.DriverSelect;
+
+const driverDetailSelect = {
+  ...driverFields,
+  user: {
+    select: {
+      id: true,
+      firstName: true,
+      lastName: true,
+      phone: true,
+      email: true,
+      gender: true,
+      profilePictureUrl: true,
+    },
+  },
+  driverBuses: { select: driverBusSelect },
+} satisfies Prisma.DriverSelect;
+
+export type DriverDetail = Prisma.DriverGetPayload<{
+  select: typeof driverDetailSelect;
+}>;
+type DriverListRow = Prisma.DriverGetPayload<{
+  select: typeof driverListSelect;
+}>;
+export type DriverRow = Prisma.DriverGetPayload<object>;
+
+export type DriverListItem = Omit<DriverListRow, 'driverBuses'> & {
+  assignedBus: {
+    id: string;
+    plateNumber: string;
+    busNumber: string;
+    assignedAt: Date;
+    isActive: boolean;
+  } | null;
+};
+
+type SortField = Prisma.DriverOrderByWithRelationInput;
+
+/**
+ * Sort keys of the driver list. Unknown keys fall back to createdAt, as before.
+ * `plateNumber` and `busNumber` (a driver can have many bus assignments) cannot be
+ * ordered on directly; nothing sends them, and they now fall back to createdAt too.
+ */
+const SORT_FIELDS: Record<string, (dir: Prisma.SortOrder) => SortField> = {
+  firstName: (dir) => ({ user: { firstName: dir } }),
+  lastName: (dir) => ({ user: { lastName: dir } }),
+  phone: (dir) => ({ user: { phone: dir } }),
+  licenseNumber: (dir) => ({ licenseNumber: dir }),
+  licenseClass: (dir) => ({ licenseClass: dir }),
+  status: (dir) => ({ status: dir }),
+  createdAt: (dir) => ({ createdAt: dir }),
+  updatedAt: (dir) => ({ updatedAt: dir }),
+};
+
+const toDbDriverStatus = (status: DriverStatus) =>
+  status as string as DbDriverStatus;
 
 @Injectable()
 export class DriverService {
-  constructor(
-    @InjectRepository(Driver) private repo: Repository<Driver>,
-    @InjectRepository(User) private userRepo: Repository<User>,
-    @InjectRepository(TransportCompany)
-    private companyRepo: Repository<TransportCompany>,
-    @InjectRepository(DriverBus) private driverBusRepo: Repository<DriverBus>,
-    private readonly dataSource: DataSource,
-  ) {}
+  constructor(private readonly prisma: PrismaService) {}
 
   async paginate(
     companyId: string,
     options: PaginationDto,
-  ): Promise<PaginatedResponse<any>> {
+  ): Promise<PaginatedResponse<DriverListItem>> {
     const {
       page = 1,
       limit = 10,
@@ -40,158 +126,81 @@ export class DriverService {
       sortOrder = 'DESC',
     } = options;
 
-    const skip = (page - 1) * limit;
-
-    const queryBuilder = this.repo
-      .createQueryBuilder('driver')
-      .leftJoinAndSelect('driver.user', 'user')
-      .leftJoinAndSelect('driver.driverBuses', 'driverBus') // ✅ Join driverBuses
-      .leftJoinAndSelect('driverBus.bus', 'bus') // ✅ Join bus through driverBus
-      .select([
-        'driver.id',
-        'driver.licenseNumber',
-        'driver.licenseClass',
-        'driver.status',
-        'driver.drivingLicensIssuedOn',
-        'driver.drivingLicenseExpresOn',
-        'driver.createdAt',
-        'driver.updatedAt',
-        'user.id',
-        'user.firstName',
-        'user.lastName',
-        'user.phone',
-        'user.email',
-        'user.profilePictureUrl',
-        'driverBus.id',
-        'driverBus.isActive',
-        'driverBus.assignedAt',
-        'driverBus.unassignedAt',
-        'bus.id',
-        'bus.plateNumber',
-        'bus.busNumber',
-        'bus.model',
-      ])
-      .where('driver.companyId = :companyId', { companyId });
-
-    if (search) {
-      queryBuilder.andWhere(
-        `(user.firstName ILIKE :search OR 
-      user.lastName ILIKE :search OR 
-      user.phone ILIKE :search OR 
-      driver.licenseNumber ILIKE :search OR
-      driver.licenseClass ILIKE :search OR
-      bus.plateNumber ILIKE :search OR
-      bus.busNumber ILIKE :search)`,
-        { search: `%${search}%` },
-      );
+    // TypeORM compared companyId with NULL for a user without a company: no rows.
+    if (!companyId) {
+      return buildPaginatedResponse([], 0, page, limit);
     }
 
-    const totalItems = await queryBuilder.getCount();
-
-    const sortMapping: Record<string, string> = {
-      firstName: 'user.firstName',
-      lastName: 'user.lastName',
-      phone: 'user.phone',
-      licenseNumber: 'driver.licenseNumber',
-      licenseClass: 'driver.licenseClass',
-      status: 'driver.status',
-      createdAt: 'driver.createdAt',
-      updatedAt: 'driver.updatedAt',
-      plateNumber: 'bus.plateNumber',
-      busNumber: 'bus.busNumber',
+    const contains = (value: string) => ({
+      contains: value,
+      mode: 'insensitive' as const,
+    });
+    const where: Prisma.DriverWhereInput = {
+      companyId,
+      ...(search
+        ? {
+            OR: [
+              { user: { firstName: contains(search) } },
+              { user: { lastName: contains(search) } },
+              { user: { phone: contains(search) } },
+              { licenseNumber: contains(search) },
+              { licenseClass: contains(search) },
+              {
+                driverBuses: {
+                  some: { bus: { plateNumber: contains(search) } },
+                },
+              },
+              {
+                driverBuses: { some: { bus: { busNumber: contains(search) } } },
+              },
+            ],
+          }
+        : {}),
     };
 
-    const sortField = sortMapping[sortBy] || 'driver.createdAt';
+    const direction: Prisma.SortOrder = sortOrder === 'ASC' ? 'asc' : 'desc';
+    const sortField = (SORT_FIELDS[sortBy] ?? SORT_FIELDS.createdAt)(direction);
 
-    // ✅ Get paginated data
-    const data = await queryBuilder
-      .orderBy(sortField, sortOrder)
-      .addOrderBy('driver.id', 'ASC')
-      .skip(skip)
-      .take(limit)
-      .getMany();
+    const [rows, totalItems] = await this.prisma.$transaction([
+      this.prisma.driver.findMany({
+        where,
+        select: driverListSelect,
+        orderBy: [sortField, { id: 'asc' }],
+        ...toSkipTake(page, limit),
+      }),
+      this.prisma.driver.count({ where }),
+    ]);
 
-    // ✅ Transform data to include only active bus assignment
-    const transformedData = data.map((driver) => {
-      // Find the active bus assignment (isActive = true)
-      const activeBusAssignment = driver.driverBuses?.find(
-        (db) => db.isActive === true,
-      );
-
-      // Remove driverBuses from response if you want cleaner data
-      const { driverBuses, ...driverWithoutBuses } = driver;
-
+    // Only the active bus assignment is returned.
+    const data = rows.map(({ driverBuses, ...driver }) => {
+      const active = driverBuses.find((db) => db.isActive === true);
       return {
-        ...driverWithoutBuses,
-        assignedBus: activeBusAssignment
+        ...driver,
+        assignedBus: active
           ? {
-              id: activeBusAssignment.bus.id,
-              plateNumber: activeBusAssignment.bus.plateNumber,
-              busNumber: activeBusAssignment.bus.busNumber,
-              model: activeBusAssignment.bus.model,
-              assignedAt: activeBusAssignment.assignedAt,
-              isActive: activeBusAssignment.isActive,
+              id: active.bus.id,
+              plateNumber: active.bus.plateNumber,
+              busNumber: active.bus.busNumber,
+              assignedAt: active.assignedAt,
+              isActive: active.isActive,
             }
-          : null, // No active bus assigned
-        // Optionally include all assignments if needed
-        // allBusAssignments: driverBuses,
+          : null,
       };
     });
 
-    const totalPages = Math.ceil(totalItems / limit);
-    const hasNextPage = page < totalPages;
-    const hasPreviousPage = page > 1;
-
-    return {
-      data: transformedData,
-      meta: {
-        limit,
-        totalItems,
-        totalPages,
-        hasNextPage,
-        hasPreviousPage,
-        page,
-      },
-    };
+    return buildPaginatedResponse(data, totalItems, page, limit);
   }
 
-  async getDriverById(id: string): Promise<Driver | null> {
-    // return await this.repo.findOneBy({ id });
-    const queryBuilder = this.repo
-      .createQueryBuilder('driver')
-      .leftJoinAndSelect('driver.user', 'user')
-      .leftJoinAndSelect('driver.driverBuses', 'driverBus') // ✅ Join driverBuses
-      .leftJoinAndSelect('driverBus.bus', 'bus') 
-      .select([
-        'driver.id',
-        'driver.licenseNumber',
-        'driver.licenseClass',
-        'driver.status',
-        'driver.drivingLicensIssuedOn',
-        'driver.drivingLicenseExpresOn',
-        'driver.createdAt',
-        'driver.updatedAt',
-        'user.id',
-        'user.firstName',
-        'user.lastName',
-        'user.phone',
-        'user.email',
-        'user.gender',
-        'user.profilePictureUrl',
-        'driverBus.id',
-        'driverBus.isActive',
-        'driverBus.assignedAt',
-        'driverBus.unassignedAt',
-        'bus.id',
-        'bus.plateNumber',
-        'bus.busNumber',
-        'bus.model',
-      ])
-      .where('driver.id = :id', { id });
-
-      return await queryBuilder.getOne()
+  async getDriverById(id: string): Promise<DriverDetail | null> {
+    return this.prisma.driver.findUnique({
+      where: { id },
+      select: driverDetailSelect,
+    });
   }
 
+  /**
+   * Kept as before: rejections are returned (sent with status 201), not thrown.
+   */
   async createDriver(
     createdById: string,
     companyId: string,
@@ -206,78 +215,78 @@ export class DriverService {
         licenseNumber,
       } = data;
 
-      const driver = await this.repo.findOne({
-        where: {
-          userId,
-          companyId,
-        },
-      });
+      // As in TypeORM, a missing company id means no company filter here.
+      const companyFilter = companyId || undefined;
 
+      const driver = await this.prisma.driver.findFirst({
+        where: { userId, companyId: companyFilter },
+        select: { id: true },
+      });
       if (driver) {
         return new BadRequestException('This user is already a driver.');
       }
 
-      const createdBy = await this.userRepo.findOne({
-        where: {
-          id: createdById,
-        },
+      const createdBy = await this.prisma.user.findUnique({
+        where: { id: createdById },
+        select: { id: true },
       });
-
       if (!createdBy) {
         return new BadRequestException('Invalid user');
       }
 
-      const user = await this.userRepo.findOne({
-        where: {
-          id: userId,
-          companyId,
-          enabled: true,
-        },
+      const user = await this.prisma.user.findFirst({
+        where: { id: userId, companyId: companyFilter, enabled: true },
+        select: { id: true },
       });
-
       if (!user) {
         return new BadRequestException(
           'The selected user is not found or not active.',
         );
       }
 
-      const company = await this.companyRepo.findOne({
-        where: {
-          id: companyId,
-          status: CompanyStatus.ACTIVE,
-        },
-      });
-
+      // Without a company id TypeORM matched the first ACTIVE company and made the
+      // user a driver there; a company id is now required.
+      const company = companyId
+        ? await this.prisma.transportCompany.findFirst({
+            where: { id: companyId, status: 'ACTIVE' },
+            select: { id: true },
+          })
+        : null;
       if (!company) {
         return new BadRequestException(
           'The selected company is not found or not active.',
         );
       }
 
-      const result = await this.dataSource.transaction(async (mgr) => {
-        await mgr.update(
-          User,
-          { id: userId },
-          {
-            role: ROLE.DRIVER,
-            realm: REALM.TRANSPORT_COMPANY,
-          },
-        );
+      const created = await this.prisma.$transaction(async (tx) => {
+        await tx.user.update({
+          where: { id: userId },
+          data: { role: 'DRIVER', realm: 'TRANSPORT_COMPANY' },
+        });
 
-        return await mgr.save(Driver, {
-          userId,
-          companyId,
-          licenseClass,
-          licenseNumber,
-          drivingLicensIssuedOn: drivingLicenseIssuedOn,
-          drivingLicenseExpresOn: drivingLicenseExpiredOn,
-          company,
-          createdBy,
+        return tx.driver.create({
+          data: {
+            userId,
+            companyId: company.id,
+            licenseClass,
+            licenseNumber,
+            drivingLicensIssuedOn: drivingLicenseIssuedOn,
+            drivingLicenseExpresOn: drivingLicenseExpiredOn,
+            createdById,
+          },
+          include: {
+            company: true,
+            // Without password, passwordHistory, fanNumber (F13 / D7).
+            createdBy: { select: userPublicSelect },
+          },
         });
       });
 
-      return result;
-    } catch (error) {
+      return {
+        ...created,
+        company: toTransportCompanyResponse(created.company),
+      };
+    } catch {
       return new InternalServerErrorException(
         'Drivers can not be created. Please try again letter.',
       );
@@ -289,90 +298,60 @@ export class DriverService {
     busId: string;
     userId?: string;
   }) {
-    const { driverId, busId, userId } = data;
-    const queryRunner = this.dataSource.createQueryRunner();
+    const { driverId, busId } = data;
+    const now = new Date();
 
-    await queryRunner.connect();
-    await queryRunner.startTransaction();
-
-    try {
-      const now = new Date();
-
-      // Deactivate driver's current assignment
-      await queryRunner.manager.update(
-        DriverBus,
-        {
-          driverId,
-          isActive: true,
-        },
-        {
-          isActive: false,
-          unassignedAt: now,
-        },
-      );
-
-      // Deactivate bus's current assignment
-      await queryRunner.manager.update(
-        DriverBus,
-        {
-          busId,
-          isActive: true,
-        },
-        {
-          isActive: false,
-          unassignedAt: now,
-        },
-      );
-
-      // Create new assignment
-      const assignment = queryRunner.manager.create(DriverBus, {
-        driverId,
-        busId,
-        isActive: true,
-        assignedAt: now,
+    return this.prisma.$transaction(async (tx) => {
+      // End the driver's current assignment.
+      await tx.driverBus.updateMany({
+        where: { driverId, isActive: true },
+        data: { isActive: false, unassignedAt: now },
       });
 
-      await queryRunner.manager.save(assignment);
+      // End the bus's current assignment.
+      await tx.driverBus.updateMany({
+        where: { busId, isActive: true },
+        data: { isActive: false, unassignedAt: now },
+      });
 
-      await queryRunner.commitTransaction();
-
-      return assignment;
-    } catch (error) {
-      await queryRunner.rollbackTransaction();
-      throw error;
-    } finally {
-      await queryRunner.release();
-    }
+      return tx.driverBus.create({
+        data: { driverId, busId, isActive: true, assignedAt: now },
+      });
+    });
   }
 
+  /**
+   * Kept as before: rejections are returned (sent with status 201), not thrown.
+   */
   async updateStatus(data: {
-    companyId: string,
+    companyId: string;
     driverId: string;
     status: DriverStatus;
   }) {
-      try {
-        const { companyId, driverId, status } = data;
-console.log({ companyId, driverId, status })
-        const driver = await this.repo.findOne({
-            where: {
-                id: driverId,
-                companyId
-            }
-        })
+    try {
+      const { companyId, driverId, status } = data;
 
-        if (!driver) {
-            return new BadRequestException(`Driver not found.`)
-        }
-      const now = new Date();
+      // As in TypeORM, a missing company id means no company filter.
+      const driver = await this.prisma.driver.findFirst({
+        where: { id: driverId, companyId: companyId || undefined },
+        select: { id: true },
+      });
 
-      await this.repo.update({ id: driverId }, { status, updatedAt: now })
-      
-      return await this.repo.findOne({
-        where: { id: driverId }
-      })
+      if (!driver) {
+        return new BadRequestException(`Driver not found.`);
+      }
+
+      await this.prisma.driver.updateMany({
+        where: { id: driverId },
+        data: { status: toDbDriverStatus(status), updatedAt: new Date() },
+      });
+
+      return await this.prisma.driver.findUnique({ where: { id: driverId } });
     } catch (error) {
-        console.log(JSON.stringify(error, null, 2))
-        return new InternalServerErrorException("Status not updated. Please try again.")
-    } 
+      console.log(JSON.stringify(error, null, 2));
+      return new InternalServerErrorException(
+        'Status not updated. Please try again.',
+      );
+    }
   }
 }

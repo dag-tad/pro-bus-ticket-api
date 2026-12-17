@@ -37,8 +37,8 @@ import { PaginationDto } from 'src/dto/pagination.dto';
 import { UpdateTransportCompanyStatusDTO } from 'src/dto/update-transport-company-status.dto';
 import { CurrentUser } from 'src/decorators/current-user.decorator';
 import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
-import { TransportCompany } from 'src/entity/transport-company.entity';
 import { UpdateTransportCompanyDTO } from 'src/dto/update-transport-company.dto';
+import { TransportCompanyResponse } from 'src/prisma/selects';
 
 @ApiTags('transport-company')
 @Controller('transport-company')
@@ -70,7 +70,7 @@ export class TransportCompanyController {
   })
   async getCompanyById(
     @Param('id', ParseUUIDPipe) id: string,
-  ): Promise<{ data: TransportCompany }> {
+  ): Promise<{ data: TransportCompanyResponse }> {
     const result = await this.service.getCompanyById(id);
 
     if (!result) {
