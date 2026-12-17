@@ -31,6 +31,7 @@ import {
 import { toPolicyResponse } from 'src/cancellation-policy/cancellation-policy.service';
 import { LockedSeat, SeatInventoryService, Tx } from './seat-inventory.service';
 import { drawTicketNumber, pickTicketNumbers } from './ticket-number';
+import { ServiceFee, bookingAmounts, seatAmounts } from './booking-amounts';
 
 /** How long to wait for StarPay to create an order before giving up. */
 const STARPAY_TIMEOUT_MS = 15_000;
@@ -303,12 +304,20 @@ export class BookingService {
 
     const policyId = policy ? policy.id : undefined;
 
+    // F05: every seat pays baseFare plus the configured service fee; the
+    // booking, its passenger rows and the StarPay order use these amounts.
+    const seat = seatAmounts(
+      trip.baseFare,
+      await this.findServiceFee(trip.companyId),
+    );
+    const amounts = bookingAmounts(seat, data.passengers.length);
+
     const _items = data.passengers.map((p: { fullName: string }) => {
       return {
         productId: data.tripId,
         quantity: 1,
         item_name: `${p.fullName} = Trip from ${trip.originCity.cityName} -> ${trip.destinationCity.cityName}`,
-        unit_price: trip.baseFare.toNumber(),
+        unit_price: seat.total.toNumber(),
       };
     });
 
@@ -347,24 +356,14 @@ export class BookingService {
         lockedSeats.map((seat) => [seat.seatNumber, seat]),
       );
 
-      // fee calculation can be changed based on the discussion I will have with the team
-      const farePerPassenger = trip.currentFare.toNumber();
-      const platformFeePerPassenger = 7.5;
-
-      const fare = farePerPassenger * requestedPassengers.length;
-
-      const platformFee = (platformFeePerPassenger / 100) * fare;
-
-      const totalAmount = fare + platformFee;
-
       // create booking
       const savedBooking = await tx.booking.create({
         data: {
           bookingType: BookingType.SELF as string as DbBookingType,
           status: dbBookingStatus(BookingStatus.PENDING),
-          fare,
-          platformFee,
-          totalAmount,
+          fare: amounts.fare,
+          platformFee: amounts.platformFee,
+          totalAmount: amounts.total,
           expiresAt,
           tripId: trip.id,
           cancellationPolicyId: policyId,
@@ -391,8 +390,8 @@ export class BookingService {
             tripSeatId: tripSeat.id,
             tripId: trip.id,
             seatNumber: passengerData.seatNumber,
-            platformFee: platformFeePerPassenger,
-            totalAmount: farePerPassenger + platformFeePerPassenger,
+            platformFee: seat.platformFee,
+            totalAmount: seat.total,
             isBoarded: false,
           },
         });
@@ -419,7 +418,7 @@ export class BookingService {
       result = await axios.post<StarPayCreateOrderResponse>(
         process.env.STARPAY_PAYMENT_URL!,
         {
-          amount: trip.baseFare.toNumber() * data.passengers.length,
+          amount: amounts.total.toNumber(),
           description: `${trip.originCity.cityName} -> ${trip.destinationCity.cityName}`,
           currency: 'ETB',
           customerName: data.contactPersonName,
@@ -879,6 +878,22 @@ export class BookingService {
       where: { id: bookingId },
       data: { reviewRequired: true, reviewReason: reason.slice(0, 500) },
     });
+  }
+
+  /**
+   * The enabled service fee for a company: its own fee if it has one, else the
+   * global fee, else none. At most one fee per scope is enabled (database index).
+   */
+  private async findServiceFee(companyId: string): Promise<ServiceFee | null> {
+    const fees = await this.prisma.platformFee.findMany({
+      where: { enabled: true, OR: [{ companyId }, { companyId: null }] },
+      select: { type: true, value: true, companyId: true },
+    });
+    return (
+      fees.find((fee) => fee.companyId === companyId) ??
+      fees.find((fee) => fee.companyId === null) ??
+      null
+    );
   }
 
   private assertTripBookable(status: TripStatus) {

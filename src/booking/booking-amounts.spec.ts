@@ -1,0 +1,66 @@
+import { Prisma } from 'src/generated/prisma/client';
+import { CommissionType } from 'src/generated/prisma/enums';
+import { bookingAmounts, seatAmounts } from './booking-amounts';
+
+const d = (v: string) => new Prisma.Decimal(v);
+const fixed = (v: string) => ({ type: CommissionType.fixed, value: d(v) });
+const percent = (v: string) => ({
+  type: CommissionType.percentage,
+  value: d(v),
+});
+const asStrings = (a: {
+  fare: unknown;
+  platformFee: unknown;
+  total: unknown;
+}) =>
+  [a.fare, a.platformFee, a.total].map((v) => (v as Prisma.Decimal).toFixed(2));
+
+describe('seatAmounts', () => {
+  it('no fee: the seat costs the base fare', () => {
+    expect(asStrings(seatAmounts(d('350.5'), null))).toEqual([
+      '350.50',
+      '0.00',
+      '350.50',
+    ]);
+  });
+
+  it('fixed fee: added as is', () => {
+    expect(asStrings(seatAmounts(d('350.50'), fixed('20')))).toEqual([
+      '350.50',
+      '20.00',
+      '370.50',
+    ]);
+  });
+
+  it('percentage fee: rounded to the cent, half-up', () => {
+    // 350.50 × 7.5% = 26.2875
+    expect(asStrings(seatAmounts(d('350.50'), percent('7.5')))).toEqual([
+      '350.50',
+      '26.29',
+      '376.79',
+    ]);
+    // 10.70 × 7.5% = 0.8025: below the tie, down
+    expect(asStrings(seatAmounts(d('10.70'), percent('7.5')))[1]).toBe('0.80');
+    // 10.10 × 5% = 0.505: an exact tie goes up (floating point gives 0.50499…)
+    expect(asStrings(seatAmounts(d('10.10'), percent('5')))[1]).toBe('0.51');
+  });
+
+  it('a zero fee and a 100% fee', () => {
+    expect(asStrings(seatAmounts(d('250'), percent('0')))[2]).toBe('250.00');
+    expect(asStrings(seatAmounts(d('250'), percent('100')))[2]).toBe('500.00');
+  });
+});
+
+describe('bookingAmounts', () => {
+  it('one seat: the seat amounts', () => {
+    const seat = seatAmounts(d('350.50'), percent('7.5'));
+    expect(asStrings(bookingAmounts(seat, 1))).toEqual(asStrings(seat));
+  });
+
+  it('several seats: the per-seat amounts times the seats, so the parts always add up', () => {
+    const seat = seatAmounts(d('10.10'), percent('5'));
+    const total = bookingAmounts(seat, 3);
+    expect(asStrings(total)).toEqual(['30.30', '1.53', '31.83']);
+    expect(total.fare.add(total.platformFee).equals(total.total)).toBe(true);
+  });
+});
