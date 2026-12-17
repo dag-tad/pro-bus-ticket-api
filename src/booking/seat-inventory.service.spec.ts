@@ -1,89 +1,69 @@
 import { BadRequestException, ConflictException } from '@nestjs/common';
-import { EntityManager } from 'typeorm';
-import { Trip } from 'src/entity/trip.entity';
-import { TripSeat } from 'src/entity/trip-seat.entity';
+import { Prisma } from 'src/generated/prisma/client';
 import { TripSeatStatus } from 'src/enums/trip-seat-status.enum';
-import { SeatInventoryService } from './seat-inventory.service';
+import { LockedSeat, SeatInventoryService, Tx } from './seat-inventory.service';
 
 /**
- * Unit tests with a recording fake query builder. They pin down the SQL
- * filters of every seat write; behaviour against real PostgreSQL (locks,
- * concurrency) is covered by test/booking-seat-inventory.int-spec.ts.
+ * Unit tests with a recording fake transaction client. They pin down the
+ * filters of every seat write and the row-lock queries; behaviour against real
+ * PostgreSQL (locks, concurrency) is covered by
+ * test/booking-seat-inventory.int-spec.ts.
  */
 
-type Recorded = {
-  target?: unknown;
-  set?: Record<string, unknown>;
-  wheres: string[];
-  params: Record<string, unknown>;
-  lock?: string;
-  orderBy?: string;
+type SeatUpdate = {
+  where: Record<string, unknown>;
+  data: Record<string, unknown>;
 };
 
-interface FakeQueryBuilder {
-  update(target: unknown): FakeQueryBuilder;
-  set(values: Record<string, unknown>): FakeQueryBuilder;
-  where(sql: string, params?: Record<string, unknown>): FakeQueryBuilder;
-  andWhere(sql: string, params?: Record<string, unknown>): FakeQueryBuilder;
-  setParameters(params: Record<string, unknown>): FakeQueryBuilder;
-  orderBy(column: string): FakeQueryBuilder;
-  setLock(mode: string): FakeQueryBuilder;
-  getMany(): Promise<Partial<TripSeat>[]>;
-  execute(): Promise<{ affected: number }>;
-}
+type RawQuery = { sql: string; values: unknown[] };
 
-function createFakeManager(options: {
-  affected?: number[];
-  selectRows?: Partial<TripSeat>[];
+function createFakeTx(options: {
+  /** Rows changed by each tripSeat.updateMany call, in order. */
+  seatCounts?: number[];
+  /** Rows changed by each counter update ($executeRaw), in order. */
+  counterCounts?: number[];
+  selectRows?: Partial<LockedSeat>[];
 }) {
-  const affected = [...(options.affected ?? [])];
-  const queries: Recorded[] = [];
+  const seatCounts = [...(options.seatCounts ?? [])];
+  const counterCounts = [...(options.counterCounts ?? [])];
+  const seatUpdates: SeatUpdate[] = [];
+  const selects: RawQuery[] = [];
+  const counterUpdates: RawQuery[] = [];
 
-  const builder = (): FakeQueryBuilder => {
-    const q: Recorded = { wheres: [], params: {} };
-    queries.push(q);
-    const qb: FakeQueryBuilder = {
-      update(target: unknown) {
-        q.target = target;
-        return qb;
-      },
-      set(values: Record<string, unknown>) {
-        q.set = values;
-        return qb;
-      },
-      where(sql: string, params?: Record<string, unknown>) {
-        q.wheres.push(sql);
-        Object.assign(q.params, params);
-        return qb;
-      },
-      andWhere(sql: string, params?: Record<string, unknown>) {
-        return qb.where(sql, params);
-      },
-      setParameters(params: Record<string, unknown>) {
-        Object.assign(q.params, params);
-        return qb;
-      },
-      orderBy(column: string) {
-        q.orderBy = column;
-        return qb;
-      },
-      setLock(mode: string) {
-        q.lock = mode;
-        return qb;
-      },
-      getMany: () => Promise.resolve(options.selectRows ?? []),
-      execute: () => Promise.resolve({ affected: affected.shift() ?? 0 }),
+  const toRaw = (strings: TemplateStringsArray, values: unknown[]) => {
+    const query = Prisma.sql(strings, ...values);
+    return {
+      sql: query.text.replace(/\s+/g, ' ').trim(),
+      values: query.values,
     };
-    return qb;
   };
 
-  const manager = {
-    createQueryBuilder: () => builder(),
-    getRepository: () => ({ createQueryBuilder: () => builder() }),
-  } as unknown as EntityManager;
+  const tx = {
+    tripSeat: {
+      updateMany: (args: SeatUpdate) => {
+        seatUpdates.push(args);
+        return Promise.resolve({ count: seatCounts.shift() ?? 0 });
+      },
+    },
+    $queryRaw: (strings: TemplateStringsArray, ...values: unknown[]) => {
+      selects.push(toRaw(strings, values));
+      return Promise.resolve(options.selectRows ?? []);
+    },
+    $executeRaw: (strings: TemplateStringsArray, ...values: unknown[]) => {
+      counterUpdates.push(toRaw(strings, values));
+      return Promise.resolve(counterCounts.shift() ?? 1);
+    },
+  } as unknown as Tx;
 
-  return { manager, queries };
+  return { tx, seatUpdates, selects, counterUpdates };
 }
+
+/** Parameters of a counter update, in SQL order: available, booked, tripId. */
+const counterParams = (query: RawQuery) => ({
+  available: query.values[0],
+  booked: query.values[1],
+  tripId: query.values[2],
+});
 
 const TRIP_A = 'trip-a';
 const BOOKING = 'booking-1';
@@ -93,41 +73,36 @@ describe('SeatInventoryService', () => {
 
   describe('confirmSeats (HELD → BOOKED)', () => {
     it('filters by seat ids, trip, owning booking and HELD status — never by seat number alone', async () => {
-      const { manager, queries } = createFakeManager({ affected: [2, 1] });
+      const { tx, seatUpdates } = createFakeTx({ seatCounts: [2] });
 
-      await service.confirmSeats(manager, TRIP_A, ['s1', 's2'], BOOKING);
+      await service.confirmSeats(tx, TRIP_A, ['s1', 's2'], BOOKING);
 
-      const seatUpdate = queries[0];
-      expect(seatUpdate.target).toBe(TripSeat);
-      expect(seatUpdate.set).toMatchObject({
-        status: TripSeatStatus.BOOKED,
-        bookingId: BOOKING,
+      expect(seatUpdates[0]).toEqual({
+        where: {
+          id: { in: ['s1', 's2'] },
+          tripId: TRIP_A,
+          status: TripSeatStatus.HELD,
+          OR: [{ bookingId: BOOKING }, { bookingId: null }],
+        },
+        data: {
+          status: TripSeatStatus.BOOKED,
+          bookingId: BOOKING,
+          expiresAt: null,
+        },
       });
-      expect(seatUpdate.wheres).toEqual(
-        expect.arrayContaining([
-          'id IN (:...seatIds)',
-          '"tripId" = :tripId',
-          'status = :from',
-          '("bookingId" = :bookingId OR "bookingId" IS NULL)',
-        ]),
-      );
-      expect(seatUpdate.wheres.join(' ')).not.toMatch(/seatNumber/);
-      expect(seatUpdate.params).toMatchObject({
-        seatIds: ['s1', 's2'],
-        tripId: TRIP_A,
-        from: TripSeatStatus.HELD,
-        bookingId: BOOKING,
-      });
+      expect(JSON.stringify(seatUpdates[0].where)).not.toMatch(/seatNumber/);
     });
 
     it('updates the counters of the same trip only', async () => {
-      const { manager, queries } = createFakeManager({ affected: [2, 1] });
+      const { tx, counterUpdates } = createFakeTx({ seatCounts: [2] });
 
-      await service.confirmSeats(manager, TRIP_A, ['s1', 's2'], BOOKING);
+      await service.confirmSeats(tx, TRIP_A, ['s1', 's2'], BOOKING);
 
-      const counterUpdate = queries[1];
-      expect(counterUpdate.target).toBe(Trip);
-      expect(counterUpdate.params).toMatchObject({
+      expect(counterUpdates).toHaveLength(1);
+      expect(counterUpdates[0].sql).toMatch(
+        /^UPDATE trips SET .* WHERE id = \$3::uuid$/,
+      );
+      expect(counterParams(counterUpdates[0])).toEqual({
         tripId: TRIP_A,
         available: 0,
         booked: 2,
@@ -135,55 +110,59 @@ describe('SeatInventoryService', () => {
     });
 
     it('throws (so the transaction rolls back) when fewer rows change than requested', async () => {
-      const { manager, queries } = createFakeManager({ affected: [1] });
+      const { tx, counterUpdates } = createFakeTx({ seatCounts: [1] });
 
       await expect(
-        service.confirmSeats(manager, TRIP_A, ['s1', 's2'], BOOKING),
+        service.confirmSeats(tx, TRIP_A, ['s1', 's2'], BOOKING),
       ).rejects.toBeInstanceOf(ConflictException);
-      expect(queries).toHaveLength(1); // counters not touched
+      expect(counterUpdates).toHaveLength(0); // counters not touched
     });
 
     it('throws when more rows change than requested', async () => {
-      const { manager } = createFakeManager({ affected: [5] });
+      const { tx } = createFakeTx({ seatCounts: [5] });
 
       await expect(
-        service.confirmSeats(manager, TRIP_A, ['s1'], BOOKING),
+        service.confirmSeats(tx, TRIP_A, ['s1'], BOOKING),
+      ).rejects.toBeInstanceOf(ConflictException);
+    });
+
+    it('throws when the trip row is missing (counter update changed nothing)', async () => {
+      const { tx } = createFakeTx({ seatCounts: [1], counterCounts: [0] });
+
+      await expect(
+        service.confirmSeats(tx, TRIP_A, ['s1'], BOOKING),
       ).rejects.toBeInstanceOf(ConflictException);
     });
 
     it('refuses an empty seat list', async () => {
-      const { manager } = createFakeManager({});
+      const { tx, seatUpdates } = createFakeTx({});
 
       await expect(
-        service.confirmSeats(manager, TRIP_A, [], BOOKING),
+        service.confirmSeats(tx, TRIP_A, [], BOOKING),
       ).rejects.toBeInstanceOf(ConflictException);
+      expect(seatUpdates).toHaveLength(0);
     });
   });
 
   describe('holdSeats (AVAILABLE → HELD)', () => {
     it('only takes AVAILABLE, unowned seats of the trip and records the owner', async () => {
-      const { manager, queries } = createFakeManager({ affected: [1, 1] });
+      const { tx, seatUpdates, counterUpdates } = createFakeTx({
+        seatCounts: [1],
+      });
       const expiresAt = new Date();
 
-      await service.holdSeats(manager, TRIP_A, ['s1'], BOOKING, expiresAt);
+      await service.holdSeats(tx, TRIP_A, ['s1'], BOOKING, expiresAt);
 
-      expect(queries[0].set).toEqual({
-        status: TripSeatStatus.HELD,
-        bookingId: BOOKING,
-        expiresAt,
+      expect(seatUpdates[0]).toEqual({
+        where: {
+          id: { in: ['s1'] },
+          tripId: TRIP_A,
+          status: TripSeatStatus.AVAILABLE,
+          bookingId: null,
+        },
+        data: { status: TripSeatStatus.HELD, bookingId: BOOKING, expiresAt },
       });
-      expect(queries[0].wheres).toEqual(
-        expect.arrayContaining([
-          '"tripId" = :tripId',
-          'status = :from',
-          '"bookingId" IS NULL',
-        ]),
-      );
-      expect(queries[0].params).toMatchObject({
-        tripId: TRIP_A,
-        from: TripSeatStatus.AVAILABLE,
-      });
-      expect(queries[1].params).toMatchObject({
+      expect(counterParams(counterUpdates[0])).toEqual({
         tripId: TRIP_A,
         available: -1,
         booked: 0,
@@ -191,20 +170,22 @@ describe('SeatInventoryService', () => {
     });
 
     it('throws when a seat was taken in the meantime', async () => {
-      const { manager } = createFakeManager({ affected: [0] });
+      const { tx } = createFakeTx({ seatCounts: [0] });
 
       await expect(
-        service.holdSeats(manager, TRIP_A, ['s1'], BOOKING, new Date()),
+        service.holdSeats(tx, TRIP_A, ['s1'], BOOKING, new Date()),
       ).rejects.toBeInstanceOf(ConflictException);
     });
   });
 
   describe('releaseSeats', () => {
     it('HELD release never touches BOOKED seats and credits only the released count', async () => {
-      const { manager, queries } = createFakeManager({ affected: [1, 1] });
+      const { tx, seatUpdates, counterUpdates } = createFakeTx({
+        seatCounts: [1],
+      });
 
       const released = await service.releaseSeats(
-        manager,
+        tx,
         TRIP_A,
         ['s1', 's2'],
         BOOKING,
@@ -213,17 +194,20 @@ describe('SeatInventoryService', () => {
       );
 
       expect(released).toBe(1);
-      expect(queries[0].params).toMatchObject({
-        tripId: TRIP_A,
-        from: TripSeatStatus.HELD,
-        bookingId: BOOKING,
+      expect(seatUpdates[0]).toEqual({
+        where: {
+          id: { in: ['s1', 's2'] },
+          tripId: TRIP_A,
+          status: TripSeatStatus.HELD,
+          OR: [{ bookingId: BOOKING }, { bookingId: null }],
+        },
+        data: {
+          status: TripSeatStatus.AVAILABLE,
+          bookingId: null,
+          expiresAt: null,
+        },
       });
-      expect(queries[0].set).toEqual({
-        status: TripSeatStatus.AVAILABLE,
-        bookingId: null,
-        expiresAt: null,
-      });
-      expect(queries[1].params).toMatchObject({
+      expect(counterParams(counterUpdates[0])).toEqual({
         tripId: TRIP_A,
         available: 1,
         booked: 0,
@@ -231,10 +215,12 @@ describe('SeatInventoryService', () => {
     });
 
     it('BOOKED release decrements bookedSeats on the same trip', async () => {
-      const { manager, queries } = createFakeManager({ affected: [2, 1] });
+      const { tx, seatUpdates, counterUpdates } = createFakeTx({
+        seatCounts: [2],
+      });
 
       await service.releaseSeats(
-        manager,
+        tx,
         TRIP_A,
         ['s1', 's2'],
         BOOKING,
@@ -242,8 +228,10 @@ describe('SeatInventoryService', () => {
         true,
       );
 
-      expect(queries[0].params).toMatchObject({ from: TripSeatStatus.BOOKED });
-      expect(queries[1].params).toMatchObject({
+      expect(seatUpdates[0].where).toMatchObject({
+        status: TripSeatStatus.BOOKED,
+      });
+      expect(counterParams(counterUpdates[0])).toEqual({
         tripId: TRIP_A,
         available: 2,
         booked: -2,
@@ -251,11 +239,11 @@ describe('SeatInventoryService', () => {
     });
 
     it('strict mode throws on a shortfall', async () => {
-      const { manager } = createFakeManager({ affected: [1] });
+      const { tx } = createFakeTx({ seatCounts: [1] });
 
       await expect(
         service.releaseSeats(
-          manager,
+          tx,
           TRIP_A,
           ['s1', 's2'],
           BOOKING,
@@ -266,11 +254,11 @@ describe('SeatInventoryService', () => {
     });
 
     it('does nothing for an empty seat list', async () => {
-      const { manager, queries } = createFakeManager({});
+      const { tx, seatUpdates, counterUpdates } = createFakeTx({});
 
       await expect(
         service.releaseSeats(
-          manager,
+          tx,
           TRIP_A,
           [],
           BOOKING,
@@ -278,47 +266,83 @@ describe('SeatInventoryService', () => {
           false,
         ),
       ).resolves.toBe(0);
-      expect(queries).toHaveLength(0);
+      expect(seatUpdates).toHaveLength(0);
+      expect(counterUpdates).toHaveLength(0);
+    });
+
+    it('does not touch the counters when nothing was released', async () => {
+      const { tx, counterUpdates } = createFakeTx({ seatCounts: [0] });
+
+      await expect(
+        service.releaseSeats(
+          tx,
+          TRIP_A,
+          ['s1'],
+          BOOKING,
+          TripSeatStatus.HELD,
+          false,
+        ),
+      ).resolves.toBe(0);
+      expect(counterUpdates).toHaveLength(0);
     });
   });
 
   describe('lockAvailableSeats', () => {
     it('locks the trip-scoped seats in id order', async () => {
-      const { manager, queries } = createFakeManager({
+      const { tx, selects } = createFakeTx({
         selectRows: [
           { id: 's1', seatNumber: '12', status: TripSeatStatus.AVAILABLE },
         ],
       });
 
-      await service.lockAvailableSeats(manager, TRIP_A, ['12']);
+      await service.lockAvailableSeats(tx, TRIP_A, ['12']);
 
-      expect(queries[0].wheres).toEqual([
-        'seat.tripId = :tripId',
-        'seat.seatNumber IN (:...seatNumbers)',
-      ]);
-      expect(queries[0].params).toMatchObject({ tripId: TRIP_A });
-      expect(queries[0].lock).toBe('pessimistic_write');
-      expect(queries[0].orderBy).toBe('seat.id');
+      expect(selects[0].sql).toMatch(
+        /FROM trip_seats WHERE "tripId" = \$1::uuid AND "seatNumber" IN \(\$2\) ORDER BY id ASC FOR UPDATE$/,
+      );
+      expect(selects[0].values).toEqual([TRIP_A, '12']);
     });
 
     it('returns 400 for a seat number that is not on the trip', async () => {
-      const { manager } = createFakeManager({ selectRows: [] });
+      const { tx } = createFakeTx({ selectRows: [] });
 
       await expect(
-        service.lockAvailableSeats(manager, TRIP_A, ['99']),
+        service.lockAvailableSeats(tx, TRIP_A, ['99']),
       ).rejects.toBeInstanceOf(BadRequestException);
     });
 
     it('returns 409 for a seat that is not AVAILABLE', async () => {
-      const { manager } = createFakeManager({
+      const { tx } = createFakeTx({
         selectRows: [
           { id: 's1', seatNumber: '12', status: TripSeatStatus.HELD },
         ],
       });
 
       await expect(
-        service.lockAvailableSeats(manager, TRIP_A, ['12']),
+        service.lockAvailableSeats(tx, TRIP_A, ['12']),
       ).rejects.toBeInstanceOf(ConflictException);
+    });
+  });
+
+  describe('lockBookingSeats', () => {
+    it('locks only seats of the booking trip, by id, in id order', async () => {
+      const { tx, selects } = createFakeTx({ selectRows: [] });
+
+      await service.lockBookingSeats(tx, TRIP_A, ['s1', 's2']);
+
+      expect(selects[0].sql).toMatch(
+        /FROM trip_seats WHERE "tripId" = \$1::uuid AND id IN \(\$2::uuid,\$3::uuid\) ORDER BY id ASC FOR UPDATE$/,
+      );
+      expect(selects[0].values).toEqual([TRIP_A, 's1', 's2']);
+    });
+
+    it('runs no query for an empty id list', async () => {
+      const { tx, selects } = createFakeTx({});
+
+      await expect(service.lockBookingSeats(tx, TRIP_A, [])).resolves.toEqual(
+        [],
+      );
+      expect(selects).toHaveLength(0);
     });
   });
 });

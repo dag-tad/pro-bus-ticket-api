@@ -9,13 +9,16 @@ import {
   Query,
 } from '@nestjs/common';
 import { BookingService } from './booking.service';
-import { Trip } from 'src/entity/trip.entity';
 import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
-import { PaginationDto } from 'src/dto/pagination.dto';
 import { ApiBody, ApiOperation, ApiResponse } from '@nestjs/swagger';
 import { CreateBookingDTO } from 'src/dto/create-booking.dto';
-import { CancellationPolicy } from 'src/entity/cancellation-policy.entity';
 import { PaymentCallbackDTO } from 'src/dto/payment-callback.dto';
+
+type ServiceResult<K extends keyof BookingService> = BookingService[K] extends (
+  ...args: never[]
+) => Promise<infer R>
+  ? R
+  : never;
 
 @Controller('booking')
 export class BookingController {
@@ -29,7 +32,7 @@ export class BookingController {
       arrivalCityId: string;
       departureDate: string;
     },
-  ): Promise<{ data: Trip[] }> {
+  ): Promise<{ data: ServiceResult<'searchTrips'> }> {
     const result = await this.service.searchTrips(options);
 
     if (!result) {
@@ -42,12 +45,15 @@ export class BookingController {
   @Get('cancellation-policy/:id')
   async getCancellationPolicyByCompanyId(
     @Query(new NormalizeQueryPipe())
-    @Param('id', ParseUUIDPipe) id: string,
-  ): Promise<{ data: CancellationPolicy  | null }> {
+    @Param('id', ParseUUIDPipe)
+    id: string,
+  ): Promise<{
+    data: ServiceResult<'getCancellationPolicyByCompanyId'>;
+  }> {
     const result = await this.service.getCancellationPolicyByCompanyId(id);
 
     if (!result) {
-      return { data: null }
+      return { data: null };
     }
 
     return { data: result };
@@ -56,7 +62,7 @@ export class BookingController {
   @Get('/trip/detail/:id')
   async getTripDetail(
     @Param('id', ParseUUIDPipe) id: string,
-  ): Promise<{ data: Trip[] }> {
+  ): Promise<{ data: ServiceResult<'getTripDetail'> }> {
     const result = await this.service.getTripDetail(id);
 
     if (!result) {
@@ -70,7 +76,8 @@ export class BookingController {
   async getBookingDetailByBookingNumber(
     @Param('bookingNumber') bookingNumber: string,
   ): Promise<{ data: any }> {
-    const result = await this.service.getBookingDetailByBookingNumber(bookingNumber);
+    const result =
+      await this.service.getBookingDetailByBookingNumber(bookingNumber);
 
     if (!result) {
       throw new NotFoundException(`Booking not found.`);

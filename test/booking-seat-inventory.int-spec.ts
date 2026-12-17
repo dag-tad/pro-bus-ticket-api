@@ -13,36 +13,19 @@
  */
 import { randomUUID } from 'crypto';
 import { ConflictException } from '@nestjs/common';
-import { DataSource, EntityManager } from 'typeorm';
+import { ConfigService } from '@nestjs/config';
 import { BookingService } from 'src/booking/booking.service';
-import { SeatInventoryService } from 'src/booking/seat-inventory.service';
+import { SeatInventoryService, Tx } from 'src/booking/seat-inventory.service';
 import { CreateBookingDTO } from 'src/dto/create-booking.dto';
 import { BookingStatus } from 'src/enums/booking-status.enum';
 import { TripSeatStatus } from 'src/enums/trip-seat-status.enum';
-import { REGION } from 'src/enums/region.enum';
-import { BookingPassenger } from 'src/entity/booking-passenger.entity';
-import { Booking } from 'src/entity/booking.entity';
-import { BusModel } from 'src/entity/bus-model.entity';
-import { BusModel_Company } from 'src/entity/bus-model_company.entity';
-import { Bus } from 'src/entity/bus.entity';
-import { CancellationPolicyTier } from 'src/entity/cancellation-policy-tiers.entity';
-import { CancellationPolicy } from 'src/entity/cancellation-policy.entity';
-import { City } from 'src/entity/cities.entity';
-import { CompanyRating } from 'src/entity/company-rating.entity';
-import { CompanySubscription } from 'src/entity/company-subscription.entity';
-import { CompanyDocument } from 'src/entity/document.entity';
-import { DriverBus } from 'src/entity/driver-bus.entity';
-import { Driver } from 'src/entity/driver.entity';
-import { Passenger } from 'src/entity/passenger.entity';
-import { Payment } from 'src/entity/payment.entity';
-import { CompanyPayout } from 'src/entity/payout.entity';
-import { Refund } from 'src/entity/refund.entity';
-import { Route } from 'src/entity/route.entity';
-import { Terminal } from 'src/entity/terminal.entity';
-import { TransportCompany } from 'src/entity/transport-company.entity';
-import { TripSeat } from 'src/entity/trip-seat.entity';
-import { Trip } from 'src/entity/trip.entity';
-import { User } from 'src/entity/user.entity';
+import { PrismaService } from 'src/prisma/prisma.service';
+import { Region } from 'src/generated/prisma/enums';
+import {
+  resetSchemaFromMigrations,
+  testDatabaseUrl,
+  withoutTls,
+} from './support/test-db';
 
 const mockedPost = jest.fn();
 const mockedSendSMS = jest.fn((...args: unknown[]) => {
@@ -59,70 +42,34 @@ jest.mock('src/util/send-message', () => ({
   sendSMS: (...args: unknown[]) => mockedSendSMS(...args),
 }));
 
-function testDatabaseUrl(): string {
-  const url = process.env.TEST_DB_URL;
-  if (!url) {
-    throw new Error('TEST_DB_URL is not set. See the header of this file.');
-  }
-  if (process.env.DB_URL && url === process.env.DB_URL) {
-    throw new Error('TEST_DB_URL must not equal DB_URL.');
-  }
-  const host = new URL(url).hostname;
-  if (host !== 'localhost' && host !== '127.0.0.1') {
-    throw new Error(
-      `Refusing to run against non-local database host "${host}".`,
-    );
-  }
-  return url;
-}
-
-let ds: DataSource;
+let prisma: PrismaService;
 let seatInventory: SeatInventoryService;
 let service: BookingService;
 let orderCounter = 0;
 let cityA: string;
 let cityB: string;
 
+function buildService(inventory: SeatInventoryService): BookingService {
+  return new BookingService(prisma, inventory);
+}
+
+function inTransaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T> {
+  return prisma.$transaction(fn, { maxWait: 10_000, timeout: 30_000 });
+}
+
 beforeAll(async () => {
-  ds = new DataSource({
-    type: 'postgres',
-    url: testDatabaseUrl(),
-    entities: [
-      Booking,
-      BookingPassenger,
-      BusModel,
-      BusModel_Company,
-      Bus,
-      CancellationPolicyTier,
-      CancellationPolicy,
-      City,
-      CompanyRating,
-      CompanySubscription,
-      CompanyDocument,
-      DriverBus,
-      Driver,
-      Passenger,
-      Payment,
-      CompanyPayout,
-      Refund,
-      Route,
-      Terminal,
-      TransportCompany,
-      TripSeat,
-      Trip,
-      User,
-    ],
-    dropSchema: true,
-    synchronize: true,
-    extra: { max: 30 },
-  });
-  await ds.initialize();
+  const url = testDatabaseUrl();
+  await resetSchemaFromMigrations(url);
+  prisma = new PrismaService({
+    get: () => withoutTls(url),
+  } as unknown as ConfigService);
+  await prisma.$connect();
 
   // Trips reference buses, routes, drivers, terminals and companies, which
   // these tests do not exercise. In this throwaway database only, drop those
   // foreign keys (cities stay). Every constraint on bookings, booking
   // passengers and trip seats is kept.
-  await ds.query(`
+  await prisma.$executeRawUnsafe(`
     DO $$
     DECLARE r record;
     BEGIN
@@ -139,28 +86,27 @@ beforeAll(async () => {
   `);
 
   seatInventory = new SeatInventoryService();
-  service = new BookingService(
-    ds.getRepository(Trip),
-    ds.getRepository(BookingPassenger),
-    ds.getRepository(Booking),
-    ds.getRepository(CancellationPolicy),
-    ds,
-    seatInventory,
-  );
-});
+  service = buildService(seatInventory);
+}, 120000);
 
 afterAll(async () => {
-  await ds?.destroy();
+  await prisma?.$disconnect();
 });
 
 beforeEach(async () => {
-  const tables = ds.entityMetadatas.map((m) => `"${m.tableName}"`).join(', ');
-  await ds.query(`TRUNCATE ${tables} RESTART IDENTITY CASCADE`);
+  const tables = await prisma.$queryRaw<{ tablename: string }[]>`
+    SELECT tablename FROM pg_tables
+    WHERE schemaname = 'public' AND tablename <> '_prisma_migrations'`;
+  await prisma.$executeRawUnsafe(
+    `TRUNCATE ${tables.map((t) => `"${t.tablename}"`).join(', ')} RESTART IDENTITY CASCADE`,
+  );
 
-  const [a, b] = await ds.getRepository(City).save([
-    { region: REGION.ADDIS_ABABA, cityName: 'Origin' },
-    { region: REGION.OROMIA, cityName: 'Destination' },
-  ]);
+  const a = await prisma.city.create({
+    data: { region: Region.Addis_Ababa, cityName: 'Origin' },
+  });
+  const b = await prisma.city.create({
+    data: { region: Region.Oromia, cityName: 'Destination' },
+  });
   cityA = a.id;
   cityB = b.id;
 
@@ -181,30 +127,31 @@ const SEATS = ['10', '11', '12', '13', '3', '4'];
 /** A trip with its seats. Bus, route, driver, terminals and company are not seeded (see beforeAll). */
 async function createTrip(seatNumbers: string[] = SEATS): Promise<string> {
   const id = randomUUID();
-  await ds.transaction(async (m) => {
-    await m.insert(Trip, {
-      id,
-      originCityId: cityA,
-      destinationCityId: cityB,
-      originTerminalId: randomUUID(),
-      destinationTerminalId: randomUUID(),
-      departureTime: new Date(Date.now() + 24 * 3600 * 1000),
-      arrivalTime: new Date(Date.now() + 30 * 3600 * 1000),
-      baseFare: 100,
-      currentFare: 100,
-      totalSeats: seatNumbers.length,
-      availableSeats: seatNumbers.length,
-      bookedSeats: 0,
-      routeId: randomUUID(),
-      driverId: randomUUID(),
-      busId: randomUUID(),
-      companyId: randomUUID(),
-    });
-    await m.insert(
-      TripSeat,
-      seatNumbers.map((seatNumber) => ({ tripId: id, seatNumber })),
-    );
-  });
+  await prisma.$transaction([
+    prisma.trip.create({
+      data: {
+        id,
+        originCityId: cityA,
+        destinationCityId: cityB,
+        originTerminalId: randomUUID(),
+        destinationTerminalId: randomUUID(),
+        departureTime: new Date(Date.now() + 24 * 3600 * 1000),
+        arrivalTime: new Date(Date.now() + 30 * 3600 * 1000),
+        baseFare: 100,
+        currentFare: 100,
+        totalSeats: seatNumbers.length,
+        availableSeats: seatNumbers.length,
+        bookedSeats: 0,
+        routeId: randomUUID(),
+        driverId: randomUUID(),
+        busId: randomUUID(),
+        companyId: randomUUID(),
+      },
+    }),
+    prisma.tripSeat.createMany({
+      data: seatNumbers.map((seatNumber) => ({ tripId: id, seatNumber })),
+    }),
+  ]);
   return id;
 }
 
@@ -225,39 +172,45 @@ async function book(tripId: string, seatNumbers: string[]): Promise<string> {
 }
 
 function bookingByOrder(orderNumber: string) {
-  return ds.getRepository(Booking).findOneByOrFail({ orderNumber });
+  return prisma.booking.findFirstOrThrow({ where: { orderNumber } });
+}
+
+function seatByNumber(tripId: string, seatNumber: string) {
+  return prisma.tripSeat.findFirstOrThrow({ where: { tripId, seatNumber } });
 }
 
 async function seatsOf(tripId: string) {
-  const seats = await ds.getRepository(TripSeat).findBy({ tripId });
+  const seats = await prisma.tripSeat.findMany({ where: { tripId } });
   return Object.fromEntries(
     seats.map((s) => [
       s.seatNumber,
-      { status: s.status, bookingId: s.bookingId },
+      { status: s.status as string, bookingId: s.bookingId },
     ]),
   );
 }
 
 function tripRow(tripId: string) {
-  return ds.getRepository(Trip).findOneByOrFail({ id: tripId });
+  return prisma.trip.findUniqueOrThrow({ where: { id: tripId } });
 }
 
 async function expire(orderNumber: string) {
-  await ds.query(
-    `UPDATE bookings SET "expiresAt" = NOW() - interval '1 minute' WHERE "orderNumber" = $1`,
-    [orderNumber],
-  );
+  await prisma.$executeRaw`
+    UPDATE bookings SET "expiresAt" = NOW() - interval '1 minute' WHERE "orderNumber" = ${orderNumber}`;
 }
 
 /** Counters must equal the seat rows (plan I9). */
 async function expectCountersMatchRows(tripId: string) {
   const trip = await tripRow(tripId);
-  const seats = await ds.getRepository(TripSeat).findBy({ tripId });
+  const seats = await prisma.tripSeat.findMany({ where: { tripId } });
   expect(trip.availableSeats).toBe(
-    seats.filter((s) => s.status === TripSeatStatus.AVAILABLE).length,
+    seats.filter(
+      (s) => (s.status as string) === (TripSeatStatus.AVAILABLE as string),
+    ).length,
   );
   expect(trip.bookedSeats).toBe(
-    seats.filter((s) => s.status === TripSeatStatus.BOOKED).length,
+    seats.filter(
+      (s) => (s.status as string) === (TripSeatStatus.BOOKED as string),
+    ).length,
   );
 }
 
@@ -308,7 +261,7 @@ describe('trip-scoped seat inventory (integration)', () => {
     expect(a['13'].status).toBe(TripSeatStatus.AVAILABLE);
     expect(
       Object.values(await seatsOf(tripB)).every(
-        (s) => s.status === TripSeatStatus.AVAILABLE,
+        (s) => s.status === (TripSeatStatus.AVAILABLE as string),
       ),
     ).toBe(true);
     await expectCountersMatchRows(tripA);
@@ -319,13 +272,11 @@ describe('trip-scoped seat inventory (integration)', () => {
     const tripB = await createTrip();
     const order = await book(tripA, ['12']);
     const booking = await bookingByOrder(order);
-    const seatB12 = await ds.getRepository(TripSeat).findOneByOrFail({
-      tripId: tripB,
-      seatNumber: '12',
+    const seatB12 = await seatByNumber(tripB, '12');
+    await prisma.bookingPassenger.updateMany({
+      where: { bookingId: booking.id },
+      data: { tripSeatId: seatB12.id },
     });
-    await ds
-      .getRepository(BookingPassenger)
-      .update({ bookingId: booking.id }, { tripSeatId: seatB12.id });
 
     const res = await service.starpayCallback({
       billRefNo: order,
@@ -346,16 +297,11 @@ describe('trip-scoped seat inventory (integration)', () => {
     const orderY = await book(tripA, ['13']);
     const bookingX = await bookingByOrder(orderX);
     const bookingY = await bookingByOrder(orderY);
-    const seat12 = await ds.getRepository(TripSeat).findOneByOrFail({
-      tripId: tripA,
-      seatNumber: '12',
+    const seat12 = await seatByNumber(tripA, '12');
+    await prisma.bookingPassenger.updateMany({
+      where: { bookingId: bookingY.id },
+      data: { tripSeatId: seat12.id, seatNumber: '12' },
     });
-    await ds
-      .getRepository(BookingPassenger)
-      .update(
-        { bookingId: bookingY.id },
-        { tripSeatId: seat12.id, seatNumber: '12' },
-      );
 
     const res = await service.starpayCallback({
       billRefNo: orderY,
@@ -398,13 +344,13 @@ describe('trip-scoped seat inventory (integration)', () => {
     await service.starpayCallback({ billRefNo: orderA, status: 'PAID' });
     await service.starpayCallback({ billRefNo: orderB, status: 'PAID' });
     const bookingA = await bookingByOrder(orderA);
-    const bpA = await ds
-      .getRepository(BookingPassenger)
-      .findBy({ bookingId: bookingA.id });
+    const bpA = await prisma.bookingPassenger.findMany({
+      where: { bookingId: bookingA.id },
+    });
 
-    await ds.transaction((m: EntityManager) =>
+    await inTransaction((tx) =>
       seatInventory.releaseSeats(
-        m,
+        tx,
         tripA,
         bpA.map((bp) => bp.tripSeatId),
         bookingA.id,
@@ -435,9 +381,9 @@ describe('trip-scoped seat inventory (integration)', () => {
     expect((await bookingByOrder(orderB)).status).toBe(BookingStatus.PENDING);
     const bookingA = await bookingByOrder(orderA);
     expect(
-      await ds
-        .getRepository(BookingPassenger)
-        .countBy({ bookingId: bookingA.id }),
+      await prisma.bookingPassenger.count({
+        where: { bookingId: bookingA.id },
+      }),
     ).toBe(1);
     await expectCountersMatchRows(tripA);
     await expectCountersMatchRows(tripB);
@@ -448,7 +394,7 @@ describe('trip-scoped seat inventory (integration)', () => {
     const order = await book(tripA, ['10', '11']);
     const before = await tripRow(tripA);
     // SeatInventoryService is stateless, so a separate instance performs the
-    // real update inside the same transaction (same EntityManager argument).
+    // real update inside the same transaction (same transaction argument).
     const realInventory = new SeatInventoryService();
     const spy = jest
       .spyOn(seatInventory, 'confirmSeats')
@@ -560,7 +506,7 @@ describe('trip-scoped seat inventory (integration)', () => {
     );
 
     expect((await seatsOf(tripA))['10'].status).toBe(TripSeatStatus.AVAILABLE);
-    const bookings = await ds.getRepository(Booking).find();
+    const bookings = await prisma.booking.findMany();
     expect(bookings).toHaveLength(1);
     expect(bookings[0].status).toBe(BookingStatus.CANCELLED);
     await expectCountersMatchRows(tripA);
@@ -646,7 +592,7 @@ describe('trip-scoped seat inventory (concurrency)', () => {
 
       const booking = await bookingByOrder(order);
       const seat = (await seatsOf(tripA))['10'];
-      if (booking.status === BookingStatus.CONFIRMED) {
+      if ((booking.status as string) === (BookingStatus.CONFIRMED as string)) {
         expect(seat).toEqual({
           status: TripSeatStatus.BOOKED,
           bookingId: booking.id,

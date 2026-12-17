@@ -1,0 +1,709 @@
+// Jest Snapshot v1, https://jestjs.io/docs/snapshot-testing
+
+exports[`Booking flow PAID callback: confirmation SMS and the ticket lookup 1`] = `
+{
+  "outcome": "confirmed",
+  "received": true,
+}
+`;
+
+exports[`Booking flow PAID callback: confirmation SMS and the ticket lookup 2`] = `
+[
+  {
+    "message": "Dear First Seat. Ticket no. = <ticket> and seat no. = 1",
+    "to": "0922000001",
+  },
+  {
+    "message": "Dear Second Seat. Ticket no. = <ticket> and seat no. = 2",
+    "to": "0922000002",
+  },
+]
+`;
+
+exports[`Booking flow PAID callback: confirmation SMS and the ticket lookup 3`] = `
+{
+  "BookingStatus": "confirmed",
+  "arrivalAt": "2026-03-10T14:00:00.000Z",
+  "busNumber": "101",
+  "company": "Selam Bus",
+  "departure": "Addis Ababa",
+  "departureAt": "2026-03-10T08:00:00.000Z",
+  "destination": "Adama",
+  "esitmatedDurateion": 360,
+  "fare": "350.50",
+  "id": "<uuid>",
+  "passengerName": "<holder>",
+  "plateNumber": "AA-1",
+  "seat": "<holder>",
+  "tripDuration": 360,
+  "tripStatus": "scheduled",
+}
+`;
+
+exports[`Booking flow PAID callback: confirmation SMS and the ticket lookup 4`] = `
+{
+  "error": "NotFoundException",
+  "message": "Ticket number: nope not found",
+  "status": 404,
+}
+`;
+
+exports[`Booking flow PAID callback: confirmation SMS and the ticket lookup 5`] = `
+{
+  "orderNumber": "ORD-1",
+  "paymentTime": "<date>",
+  "reviewRequired": false,
+  "status": "confirmed",
+}
+`;
+
+exports[`Booking flow PAID callback: confirmation SMS and the ticket lookup 6`] = `
+[
+  {
+    "id": "<uuid>",
+    "seatNumber": "1",
+    "status": "BOOKED",
+  },
+  {
+    "id": "<uuid>",
+    "seatNumber": "2",
+    "status": "BOOKED",
+  },
+  {
+    "id": "<uuid>",
+    "seatNumber": "3",
+    "status": "AVAILABLE",
+  },
+  {
+    "id": "<uuid>",
+    "seatNumber": "4",
+    "status": "AVAILABLE",
+  },
+]
+`;
+
+exports[`Booking flow StarPay without an order id: the hold is cancelled 1`] = `
+{
+  "error": "BadGatewayException",
+  "message": "Unable to initiate payment. Please try again.",
+  "status": 502,
+}
+`;
+
+exports[`Booking flow StarPay without an order id: the hold is cancelled 2`] = `
+{
+  "cancellationReason": "Payment initiation failed",
+  "status": "cancelled",
+}
+`;
+
+exports[`Booking flow createBooking: rejected requests change nothing 1`] = `
+{
+  "cancelledTrip": {
+    "error": "ConflictException",
+    "message": "This trip is no longer available for booking",
+    "status": 409,
+  },
+  "noPassengers": {
+    "error": "BadRequestException",
+    "message": "At least one passenger is required",
+    "status": 400,
+  },
+  "sameSeatTwice": {
+    "error": "ConflictException",
+    "message": "The same seat cannot be selected more than once",
+    "status": 409,
+  },
+  "seatNotOnTrip": {
+    "error": "BadRequestException",
+    "message": "Seat 9 does not exist on this trip",
+    "status": 400,
+  },
+  "seatTaken": {
+    "error": "ConflictException",
+    "message": "Seat 1 is no longer available",
+    "status": 409,
+  },
+  "unknownTrip": {
+    "error": "NotFoundException",
+    "message": "Invalid trip",
+    "status": 404,
+  },
+}
+`;
+
+exports[`Booking flow createBooking: stored amounts, passengers, seats and the StarPay order 1`] = `
+{
+  "data": {
+    "order_id": "ORD-1",
+  },
+}
+`;
+
+exports[`Booking flow createBooking: stored amounts, passengers, seats and the StarPay order 2`] = `
+[
+  "https://starpay.test/orders",
+  {
+    "amount": 701,
+    "callbackURL": "https://api.test/booking/payment-callback",
+    "currency": "ETB",
+    "customerName": "Contact Person",
+    "customerPhoneNumber": "0900000000",
+    "description": "Addis Ababa -> Adama",
+    "expiredAt": "<date>",
+    "items": [
+      {
+        "item_name": "Second Seat = Trip from Addis Ababa -> Adama",
+        "productId": "<tripA>",
+        "quantity": 1,
+        "unit_price": 350.5,
+      },
+      {
+        "item_name": "First Seat = Trip from Addis Ababa -> Adama",
+        "productId": "<tripA>",
+        "quantity": 1,
+        "unit_price": 350.5,
+      },
+    ],
+    "metadata": {
+      "custom_field": "any value",
+      "order_reference": "ORD-2025-00124",
+    },
+    "redirectUrl": "http://localhost:3001",
+  },
+  {
+    "headers": {
+      "x-api-secret": "test-starpay-key",
+    },
+    "timeout": 15000,
+  },
+]
+`;
+
+exports[`Booking flow createBooking: stored amounts, passengers, seats and the StarPay order 3`] = `
+{
+  "bookingType": "self",
+  "cancellationPolicyId": "<policy1>",
+  "createdAt": "<date>",
+  "expiresAt": "<date>",
+  "fare": "666.66",
+  "id": "<uuid>",
+  "isBoarded": false,
+  "orderNumber": "ORD-1",
+  "passengers": [
+    {
+      "bookingId": "<uuid>",
+      "createdAt": "<date>",
+      "id": "<uuid>",
+      "isBoarded": false,
+      "passenger": {
+        "createdAt": "<date>",
+        "fullName": "First Seat",
+        "id": "<uuid>",
+        "idNumber": "ID-1",
+        "phoneNumber": "0922000001",
+        "updatedAt": "<date>",
+      },
+      "passengerId": "<uuid>",
+      "platformFee": "7.50",
+      "seatNumber": "1",
+      "totalAmount": "340.83",
+      "tripSeatId": "<uuid>",
+      "updatedAt": "<date>",
+    },
+    {
+      "bookingId": "<uuid>",
+      "createdAt": "<date>",
+      "id": "<uuid>",
+      "isBoarded": false,
+      "passenger": {
+        "createdAt": "<date>",
+        "fullName": "Second Seat",
+        "id": "<uuid>",
+        "phoneNumber": "0922000002",
+        "updatedAt": "<date>",
+      },
+      "passengerId": "<uuid>",
+      "platformFee": "7.50",
+      "seatNumber": "2",
+      "totalAmount": "340.83",
+      "tripSeatId": "<uuid>",
+      "updatedAt": "<date>",
+    },
+  ],
+  "platformFee": "50.00",
+  "reviewRequired": false,
+  "status": "pending",
+  "totalAmount": "716.66",
+  "tripId": "<tripA>",
+  "updatedAt": "<date>",
+}
+`;
+
+exports[`Booking flow createBooking: stored amounts, passengers, seats and the StarPay order 4`] = `
+[
+  {
+    "bookingId": "<uuid>",
+    "seatNumber": "1",
+    "status": "HELD",
+  },
+  {
+    "bookingId": "<uuid>",
+    "seatNumber": "2",
+    "status": "HELD",
+  },
+  {
+    "seatNumber": "3",
+    "status": "AVAILABLE",
+  },
+  {
+    "seatNumber": "4",
+    "status": "AVAILABLE",
+  },
+]
+`;
+
+exports[`Booking flow createBooking: stored amounts, passengers, seats and the StarPay order 5`] = `
+{
+  "availableSeats": 2,
+  "bookedSeats": 0,
+}
+`;
+
+exports[`Booking reads getCancellationPolicyByCompanyId: a policy with tiers; none 1`] = `
+{
+  "company": {
+    "city": "Addis Ababa",
+    "commissionType": "percentage",
+    "commissionValue": "7.50",
+    "createdAt": "2026-01-01T08:30:00.000Z",
+    "id": "<company1>",
+    "licenseNumber": "LIC-1",
+    "name": "Selam Bus",
+    "phoneNumber": "0911111111",
+    "region": "Addis Ababa",
+    "status": "ACTIVE",
+    "updatedAt": "2026-01-01T08:30:00.000Z",
+  },
+  "companyId": "<company1>",
+  "createdAt": "2026-01-02T08:30:00.000Z",
+  "description": "Standard",
+  "enabled": true,
+  "id": "<policy1>",
+  "tiers": [
+    {
+      "hoursBeforeDeparture": "24.00",
+      "id": "<tier1>",
+      "policy_tier_id": "<policy1>",
+      "refundPercentage": "80.00",
+      "timeWindowLabel": ">= 24h",
+    },
+    {
+      "hoursBeforeDeparture": "2.50",
+      "id": "<tier2>",
+      "policy_tier_id": "<policy1>",
+      "refundPercentage": "50.00",
+    },
+  ],
+  "updatedAt": "2026-01-02T08:30:00.000Z",
+}
+`;
+
+exports[`Booking reads getCancellationPolicyByCompanyId: a policy with tiers; none 2`] = `
+{
+  "company": {
+    "city": "Addis Ababa",
+    "commissionType": "percentage",
+    "commissionValue": "7.50",
+    "createdAt": "2026-01-02T08:30:00.000Z",
+    "id": "<company2>",
+    "licenseNumber": "LIC-2",
+    "name": "Sky Bus",
+    "phoneNumber": "0911111111",
+    "region": "Addis Ababa",
+    "status": "ACTIVE",
+    "updatedAt": "2026-01-02T08:30:00.000Z",
+  },
+  "companyId": "<company2>",
+  "createdAt": "2026-01-01T08:30:00.000Z",
+  "description": "Old policy",
+  "enabled": false,
+  "id": "<policyOff>",
+  "tiers": [],
+  "updatedAt": "2026-01-01T08:30:00.000Z",
+}
+`;
+
+exports[`Booking reads getTripDetail: trip with relations and seat states; not found 1`] = `
+{
+  "arrivalTime": "2026-03-11T14:00:00.000Z",
+  "availableSeats": 4,
+  "baseFare": "300.00",
+  "bookedSeats": 0,
+  "bus": {
+    "busModelId": "<model1>",
+    "busNumber": "101",
+    "companyId": "<company1>",
+    "createdAt": "2026-01-01T08:30:00.000Z",
+    "createdById": "<admin>",
+    "id": "<bus1>",
+    "model": {
+      "class": "standard",
+      "createdAt": "2026-01-01T08:30:00.000Z",
+      "createdById": "<admin>",
+      "enabled": true,
+      "id": "<model1>",
+      "manufacturer": "Toyota",
+      "model": "Coaster",
+      "seatLayout": [
+        [
+          {
+            "seatNumber": "1",
+            "type": "seat",
+          },
+          {
+            "seatNumber": "2",
+            "type": "seat",
+          },
+        ],
+        [
+          {
+            "seatNumber": "3",
+            "type": "seat",
+          },
+          {
+            "seatNumber": "4",
+            "type": "seat",
+          },
+        ],
+      ],
+      "totalSeats": 4,
+      "updatedAt": "2026-01-01T08:30:00.000Z",
+      "yearOfManufacture": 2019,
+    },
+    "plateNumber": "AA-1",
+    "seatLayout": [
+      [
+        {
+          "seatNumber": "1",
+          "type": "seat",
+        },
+        {
+          "seatNumber": "2",
+          "type": "seat",
+        },
+      ],
+      [
+        {
+          "seatNumber": "3",
+          "type": "seat",
+        },
+        {
+          "seatNumber": "4",
+          "type": "seat",
+        },
+      ],
+    ],
+    "status": "active",
+    "updatedAt": "2026-01-01T08:30:00.000Z",
+  },
+  "busId": "<bus1>",
+  "company": {
+    "city": "Addis Ababa",
+    "commissionType": "percentage",
+    "commissionValue": "7.50",
+    "createdAt": "2026-01-01T08:30:00.000Z",
+    "id": "<company1>",
+    "licenseNumber": "LIC-1",
+    "name": "Selam Bus",
+    "phoneNumber": "0911111111",
+    "region": "Addis Ababa",
+    "status": "ACTIVE",
+    "updatedAt": "2026-01-01T08:30:00.000Z",
+  },
+  "companyId": "<company1>",
+  "createdAt": "2026-01-02T08:30:00.000Z",
+  "currentFare": "300.00",
+  "departureTime": "2026-03-11T08:00:00.000Z",
+  "destinationCity": {
+    "cityName": "Adama",
+    "createdAt": "2026-01-02T08:30:00.000Z",
+    "id": "<cityAdama>",
+    "region": "Oromia",
+    "updatedAt": "2026-01-02T08:30:00.000Z",
+  },
+  "destinationCityId": "<cityAdama>",
+  "destinationTerminal": {
+    "createdAt": "2026-01-02T08:30:00.000Z",
+    "id": "<terminalAdama>",
+    "isActive": true,
+    "name": "Adama Main",
+    "updatedAt": "2026-01-02T08:30:00.000Z",
+  },
+  "destinationTerminalId": "<terminalAdama>",
+  "driver": {
+    "companyId": "<company1>",
+    "createdAt": "2026-01-03T08:30:00.000Z",
+    "createdById": "<admin>",
+    "drivingLicensIssuedOn": "2026-01-20T08:30:00.000Z",
+    "drivingLicenseExpresOn": "2026-01-21T08:30:00.000Z",
+    "id": "<driver1>",
+    "licenseClass": "C",
+    "licenseNumber": "L-1",
+    "status": "ACTIVE",
+    "updatedAt": "2026-01-03T08:30:00.000Z",
+    "user": {
+      "companyId": "<company1>",
+      "createdAt": "2026-01-01T08:30:00.000Z",
+      "email": "dawit@x.test",
+      "enable2FA": false,
+      "enabled": true,
+      "firstName": "Dawit",
+      "gender": "MALE",
+      "id": "<userDriver>",
+      "lastName": "Tester",
+      "notificationMethod": "SMS",
+      "passwordSet": false,
+      "phone": "0911000002",
+      "realm": "TRANSPORT_COMPANY",
+      "role": "DRIVER",
+      "updatedAt": "2026-01-01T08:30:00.000Z",
+    },
+    "userId": "<userDriver>",
+  },
+  "driverId": "<driver1>",
+  "estimatedDuration": 360,
+  "id": "<tripB>",
+  "isDynamicPricing": false,
+  "originCity": {
+    "cityName": "Addis Ababa",
+    "createdAt": "2026-01-01T08:30:00.000Z",
+    "id": "<cityAddis>",
+    "region": "Addis Ababa",
+    "updatedAt": "2026-01-01T08:30:00.000Z",
+  },
+  "originCityId": "<cityAddis>",
+  "originTerminal": {
+    "coordinates": {
+      "lat": 9.03,
+      "lng": 38.79,
+    },
+    "createdAt": "2026-01-01T08:30:00.000Z",
+    "id": "<terminalAddis>",
+    "isActive": true,
+    "name": "Lamberet",
+    "updatedAt": "2026-01-01T08:30:00.000Z",
+  },
+  "originTerminalId": "<terminalAddis>",
+  "routeId": "<route1>",
+  "status": "scheduled",
+  "totalSeats": 4,
+  "tripSeats": [
+    {
+      "id": "<uuid>",
+      "seatNumber": "1",
+      "status": "AVAILABLE",
+    },
+    {
+      "id": "<uuid>",
+      "seatNumber": "2",
+      "status": "AVAILABLE",
+    },
+    {
+      "id": "<uuid>",
+      "seatNumber": "3",
+      "status": "AVAILABLE",
+    },
+    {
+      "id": "<uuid>",
+      "seatNumber": "4",
+      "status": "AVAILABLE",
+    },
+  ],
+  "updatedAt": "2026-01-02T08:30:00.000Z",
+}
+`;
+
+exports[`Booking reads getTripDetail: trip with relations and seat states; not found 2`] = `
+{
+  "error": "NotFoundException",
+  "message": "Invalid trip selected.",
+  "status": 404,
+}
+`;
+
+exports[`Booking reads searchTrips: trips between two cities on a date, any status 1`] = `
+[
+  "<tripA>",
+  "<tripC>",
+  "<tripD>",
+]
+`;
+
+exports[`Booking reads searchTrips: trips between two cities on a date, any status 2`] = `
+{
+  "arrivalTime": "2026-03-10T14:00:00.000Z",
+  "availableSeats": 4,
+  "baseFare": "350.50",
+  "bookedSeats": 0,
+  "bus": {
+    "busModelId": "<model1>",
+    "busNumber": "101",
+    "companyId": "<company1>",
+    "createdAt": "2026-01-01T08:30:00.000Z",
+    "createdById": "<admin>",
+    "id": "<bus1>",
+    "model": {
+      "class": "standard",
+      "createdAt": "2026-01-01T08:30:00.000Z",
+      "createdById": "<admin>",
+      "enabled": true,
+      "id": "<model1>",
+      "manufacturer": "Toyota",
+      "model": "Coaster",
+      "seatLayout": [
+        [
+          {
+            "seatNumber": "1",
+            "type": "seat",
+          },
+          {
+            "seatNumber": "2",
+            "type": "seat",
+          },
+        ],
+        [
+          {
+            "seatNumber": "3",
+            "type": "seat",
+          },
+          {
+            "seatNumber": "4",
+            "type": "seat",
+          },
+        ],
+      ],
+      "totalSeats": 4,
+      "updatedAt": "2026-01-01T08:30:00.000Z",
+      "yearOfManufacture": 2019,
+    },
+    "plateNumber": "AA-1",
+    "seatLayout": [
+      [
+        {
+          "seatNumber": "1",
+          "type": "seat",
+        },
+        {
+          "seatNumber": "2",
+          "type": "seat",
+        },
+      ],
+      [
+        {
+          "seatNumber": "3",
+          "type": "seat",
+        },
+        {
+          "seatNumber": "4",
+          "type": "seat",
+        },
+      ],
+    ],
+    "status": "active",
+    "updatedAt": "2026-01-01T08:30:00.000Z",
+  },
+  "busId": "<bus1>",
+  "company": {
+    "city": "Addis Ababa",
+    "commissionType": "percentage",
+    "commissionValue": "7.50",
+    "createdAt": "2026-01-01T08:30:00.000Z",
+    "id": "<company1>",
+    "licenseNumber": "LIC-1",
+    "name": "Selam Bus",
+    "phoneNumber": "0911111111",
+    "region": "Addis Ababa",
+    "status": "ACTIVE",
+    "updatedAt": "2026-01-01T08:30:00.000Z",
+  },
+  "companyId": "<company1>",
+  "createdAt": "2026-01-01T08:30:00.000Z",
+  "currentFare": "333.33",
+  "departureTime": "2026-03-10T08:00:00.000Z",
+  "destinationCity": {
+    "cityName": "Adama",
+    "createdAt": "2026-01-02T08:30:00.000Z",
+    "id": "<cityAdama>",
+    "region": "Oromia",
+    "updatedAt": "2026-01-02T08:30:00.000Z",
+  },
+  "destinationCityId": "<cityAdama>",
+  "destinationTerminal": {
+    "createdAt": "2026-01-02T08:30:00.000Z",
+    "id": "<terminalAdama>",
+    "isActive": true,
+    "name": "Adama Main",
+    "updatedAt": "2026-01-02T08:30:00.000Z",
+  },
+  "destinationTerminalId": "<terminalAdama>",
+  "driver": {
+    "companyId": "<company1>",
+    "createdAt": "2026-01-03T08:30:00.000Z",
+    "createdById": "<admin>",
+    "drivingLicensIssuedOn": "2026-01-20T08:30:00.000Z",
+    "drivingLicenseExpresOn": "2026-01-21T08:30:00.000Z",
+    "id": "<driver1>",
+    "licenseClass": "C",
+    "licenseNumber": "L-1",
+    "status": "ACTIVE",
+    "updatedAt": "2026-01-03T08:30:00.000Z",
+    "user": {
+      "companyId": "<company1>",
+      "createdAt": "2026-01-01T08:30:00.000Z",
+      "email": "dawit@x.test",
+      "enable2FA": false,
+      "enabled": true,
+      "firstName": "Dawit",
+      "gender": "MALE",
+      "id": "<userDriver>",
+      "lastName": "Tester",
+      "notificationMethod": "SMS",
+      "passwordSet": false,
+      "phone": "0911000002",
+      "realm": "TRANSPORT_COMPANY",
+      "role": "DRIVER",
+      "updatedAt": "2026-01-01T08:30:00.000Z",
+    },
+    "userId": "<userDriver>",
+  },
+  "driverId": "<driver1>",
+  "estimatedDuration": 360,
+  "id": "<tripA>",
+  "isDynamicPricing": false,
+  "originCity": {
+    "cityName": "Addis Ababa",
+    "createdAt": "2026-01-01T08:30:00.000Z",
+    "id": "<cityAddis>",
+    "region": "Addis Ababa",
+    "updatedAt": "2026-01-01T08:30:00.000Z",
+  },
+  "originCityId": "<cityAddis>",
+  "originTerminal": {
+    "coordinates": {
+      "lat": 9.03,
+      "lng": 38.79,
+    },
+    "createdAt": "2026-01-01T08:30:00.000Z",
+    "id": "<terminalAddis>",
+    "isActive": true,
+    "name": "Lamberet",
+    "updatedAt": "2026-01-01T08:30:00.000Z",
+  },
+  "originTerminalId": "<terminalAddis>",
+  "routeId": "<route1>",
+  "status": "scheduled",
+  "totalSeats": 4,
+  "updatedAt": "2026-01-01T08:30:00.000Z",
+}
+`;
