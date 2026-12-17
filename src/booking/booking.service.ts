@@ -30,6 +30,7 @@ import {
 } from 'src/prisma/selects';
 import { toPolicyResponse } from 'src/cancellation-policy/cancellation-policy.service';
 import { LockedSeat, SeatInventoryService, Tx } from './seat-inventory.service';
+import { drawTicketNumber, pickTicketNumbers } from './ticket-number';
 
 /** How long to wait for StarPay to create an order before giving up. */
 const STARPAY_TIMEOUT_MS = 15_000;
@@ -192,12 +193,26 @@ export class BookingService {
     }, TX_OPTIONS);
   }
 
-  async getBookingDetailByBookingNumber(bookingNumber: string) {
-    // TypeORM compared `ticketNumber = NULL` for a missing number: not found.
+  /**
+   * Public ticket lookup. Ticket numbers are only unique per trip (Q9), so the
+   * passenger's phone number is required as well; a wrong phone gives the same
+   * "not found" as a wrong number. If the same phone holds the same number on
+   * several trips, the latest departure is returned.
+   */
+  async getBookingDetailByBookingNumber(bookingNumber: string, phone: string) {
+    if (!phone || !phone.trim()) {
+      throw new BadRequestException('The passenger phone number is required.');
+    }
+
+    // Prisma would ignore an undefined filter: a missing number is not found.
     const data = !bookingNumber
       ? null
       : await this.prisma.bookingPassenger.findFirst({
-          where: { ticketNumber: bookingNumber },
+          where: {
+            ticketNumber: bookingNumber,
+            passenger: { phoneNumber: phone.trim() },
+          },
+          orderBy: [{ trip: { departureTime: 'desc' } }, { id: 'asc' }],
           include: {
             passenger: true,
             booking: {
@@ -374,6 +389,7 @@ export class BookingService {
             bookingId: savedBooking.id,
             passengerId: passenger.id,
             tripSeatId: tripSeat.id,
+            tripId: trip.id,
             seatNumber: passengerData.seatNumber,
             platformFee: platformFeePerPassenger,
             totalAmount: farePerPassenger + platformFeePerPassenger,
@@ -660,23 +676,34 @@ export class BookingService {
       { paymentTime: new Date() },
     );
 
-    // Ticket numbers: existing behaviour kept as is. Known defect F04 (all
-    // numbers are written to the first passenger; Math.random; no uniqueness)
-    // is outside this change.
-    for (let i = 0; i < bookingPassengers.length; i++) {
-      const ticketNumber = String(Math.floor(Math.random() * 1000000)).padStart(
-        6,
-        '0',
-      );
+    // F04 / Q9: every passenger gets their own six-digit number from a
+    // cryptographic source, unique within the trip. The trip row lock (already
+    // held since confirmSeats updated the counters) makes concurrent
+    // confirmations on the same trip run this part one at a time, so each one
+    // sees the numbers the others issued. The unique index
+    // ("tripId", "ticketNumber") is the backstop.
+    await tx.$queryRaw`SELECT id FROM trips WHERE id = ${booking.tripId}::uuid FOR UPDATE`;
+    const issued = await tx.bookingPassenger.findMany({
+      where: { tripId: booking.tripId, ticketNumber: { not: null } },
+      select: { ticketNumber: true },
+    });
+    const ticketNumbers = pickTicketNumbers(
+      bookingPassengers.length,
+      new Set(issued.map((row) => row.ticketNumber as string)),
+      drawTicketNumber,
+    );
+
+    for (const [i, bookingPassenger] of bookingPassengers.entries()) {
+      const ticketNumber = ticketNumbers[i];
 
       await tx.bookingPassenger.update({
-        where: { id: bookingPassengers[0].id },
+        where: { id: bookingPassenger.id },
         data: { ticketNumber },
       });
 
       notifications.push({
-        phone: bookingPassengers[i].passenger.phoneNumber as string,
-        message: `Dear ${bookingPassengers[i].passenger.fullName}. Ticket no. = ${ticketNumber} and seat no. = ${bookingPassengers[i].seatNumber}`,
+        phone: bookingPassenger.passenger.phoneNumber as string,
+        message: `Dear ${bookingPassenger.passenger.fullName}. Ticket no. = ${ticketNumber} and seat no. = ${bookingPassenger.seatNumber}`,
       });
     }
 

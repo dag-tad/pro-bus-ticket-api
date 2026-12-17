@@ -42,6 +42,19 @@ jest.mock('src/util/send-message', () => ({
   sendSMS: (...args: unknown[]) => mockedSendSMS(...args),
 }));
 
+// Ticket-number draws pass through to the real (crypto) source unless a test
+// scripts them (C-7).
+const realTicketNumbers = jest.requireActual<
+  typeof import('src/booking/ticket-number')
+>('src/booking/ticket-number');
+const mockedDraw = jest.fn(realTicketNumbers.drawTicketNumber);
+jest.mock('src/booking/ticket-number', () => ({
+  ...jest.requireActual<typeof import('src/booking/ticket-number')>(
+    'src/booking/ticket-number',
+  ),
+  drawTicketNumber: () => mockedDraw(),
+}));
+
 let prisma: PrismaService;
 let seatInventory: SeatInventoryService;
 let service: BookingService;
@@ -111,6 +124,7 @@ beforeEach(async () => {
   cityB = b.id;
 
   jest.clearAllMocks();
+  mockedDraw.mockImplementation(realTicketNumbers.drawTicketNumber);
   mockedPost.mockImplementation(() =>
     Promise.resolve({
       data: { data: { order_id: `ORD-${++orderCounter}` } },
@@ -643,5 +657,55 @@ describe('trip-scoped seat inventory (concurrency)', () => {
       bookingId: bookingA.id,
     });
     expect((await seatsOf(tripB))['12'].status).toBe(TripSeatStatus.BOOKED);
+  });
+
+  it('C-7: parallel payments on one trip get different ticket numbers even when the random draws collide', async () => {
+    const trip = await createTrip();
+    const orderA = await book(trip, ['10']);
+    const orderB = await book(trip, ['11']);
+
+    // The first four draws are all 111111: without the per-trip lock both
+    // payments would take it, and the unique index would fail one of them.
+    let draws = 0;
+    mockedDraw.mockImplementation(() =>
+      ++draws <= 4 ? '111111' : String(draws).padStart(6, '0'),
+    );
+
+    const results = await Promise.all(
+      [orderA, orderB].map((billRefNo) =>
+        service.starpayCallback({ billRefNo, status: 'PAID' }),
+      ),
+    );
+
+    expect(results.map((r) => r.outcome)).toEqual(['confirmed', 'confirmed']);
+    const numbers = (
+      await prisma.bookingPassenger.findMany({
+        where: { tripId: trip },
+        select: { ticketNumber: true },
+      })
+    ).map((row) => row.ticketNumber);
+    expect(numbers).toHaveLength(2);
+    expect(new Set(numbers).size).toBe(2);
+    expect(numbers).toContain('111111');
+    expect(mockedSendSMS).toHaveBeenCalledTimes(2);
+  });
+
+  it('C-8: the same ticket number may be issued on two different trips', async () => {
+    const tripA = await createTrip();
+    const tripB = await createTrip();
+    const orderA = await book(tripA, ['10']);
+    const orderB = await book(tripB, ['10']);
+    mockedDraw.mockImplementation(() => '222222');
+
+    for (const billRefNo of [orderA, orderB]) {
+      expect(
+        (await service.starpayCallback({ billRefNo, status: 'PAID' })).outcome,
+      ).toBe('confirmed');
+    }
+    expect(
+      await prisma.bookingPassenger.count({
+        where: { ticketNumber: '222222' },
+      }),
+    ).toBe(2);
   });
 });

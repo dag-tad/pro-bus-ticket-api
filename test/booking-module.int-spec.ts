@@ -421,26 +421,40 @@ describe('Booking flow', () => {
         .sort((a, b) => String(a.to).localeCompare(String(b.to))),
     ).toMatchSnapshot();
 
+    // Since F04: every passenger has their own number, and the SMS carries it.
     const withTicket = await prisma.bookingPassenger.findMany({
       where: { ticketNumber: { not: null } },
-      select: { seatNumber: true, ticketNumber: true },
+      select: {
+        seatNumber: true,
+        ticketNumber: true,
+        passenger: { select: { phoneNumber: true } },
+      },
+      orderBy: { seatNumber: 'asc' },
     });
-    expect(withTicket).toHaveLength(1);
-    // F04: the one ticket number goes to the first passenger by id (random).
-    const detail = norm(
-      await s.getBookingDetailByBookingNumber(withTicket[0].ticketNumber!),
-    ) as Row;
-    expect(detail.seat).toBe(withTicket[0].seatNumber);
-    expect(detail.passengerName).toBe(
-      withTicket[0].seatNumber === '1' ? 'First Seat' : 'Second Seat',
-    );
-    expect({
-      ...detail,
-      passengerName: '<holder>',
-      seat: '<holder>',
-    }).toMatchSnapshot();
+    expect(withTicket).toHaveLength(2);
+    expect(withTicket[0].ticketNumber).not.toBe(withTicket[1].ticketNumber);
+    for (const row of withTicket) {
+      expect(row.ticketNumber).toMatch(/^\d{6}$/);
+      const sms = mockedSendSMS.mock.calls.find(
+        ([to]) => to === row.passenger.phoneNumber,
+      );
+      expect(String(sms?.[1])).toContain(
+        `Ticket no. = ${row.ticketNumber} and seat no. = ${row.seatNumber}`,
+      );
+    }
+    const first = withTicket[0];
     expect(
-      await errorOf(() => s.getBookingDetailByBookingNumber('nope')),
+      norm(
+        await s.getBookingDetailByBookingNumber(
+          first.ticketNumber!,
+          first.passenger.phoneNumber!,
+        ),
+      ),
+    ).toMatchSnapshot();
+    expect(
+      await errorOf(() =>
+        s.getBookingDetailByBookingNumber('nope', first.passenger.phoneNumber!),
+      ),
     ).toMatchSnapshot();
     expect(
       norm(
@@ -561,7 +575,86 @@ describe('Changes made during the Prisma port (step 4f)', () => {
   it('getBookingDetailByBookingNumber without a number is still not found', async () => {
     // Prisma would ignore an undefined filter and return any ticket.
     await expect(
-      s.getBookingDetailByBookingNumber(undefined as unknown as string),
+      s.getBookingDetailByBookingNumber(
+        undefined as unknown as string,
+        '0922000001',
+      ),
     ).rejects.toThrow('not found');
+  });
+});
+
+// ---------------------------------------------------------------- F04
+
+describe('F04: ticket numbers per passenger, unique per trip, lookup with phone', () => {
+  const paidTicket = async () => {
+    const row = await prisma.bookingPassenger.findFirstOrThrow({
+      where: { ticketNumber: { not: null } },
+      orderBy: { seatNumber: 'asc' },
+      select: {
+        id: true,
+        tripId: true,
+        seatNumber: true,
+        ticketNumber: true,
+        passenger: { select: { fullName: true, phoneNumber: true } },
+      },
+    });
+    return {
+      ...row,
+      ticketNumber: row.ticketNumber!,
+      phone: row.passenger.phoneNumber!,
+    };
+  };
+
+  it('the lookup needs the passenger phone: missing is 400, wrong is the same 404 as a wrong number', async () => {
+    const ticket = await paidTicket();
+    expect(
+      await errorOf(() =>
+        s.getBookingDetailByBookingNumber(ticket.ticketNumber, ''),
+      ),
+    ).toEqual({
+      error: 'BadRequestException',
+      message: 'The passenger phone number is required.',
+      status: 400,
+    });
+    expect(
+      await errorOf(() =>
+        s.getBookingDetailByBookingNumber(ticket.ticketNumber, '0999999999'),
+      ),
+    ).toEqual({
+      error: 'NotFoundException',
+      message: `Ticket number: ${ticket.ticketNumber} not found`,
+      status: 404,
+    });
+    const found = (await s.getBookingDetailByBookingNumber(
+      ticket.ticketNumber,
+      ` ${ticket.phone} `,
+    )) as Row;
+    expect({ name: found.passengerName, seat: found.seat }).toEqual({
+      name: ticket.passenger.fullName,
+      seat: ticket.seatNumber,
+    });
+  });
+
+  it('booking passengers record their trip', async () => {
+    const ticket = await paidTicket();
+    expect(ticket.tripId).toBe(ids.tripA);
+  });
+
+  it('the database rejects a ticket number used twice on one trip', async () => {
+    const ticket = await paidTicket();
+    const other = await prisma.bookingPassenger.findFirstOrThrow({
+      where: { tripId: ticket.tripId, id: { not: ticket.id } },
+      select: { id: true },
+    });
+    const code = await prisma.bookingPassenger
+      .update({
+        where: { id: other.id },
+        data: { ticketNumber: ticket.ticketNumber },
+      })
+      .then(
+        () => null,
+        (error: { code?: string }) => error.code,
+      );
+    expect(code).toBe('P2002');
   });
 });
