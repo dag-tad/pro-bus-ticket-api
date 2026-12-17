@@ -43,6 +43,8 @@ jest.mock('src/util/send-message', () => ({
   sendSMS: (...args: unknown[]) => mockedSendSMS(...args),
 }));
 
+process.env.STARPAY_REDIRECT_URL = 'https://web.test/booking/my-bookings';
+
 // Ticket-number draws pass through to the real (crypto) source unless a test
 // scripts them (C-7).
 const realTicketNumbers = jest.requireActual<

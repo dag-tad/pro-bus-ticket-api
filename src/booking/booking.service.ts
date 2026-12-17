@@ -5,6 +5,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import axios from 'axios';
 import { CreateBookingDTO } from 'src/dto/create-booking.dto';
@@ -35,6 +36,21 @@ import { ServiceFee, bookingAmounts, seatAmounts } from './booking-amounts';
 
 /** How long to wait for StarPay to create an order before giving up. */
 const STARPAY_TIMEOUT_MS = 15_000;
+
+/**
+ * Where StarPay sends the passenger after payment (F08): STARPAY_REDIRECT_URL,
+ * set per environment. Null when missing or not an http(s) URL.
+ */
+function starPayRedirectUrl(): string | null {
+  const value = process.env.STARPAY_REDIRECT_URL?.trim();
+  if (!value) return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' || url.protocol === 'http:' ? value : null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Maximum expired bookings released per call, so one page view stays fast; the
@@ -287,6 +303,18 @@ export class BookingService {
       );
     }
 
+    // Checked before anything is held: without it StarPay has nowhere to send
+    // the passenger back to.
+    const redirectUrl = starPayRedirectUrl();
+    if (!redirectUrl) {
+      this.logger.error(
+        'STARPAY_REDIRECT_URL is missing or not an http(s) URL; bookings are refused',
+      );
+      throw new ServiceUnavailableException(
+        'Online payment is not available right now. Please try again later.',
+      );
+    }
+
     const trip = data.tripId
       ? await this.prisma.trip.findUnique({
           where: { id: data.tripId },
@@ -429,11 +457,10 @@ export class BookingService {
           items: _items,
           callbackURL: `${process.env.STARPAY_CALLBACK}/booking/payment-callback`,
           expiredAt: expiresAt,
-          redirectUrl: 'http://localhost:3001',
-          metadata: {
-            order_reference: 'ORD-2025-00124',
-            custom_field: 'any value',
-          },
+          redirectUrl,
+          // Our booking id, so a StarPay order or payment can be matched to
+          // its booking even if the order id was never saved (F08).
+          metadata: { order_reference: bookingId },
         },
         {
           headers: {

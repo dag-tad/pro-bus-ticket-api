@@ -45,6 +45,7 @@ jest.mock('src/util/send-message', () => ({
 process.env.STARPAY_PAYMENT_URL = 'https://starpay.test/orders';
 process.env.STARPAY_CALLBACK = 'https://api.test';
 process.env.STARPAY_API_KEY = 'test-starpay-key';
+process.env.STARPAY_REDIRECT_URL = 'https://web.test/booking/my-bookings';
 
 // ---------------------------------------------------------------- service under test
 
@@ -821,5 +822,80 @@ describe('F05: one booking amount, base fare per seat plus the configured servic
     expect(
       await codeOf(addFee({ type: 'fixed', value: '150', enabled: false })),
     ).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------- F08
+
+describe('F08: the StarPay order carries the configured return address and our booking id', () => {
+  const REDIRECT = 'https://web.test/booking/my-bookings';
+  afterEach(() => {
+    process.env.STARPAY_REDIRECT_URL = REDIRECT;
+  });
+
+  // Trip B seat 3 is free (seat 4 was released when StarPay gave no order id).
+  const bookSeat3 = () =>
+    s.createBooking(
+      booking(ids.tripB, [
+        { fullName: 'Return Trip', phone: '0966000001', seatNumber: '3' },
+      ]),
+    );
+
+  it('redirectUrl comes from STARPAY_REDIRECT_URL and order_reference is the booking id', async () => {
+    await bookSeat3();
+
+    const [, body] = mockedPost.mock.calls[0] as [
+      string,
+      { redirectUrl: string; metadata: Record<string, unknown> },
+    ];
+    // The booking that now holds seat 3 of trip B.
+    const stored = await prisma.tripSeat.findFirstOrThrow({
+      where: { tripId: ids.tripB, seatNumber: '3' },
+      select: { bookingId: true },
+    });
+    expect(body.metadata).toEqual({ order_reference: stored.bookingId });
+    expect(body.redirectUrl).toBe(REDIRECT);
+  });
+
+  it('a missing or unusable STARPAY_REDIRECT_URL refuses the booking before anything is held', async () => {
+    const bookingsBefore = await prisma.booking.count();
+    const seatsBefore = await prisma.tripSeat.findMany({
+      where: { tripId: ids.tripB },
+      orderBy: { seatNumber: 'asc' },
+      select: { seatNumber: true, status: true },
+    });
+    for (const value of [
+      undefined,
+      '',
+      '   ',
+      'not a url',
+      'ftp://web.test/x',
+    ]) {
+      if (value === undefined) delete process.env.STARPAY_REDIRECT_URL;
+      else process.env.STARPAY_REDIRECT_URL = value;
+      expect(
+        await errorOf(() =>
+          s.createBooking(
+            booking(ids.tripB, [
+              { fullName: 'No Return', phone: '0966000002', seatNumber: '4' },
+            ]),
+          ),
+        ),
+      ).toEqual({
+        error: 'ServiceUnavailableException',
+        status: 503,
+        message:
+          'Online payment is not available right now. Please try again later.',
+      });
+    }
+    expect(mockedPost).not.toHaveBeenCalled();
+    expect(await prisma.booking.count()).toBe(bookingsBefore);
+    expect(
+      await prisma.tripSeat.findMany({
+        where: { tripId: ids.tripB },
+        orderBy: { seatNumber: 'asc' },
+        select: { seatNumber: true, status: true },
+      }),
+    ).toEqual(seatsBefore);
   });
 });

@@ -166,10 +166,9 @@ exports[`Booking flow createBooking: stored amounts, passengers, seats and the S
       },
     ],
     "metadata": {
-      "custom_field": "any value",
-      "order_reference": "ORD-2025-00124",
+      "order_reference": "<uuid>",
     },
-    "redirectUrl": "http://localhost:3001",
+    "redirectUrl": "https://web.test/booking/my-bookings",
   },
   {
     "headers": {
