@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   HttpException,
+  HttpStatus,
   Inject,
   Injectable,
   NotFoundException,
@@ -10,10 +11,11 @@ import { LoginDTO } from '../dto/loing.dto';
 import * as bcrypt from 'bcrypt';
 import { JwtService } from '@nestjs/jwt';
 import axios from 'axios';
-import { randomInt, randomBytes } from 'crypto';
+import { randomInt, randomBytes, timingSafeEqual } from 'crypto';
 import { REDIS_CLIENT } from '../redis/redis.provider';
 import Redis from 'ioredis';
 import { PrismaService } from '../prisma/prisma.service';
+import { sendSMS } from '../util/send-message';
 import {
   UserCompanyDetail,
   UserPublicRow,
@@ -40,6 +42,24 @@ function accessTokenClaims(user: object): Record<string, unknown> {
   return Object.fromEntries(
     Object.entries(user).filter(([key]) => !NON_CLAIM_COLUMNS.has(key)),
   );
+}
+
+/** Password reset limits (audit F12). */
+const RESET_OTP_TTL_S = 300;
+const RESET_MAX_ATTEMPTS_PER_CODE = 5;
+const RESET_REQUEST_COOLDOWN_S = 60;
+const RESET_MAX_REQUESTS_PER_HOUR = 5;
+
+/** The same reply for every phone number, registered or not (F12). */
+const RESET_REQUEST_REPLY =
+  'If this phone number is registered, a one-time password has been sent to it.';
+const RESET_INVALID_CODE = 'The code is invalid or has expired.';
+
+/** Constant-time comparison of two codes. */
+function sameCode(expected: string, given: string): boolean {
+  const a = Buffer.from(String(expected));
+  const b = Buffer.from(String(given ?? ''));
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 export function generateOtp(length = 6): string {
@@ -375,69 +395,100 @@ export class AuthService {
     return { message: 'your password is successfully changed' };
   }
 
-  async resetPasswordRequest(
-    phone: string,
-  ): Promise<{ message: string } | HttpException> {
-    const user = await this.prisma.user.findUnique({ where: { phone } });
-
-    if (!user) {
-      return new UnauthorizedException(`${phone} is not registered`);
+  /**
+   * Sends a password reset code (audit F12). The reply is the same for every
+   * number, so it does not tell which numbers are registered; the SMS is not
+   * awaited, so neither does the response time. Per phone number: one request
+   * a minute and at most 5 an hour (429 beyond), counted whether or
+   * not the number is registered.
+   */
+  async resetPasswordRequest(phone: string): Promise<{ message: string }> {
+    const key = String(phone ?? '').trim();
+    const cooldown = await this.redis.set(
+      `auth:reset-password:cooldown:phone:${key}`,
+      '1',
+      'EX',
+      RESET_REQUEST_COOLDOWN_S,
+      'NX',
+    );
+    if (cooldown !== 'OK') {
+      throw new HttpException(
+        'Please wait a minute before asking for another code.',
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+    const countKey = `auth:reset-password:requests:phone:${key}`;
+    const requests = await this.redis.incr(countKey);
+    if (requests === 1) await this.redis.expire(countKey, 3600);
+    if (requests > RESET_MAX_REQUESTS_PER_HOUR) {
+      throw new HttpException(
+        'Too many password reset requests. Please try again later.',
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
     }
 
-    const otp = generateOtp();
-    const url = process.env.SMS_URL!;
-    const sender_short_code = process.env.SMS_SHORT_CODE!;
-    const message = `Your one time password is ${otp}. Use this to reset your password`;
+    const user = await this.prisma.user.findUnique({
+      where: { phone: key },
+      select: { id: true, phone: true },
+    });
+    if (user) {
+      const otp = generateOtp();
+      // A new code replaces the previous one and gets fresh attempts.
+      await this.redis.set(
+        `auth:reset-password-otp:user:${user.id}`,
+        otp,
+        'EX',
+        RESET_OTP_TTL_S,
+      );
+      await this.redis.del(`auth:reset-password-otp-attempts:user:${user.id}`);
+      // sendSMS never throws (F09) and logs its own failures.
+      void sendSMS(
+        user.phone,
+        `Your one time password is ${otp}. Use this to reset your password`,
+      );
+    }
 
-    // save otp on redis
-    await this.redis.set(
-      `auth:reset-password-otp:user:${user.id}`,
-      otp,
-      'EX',
-      300,
-    );
-
-    // this should be removed from here and be included in the notification service
-    await axios.post(
-      url,
-      {
-        sender: sender_short_code,
-        to: user.phone,
-        message,
-      },
-      {
-        headers: {
-          Authorization: process.env.SMS_AUTHORIZATION,
-        },
-      },
-    );
-
-    return { message: 'OTP sent successfully' };
+    return { message: RESET_REQUEST_REPLY };
   }
 
+  /**
+   * Sets a new password with a reset code (audit F12). At most
+   * 5 tries per code, each counted before it is compared, so
+   * parallel guesses cannot exceed it; the code is then deleted. A code works
+   * once. Unknown phone, wrong, expired or used-up code: the same 401. After a
+   * reset the user's refresh token and pending login codes are revoked.
+   */
   async VerifyResetPasswordRequest(
     password: string,
     phone: string,
     otp: string,
-  ): Promise<{ message: string } | HttpException> {
-    const user = await this.prisma.user.findUnique({ where: { phone } });
-
+  ): Promise<{ message: string }> {
+    const user = await this.prisma.user.findUnique({
+      where: { phone: String(phone ?? '').trim() },
+      select: { id: true, passwordHistory: true },
+    });
     if (!user) {
-      return new UnauthorizedException(
-        `${phone} is not registered registered phone number`,
-      );
+      throw new UnauthorizedException(RESET_INVALID_CODE);
     }
 
-    const savedOtp = await this.redis.get(
-      `auth:reset-password-otp:user:${user.id}`,
-    );
-
+    const otpKey = `auth:reset-password-otp:user:${user.id}`;
+    const attemptsKey = `auth:reset-password-otp-attempts:user:${user.id}`;
+    const savedOtp = await this.redis.get(otpKey);
     if (!savedOtp) {
-      return new UnauthorizedException(`OTP expired`);
+      throw new UnauthorizedException(RESET_INVALID_CODE);
     }
 
-    if (String(savedOtp) !== otp) {
-      return new UnauthorizedException('Incorrect OTP');
+    const attempts = await this.redis.incr(attemptsKey);
+    if (attempts === 1) await this.redis.expire(attemptsKey, RESET_OTP_TTL_S);
+    if (attempts > RESET_MAX_ATTEMPTS_PER_CODE) {
+      await this.redis.del(otpKey);
+      throw new UnauthorizedException(RESET_INVALID_CODE);
+    }
+    if (!sameCode(savedOtp, otp)) {
+      if (attempts === RESET_MAX_ATTEMPTS_PER_CODE) {
+        await this.redis.del(otpKey);
+      }
+      throw new UnauthorizedException(RESET_INVALID_CODE);
     }
 
     // check if the user has been using the new password previously
@@ -447,12 +498,20 @@ export class AuthService {
       const match = await bcrypt.compare(password, oldHash);
 
       if (match) {
+        // The code stays valid, so the user can pick another password.
+        await this.redis.del(attemptsKey);
         throw new BadRequestException('You cannot reuse an old password');
       }
     }
 
     const salt = await bcrypt.genSalt();
     const hashedPassword = await bcrypt.hash(password, salt);
+
+    // Single use: only the request that deletes the code may use it.
+    if ((await this.redis.del(otpKey)) !== 1) {
+      throw new UnauthorizedException(RESET_INVALID_CODE);
+    }
+    await this.redis.del(attemptsKey);
 
     const history = Array.isArray(user.passwordHistory)
       ? user.passwordHistory
@@ -471,6 +530,14 @@ export class AuthService {
         passwordSet: true,
       },
     });
+
+    // End the user's sessions: refresh token and pending login codes. Access
+    // tokens already issued expire within 5 minutes.
+    await this.redis.del(
+      `auth:refreshToken:user:${user.id}`,
+      `auth:accessToken:user:${user.id}`,
+      `auth:otp:user:${user.id}`,
+    );
 
     return { message: 'your password is successfully changed' };
   }
