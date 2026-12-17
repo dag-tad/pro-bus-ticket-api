@@ -510,15 +510,28 @@ const newUser = (over: Partial<CreateUserDTO> = {}): CreateUserDTO =>
     ...over,
   });
 
+/** The signed-in users of the seed, as the JWT strategy puts them on the request. */
+const superAdmin = {
+  userId: ids.admin,
+  role: 'SUPER_ADMIN',
+  realm: 'SYSTEM',
+  companyId: null,
+};
+const companyAdmin = {
+  userId: ids.companyAdmin,
+  role: 'COMPANY_ADMIN',
+  realm: 'TRANSPORT_COMPANY',
+  companyId: ids.company1,
+};
+
 const updateDto = (over: Partial<UpdateUserDTO>): UpdateUserDTO =>
   Object.assign(new UpdateUserDTO(), over);
 
 describe('UserService writes', () => {
   it('createUser: creates the user, texts a one-time password', async () => {
     const created = await s.users.createUser({
-      createdById: ids.admin,
-      companyId: ids.company2,
-      data: newUser(),
+      actor: superAdmin,
+      data: newUser({ companyId: ids.company2 }),
     });
     expect(norm(created)).toMatchSnapshot();
     const id = (created as unknown as { id: string }).id;
@@ -537,9 +550,8 @@ describe('UserService writes', () => {
     expect(
       await errorOf(() =>
         s.users.createUser({
-          createdById: ids.admin,
-          companyId: ids.company1,
-          data: newUser({ phone: '0911000002' }),
+          actor: superAdmin,
+          data: newUser({ phone: '0911000002', companyId: ids.company1 }),
         }),
       ),
     ).toMatchSnapshot();
@@ -549,9 +561,9 @@ describe('UserService writes', () => {
   it('createUser: without a role fails and sends nothing', async () => {
     await expect(
       s.users.createUser({
-        createdById: ids.admin,
-        companyId: ids.company1,
+        actor: superAdmin,
         data: newUser({
+          companyId: ids.company1,
           phone: '0922000009',
           role: undefined as unknown as ROLE,
         }),
@@ -880,9 +892,12 @@ describe('Changes made during the Prisma port (step 4d)', () => {
     expect(secrets(await s.users.findOneByPhone('0911000003'))).toEqual([]);
     expect(secrets(await s.auth.findOne('cora@selam.test'))).toEqual([]);
     const created = await s.users.createUser({
-      createdById: ids.admin,
-      companyId: ids.company1,
-      data: newUser({ phone: '0922000020', email: 'x@selam.test' }),
+      actor: superAdmin,
+      data: newUser({
+        phone: '0922000020',
+        email: 'x@selam.test',
+        companyId: ids.company1,
+      }),
     });
     expect(secrets(created)).toEqual([]);
   });
@@ -912,9 +927,17 @@ describe('Changes made during the Prisma port (step 4d)', () => {
     ) =>
       errorOf(() =>
         s.users.createUser({
-          createdById: ids.admin,
-          companyId: companyId as string,
-          data: newUser({ role, phone, email: `${phone}@x.test` }),
+          actor: superAdmin,
+          data: newUser({
+            role,
+            realm:
+              role === ROLE.SUPER_ADMIN
+                ? REALM.SYSTEM
+                : REALM.TRANSPORT_COMPANY,
+            companyId: companyId as string,
+            phone,
+            email: `${phone}@x.test`,
+          }),
         }),
       );
     expect(await attempt(ROLE.COMPANY_ADMIN, undefined, '0922000030')).toEqual({
@@ -984,5 +1007,165 @@ describe('Changes made during the Prisma port (step 4d)', () => {
       'no error',
     );
     expect((await visibleRow(ids.sales1)).role).toBe('COMPANY_ADMIN');
+  });
+});
+
+// ---------------------------------------------------------------- F10
+
+describe('F10: who may create which user', () => {
+  let phoneSeq = 40;
+  const attempt = (
+    actor: typeof superAdmin | typeof companyAdmin | Record<string, unknown>,
+    over: Partial<CreateUserDTO>,
+  ) => {
+    const phone = `09220000${phoneSeq++}`;
+    return errorOf(() =>
+      s.users.createUser({
+        actor: actor as typeof superAdmin,
+        data: newUser({ phone, email: `${phone}@x.test`, ...over }),
+      }),
+    ).then(async (result) => ({
+      result,
+      row: await prisma.user.findUnique({
+        where: { phone },
+        select: { role: true, realm: true, companyId: true, createdById: true },
+      }),
+    }));
+  };
+  const refused = (status: number, message: string) => ({
+    result: {
+      error: status === 403 ? 'ForbiddenException' : 'BadRequestException',
+      status,
+      message,
+    },
+    row: null,
+  });
+
+  it('a company admin cannot create a super admin, or anyone in the SYSTEM realm (the audit attack)', async () => {
+    expect(
+      await attempt(companyAdmin, {
+        role: ROLE.SUPER_ADMIN,
+        realm: REALM.SYSTEM,
+      }),
+    ).toEqual(refused(403, 'Only a super admin can create a super admin.'));
+    expect(
+      await attempt(companyAdmin, {
+        role: ROLE.COMPANY_ADMIN,
+        realm: REALM.SYSTEM,
+      }),
+    ).toEqual(
+      refused(
+        400,
+        'A user with role COMPANY_ADMIN must be in the TRANSPORT_COMPANY realm.',
+      ),
+    );
+    expect(mockedSendSMS).not.toHaveBeenCalled();
+  });
+
+  it('a company admin creates staff and other company admins in their own company only', async () => {
+    for (const role of [ROLE.SALES, ROLE.DRIVER, ROLE.COMPANY_ADMIN]) {
+      expect(await attempt(companyAdmin, { role })).toEqual({
+        result: 'no error',
+        row: {
+          role,
+          realm: 'TRANSPORT_COMPANY',
+          companyId: ids.company1,
+          createdById: ids.companyAdmin,
+        },
+      });
+    }
+    expect(await attempt(companyAdmin, { companyId: ids.company2 })).toEqual(
+      refused(403, 'A company admin can only add users to their own company.'),
+    );
+    // Naming their own company is fine.
+    expect(
+      (await attempt(companyAdmin, { companyId: ids.company1 })).result,
+    ).toBe('no error');
+  });
+
+  it('a super admin creates super admins and company staff, company admins included', async () => {
+    expect(
+      await attempt(superAdmin, {
+        role: ROLE.SUPER_ADMIN,
+        realm: REALM.SYSTEM,
+      }),
+    ).toEqual({
+      result: 'no error',
+      row: {
+        role: 'SUPER_ADMIN',
+        realm: 'SYSTEM',
+        companyId: null,
+        createdById: ids.admin,
+      },
+    });
+    expect(
+      await attempt(superAdmin, {
+        role: ROLE.COMPANY_ADMIN,
+        companyId: ids.company2,
+      }),
+    ).toEqual({
+      result: 'no error',
+      row: {
+        role: 'COMPANY_ADMIN',
+        realm: 'TRANSPORT_COMPANY',
+        companyId: ids.company2,
+        createdById: ids.admin,
+      },
+    });
+    expect(await attempt(superAdmin, { role: ROLE.SALES })).toEqual(
+      refused(400, 'Choose the company the new user belongs to.'),
+    );
+    expect(
+      (await attempt(superAdmin, { role: ROLE.SALES, companyId: randomUUID() }))
+        .result,
+    ).toEqual({
+      error: 'NotFoundException',
+      status: 404,
+      message: 'The selected company was not found.',
+    });
+  });
+
+  it('role and realm must be given and match; passengers are not created here', async () => {
+    expect(
+      await attempt(superAdmin, {
+        role: ROLE.SUPER_ADMIN,
+        realm: REALM.TRANSPORT_COMPANY,
+      }),
+    ).toEqual(
+      refused(400, 'A user with role SUPER_ADMIN must be in the SYSTEM realm.'),
+    );
+    expect(
+      await attempt(superAdmin, {
+        companyId: ids.company1,
+        realm: undefined as unknown as REALM,
+      }),
+    ).toEqual(refused(400, 'Role and realm are required.'));
+    expect(
+      await attempt(superAdmin, {
+        role: ROLE.PASSANGER,
+        realm: REALM.PASSANGER,
+      }),
+    ).toEqual(
+      refused(400, 'Users with role PASSANGER cannot be created here.'),
+    );
+  });
+
+  it('nobody else may create users, including a SYSTEM-realm company admin', async () => {
+    for (const actor of [
+      { ...companyAdmin, realm: 'SYSTEM' },
+      { ...companyAdmin, companyId: null },
+      { ...superAdmin, realm: 'TRANSPORT_COMPANY' },
+      {
+        userId: ids.sales1,
+        role: 'SALES',
+        realm: 'TRANSPORT_COMPANY',
+        companyId: ids.company1,
+      },
+    ]) {
+      expect(await attempt(actor, {})).toEqual(
+        refused(403, 'You are not allowed to create users.'),
+      );
+    }
+    expect(mockedSendSMS).not.toHaveBeenCalled();
   });
 });
