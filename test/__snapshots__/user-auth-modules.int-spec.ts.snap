@@ -1,0 +1,970 @@
+// Jest Snapshot v1, https://jestjs.io/docs/snapshot-testing
+
+exports[`AuthService login success with 2FA, then verifyOTP 1`] = `
+{
+  "accessToken": {
+    "lifetime": 180,
+    "purpose": "otp",
+    "sub": "<twofa>",
+  },
+  "body": {
+    "message": "Your one time password is <otp>. Use this to login",
+    "sender": "1234",
+    "to": "0911000006",
+  },
+  "refreshToken": {
+    "jti": "<jti>",
+    "lifetime": 604800,
+    "purpose": "refreshToken",
+    "sub": "<twofa>",
+  },
+  "success": true,
+  "url": "https://sms.test/send",
+}
+`;
+
+exports[`AuthService login success with 2FA, then verifyOTP 2`] = `
+{
+  "returned": {
+    "error": "UnauthorizedException",
+    "message": "Unauthorized",
+    "status": 401,
+  },
+}
+`;
+
+exports[`AuthService login success with 2FA, then verifyOTP 3`] = `
+{
+  "companyId": "<company1>",
+  "createdAt": "2026-01-07T08:30:00.000Z",
+  "email": "tewodros@selam.test",
+  "firstName": "Tewodros",
+  "gender": "MALE",
+  "lastName": "Tester",
+  "lifetime": 600,
+  "notificationMethod": "SMS",
+  "passwordSet": false,
+  "phone": "0911000006",
+  "profilePictureUrl": "https://img/p.png",
+  "purpose": "accessToken",
+  "realm": "TRANSPORT_COMPANY",
+  "role": "SALES",
+  "sub": "<twofa>",
+  "updatedAt": "2026-01-07T08:30:00.000Z",
+}
+`;
+
+exports[`AuthService login success with 2FA, then verifyOTP 4`] = `
+{
+  "returned": {
+    "error": "UnauthorizedException",
+    "message": "Unauthorized",
+    "status": 401,
+  },
+}
+`;
+
+exports[`AuthService login success without 2FA: tokens, refresh token kept in redis 1`] = `
+{
+  "accessToken": {
+    "companyId": "<company1>",
+    "createdAt": "2026-01-02T08:30:00.000Z",
+    "createdById": "<admin>",
+    "email": "cora@selam.test",
+    "firstName": "Cora",
+    "gender": "MALE",
+    "lastName": "Tester",
+    "lifetime": 600,
+    "notificationMethod": "SMS",
+    "passwordSet": false,
+    "phone": "0911000001",
+    "profilePictureUrl": "https://img/p.png",
+    "purpose": "accessToken",
+    "realm": "TRANSPORT_COMPANY",
+    "role": "COMPANY_ADMIN",
+    "sub": "<companyAdmin>",
+    "updatedAt": "2026-01-02T08:30:00.000Z",
+  },
+  "refreshToken": {
+    "jti": "<jti>",
+    "lifetime": 604800,
+    "purpose": "refreshToken",
+    "sub": "<companyAdmin>",
+  },
+  "success": true,
+}
+`;
+
+exports[`AuthService login unknown phone and disabled account 1`] = `
+{
+  "thrown": {
+    "error": "UnauthorizedException",
+    "message": "Incorrect credentials.",
+    "status": 401,
+  },
+}
+`;
+
+exports[`AuthService login unknown phone and disabled account 2`] = `
+{
+  "thrown": {
+    "error": "UnauthorizedException",
+    "message": "Your account has been blocked. Please contact the administrator.",
+    "status": 401,
+  },
+}
+`;
+
+exports[`AuthService login wrong passwords: temporary lock, then the account is blocked 1`] = `
+[
+  {
+    "thrown": {
+      "error": "UnauthorizedException",
+      "message": "Invalid phone number or password",
+      "status": 401,
+    },
+  },
+  {
+    "thrown": {
+      "error": "UnauthorizedException",
+      "message": "Invalid phone number or password",
+      "status": 401,
+    },
+  },
+  {
+    "thrown": {
+      "error": "UnauthorizedException",
+      "message": "You are temporarly locked. Please try again later.",
+      "status": 401,
+    },
+  },
+  {
+    "thrown": {
+      "error": "UnauthorizedException",
+      "message": "You are temporarly locked. Please try again later.",
+      "status": 401,
+    },
+  },
+  {
+    "thrown": {
+      "error": "UnauthorizedException",
+      "message": "Invalid phone number or password",
+      "status": 401,
+    },
+  },
+  {
+    "thrown": {
+      "error": "UnauthorizedException",
+      "message": "Invalid phone number or password",
+      "status": 401,
+    },
+  },
+  {
+    "thrown": {
+      "error": "UnauthorizedException",
+      "message": "Invalid phone number or password",
+      "status": 401,
+    },
+  },
+  {
+    "thrown": {
+      "error": "UnauthorizedException",
+      "message": "Your account has been blocked. Please contact the administrator.",
+      "status": 401,
+    },
+  },
+  {
+    "thrown": {
+      "error": "UnauthorizedException",
+      "message": "Your account has been blocked. Please contact the administrator.",
+      "status": 401,
+    },
+  },
+]
+`;
+
+exports[`AuthService login wrong passwords: temporary lock, then the account is blocked 2`] = `
+{
+  "companyId": "<company1>",
+  "email": "lulit@selam.test",
+  "enabled": false,
+  "fanNumber": "FAN",
+  "firstName": "Lulit",
+  "gender": "MALE",
+  "hasPassword": true,
+  "lastName": "Tester",
+  "lockedReason": "Too many login attempt",
+  "passwordHistoryLength": 2,
+  "passwordSet": false,
+  "phone": "0911000007",
+  "realm": "TRANSPORT_COMPANY",
+  "role": "SALES",
+  "updatedAt": "2026-01-08T08:30:00.000Z",
+}
+`;
+
+exports[`AuthService login wrong passwords: temporary lock, then the account is blocked 3`] = `
+{
+  "thrown": {
+    "error": "UnauthorizedException",
+    "message": "Your account has been blocked. Please contact the administrator.",
+    "status": 401,
+  },
+}
+`;
+
+exports[`AuthService profile and lookups findOne: by email; not found 1`] = `
+{
+  "companyId": "<company1>",
+  "createdAt": "2026-01-02T08:30:00.000Z",
+  "createdById": "<admin>",
+  "email": "cora@selam.test",
+  "enable2FA": false,
+  "enabled": true,
+  "firstName": "Cora",
+  "gender": "MALE",
+  "id": "<companyAdmin>",
+  "lastName": "Tester",
+  "notificationMethod": "SMS",
+  "passwordSet": false,
+  "phone": "0911000001",
+  "profilePictureUrl": "https://img/p.png",
+  "realm": "TRANSPORT_COMPANY",
+  "role": "COMPANY_ADMIN",
+  "updatedAt": "2026-01-02T08:30:00.000Z",
+}
+`;
+
+exports[`AuthService profile and lookups findOne: by email; not found 2`] = `
+{
+  "error": "UnauthorizedException",
+  "message": "Could not find user",
+  "status": 401,
+}
+`;
+
+exports[`AuthService profile and lookups getMe: company user, user without company, not found 1`] = `
+{
+  "companyCity": "Bole",
+  "companyId": "<company1>",
+  "companyName": "Selam Bus",
+  "companyPhone": "0911111111",
+  "companyRegion": "Addis Ababa",
+  "createdAt": "2026-01-02T08:30:00.000Z",
+  "email": "cora@selam.test",
+  "enable2FA": false,
+  "enabled": true,
+  "firstName": "Cora",
+  "gender": "MALE",
+  "id": "<companyAdmin>",
+  "lastName": "Tester",
+  "phone": "0911000001",
+  "profilePictureUrl": "https://img/p.png",
+  "realm": "TRANSPORT_COMPANY",
+  "role": "COMPANY_ADMIN",
+}
+`;
+
+exports[`AuthService profile and lookups getMe: company user, user without company, not found 2`] = `
+{
+  "createdAt": "2026-01-01T08:30:00.000Z",
+  "email": "ada@example.com",
+  "enable2FA": false,
+  "enabled": true,
+  "firstName": "Ada",
+  "gender": "MALE",
+  "id": "<admin>",
+  "lastName": "Tester",
+  "phone": "0911000000",
+  "profilePictureUrl": "https://img/p.png",
+  "realm": "SYSTEM",
+  "role": "SUPER_ADMIN",
+}
+`;
+
+exports[`AuthService profile and lookups getMe: company user, user without company, not found 3`] = `
+{
+  "error": "NotFoundException",
+  "message": "User with id = <uuid> not found.",
+  "status": 404,
+}
+`;
+
+exports[`AuthService tokens and passwords changePassword: unknown, reused, wrong current, success 1`] = `
+{
+  "reused": {
+    "returned": {
+      "error": "BadRequestException",
+      "message": "You cannot reuse an old password",
+      "status": 400,
+    },
+  },
+  "success": {
+    "value": {
+      "message": "your password is successfully changed",
+    },
+  },
+  "unknown": {
+    "returned": {
+      "error": "UnauthorizedException",
+      "message": "Unauthorized",
+      "status": 401,
+    },
+  },
+  "wrongCurrent": {
+    "returned": {
+      "error": "BadRequestException",
+      "message": "Invalid current password",
+      "status": 400,
+    },
+  },
+}
+`;
+
+exports[`AuthService tokens and passwords changePassword: unknown, reused, wrong current, success 2`] = `
+{
+  "companyId": "<company1>",
+  "email": "paulos@selam.test",
+  "enabled": true,
+  "fanNumber": "FAN",
+  "firstName": "Paulos",
+  "gender": "MALE",
+  "hasPassword": true,
+  "lastName": "Tester",
+  "passwordHistoryLength": 3,
+  "passwordSet": true,
+  "phone": "0911000008",
+  "realm": "TRANSPORT_COMPANY",
+  "role": "SALES",
+  "updatedAt": "2026-01-09T08:30:00.000Z",
+}
+`;
+
+exports[`AuthService tokens and passwords logout removes the refresh token 1`] = `
+{
+  "message": "signed out successfully.",
+}
+`;
+
+exports[`AuthService tokens and passwords refreshToken: unknown user; new tokens 1`] = `
+{
+  "returned": {
+    "error": "UnauthorizedException",
+    "message": "Refresh token revoked or expired",
+    "status": 401,
+  },
+}
+`;
+
+exports[`AuthService tokens and passwords refreshToken: unknown user; new tokens 2`] = `
+{
+  "accessToken": {
+    "createdAt": "2026-01-01T08:30:00.000Z",
+    "email": "ada@example.com",
+    "firstName": "Ada",
+    "gender": "MALE",
+    "lastName": "Tester",
+    "lifetime": 300,
+    "notificationMethod": "SMS",
+    "passwordSet": false,
+    "phone": "0911000000",
+    "profilePictureUrl": "https://img/p.png",
+    "purpose": "accessToken",
+    "realm": "SYSTEM",
+    "role": "SUPER_ADMIN",
+    "sub": "<admin>",
+    "updatedAt": "2026-01-01T08:30:00.000Z",
+  },
+  "refreshToken": {
+    "jti": "<jti>",
+    "lifetime": 604800,
+    "purpose": "refreshToken",
+    "sub": "<admin>",
+  },
+}
+`;
+
+exports[`AuthService tokens and passwords reset password: request and verify 1`] = `
+{
+  "returned": {
+    "error": "UnauthorizedException",
+    "message": "0999999999 is not registered",
+    "status": 401,
+  },
+}
+`;
+
+exports[`AuthService tokens and passwords reset password: request and verify 2`] = `
+{
+  "value": {
+    "message": "OTP sent successfully",
+  },
+}
+`;
+
+exports[`AuthService tokens and passwords reset password: request and verify 3`] = `
+{
+  "message": "Your one time password is <otp>. Use this to reset your password",
+  "sender": "1234",
+  "to": "0911000009",
+}
+`;
+
+exports[`AuthService tokens and passwords reset password: request and verify 4`] = `
+{
+  "noOtp": {
+    "returned": {
+      "error": "UnauthorizedException",
+      "message": "OTP expired",
+      "status": 401,
+    },
+  },
+  "reused": {
+    "thrown": {
+      "error": "BadRequestException",
+      "message": "You cannot reuse an old password",
+      "status": 400,
+    },
+  },
+  "success": {
+    "value": {
+      "message": "your password is successfully changed",
+    },
+  },
+  "unknown": {
+    "returned": {
+      "error": "UnauthorizedException",
+      "message": "0999999999 is not registered registered phone number",
+      "status": 401,
+    },
+  },
+  "wrongOtp": {
+    "returned": {
+      "error": "UnauthorizedException",
+      "message": "Incorrect OTP",
+      "status": 401,
+    },
+  },
+}
+`;
+
+exports[`AuthService tokens and passwords reset password: request and verify 5`] = `
+{
+  "companyId": "<company1>",
+  "email": "rahel@selam.test",
+  "enabled": true,
+  "fanNumber": "FAN",
+  "firstName": "Rahel",
+  "gender": "MALE",
+  "hasPassword": true,
+  "lastName": "Tester",
+  "passwordHistoryLength": 3,
+  "passwordSet": true,
+  "phone": "0911000009",
+  "realm": "TRANSPORT_COMPANY",
+  "role": "SALES",
+  "updatedAt": "2026-01-10T08:30:00.000Z",
+}
+`;
+
+exports[`UserHandler create: duplicate phone; a new user without role/realm fails 1`] = `
+{
+  "error": "BadRequestException",
+  "message": "",
+  "status": 400,
+}
+`;
+
+exports[`UserService reads countUsers: one company and all 1`] = `
+{
+  "all": 10,
+  "company1": 8,
+  "company2": 1,
+}
+`;
+
+exports[`UserService reads findAll: all companies, firstName ASC, page 2 1`] = `
+{
+  "ids": [
+    "<sales2>",
+    "<companyAdmin>",
+    "<disabled>",
+  ],
+  "meta": {
+    "hasNextPage": true,
+    "hasPreviousPage": true,
+    "limit": 3,
+    "page": 2,
+    "totalItems": 10,
+    "totalPages": 4,
+  },
+}
+`;
+
+exports[`UserService reads findAll: company users, default sort (createdAt DESC) 1`] = `
+{
+  "data": [
+    {
+      "companyId": "<company1>",
+      "createdAt": "2026-01-10T08:30:00.000Z",
+      "email": "rahel@selam.test",
+      "enable2FA": false,
+      "enabled": true,
+      "firstName": "Rahel",
+      "gender": "MALE",
+      "id": "<resetuser>",
+      "lastName": "Tester",
+      "notificationMethod": "SMS",
+      "passwordSet": false,
+      "phone": "0911000009",
+      "profilePictureUrl": "https://img/p.png",
+      "realm": "TRANSPORT_COMPANY",
+      "role": "SALES",
+      "updatedAt": "2026-01-10T08:30:00.000Z",
+    },
+    {
+      "companyId": "<company1>",
+      "createdAt": "2026-01-09T08:30:00.000Z",
+      "email": "paulos@selam.test",
+      "enable2FA": false,
+      "enabled": true,
+      "firstName": "Paulos",
+      "gender": "MALE",
+      "id": "<pwuser>",
+      "lastName": "Tester",
+      "notificationMethod": "SMS",
+      "passwordSet": false,
+      "phone": "0911000008",
+      "profilePictureUrl": "https://img/p.png",
+      "realm": "TRANSPORT_COMPANY",
+      "role": "SALES",
+      "updatedAt": "2026-01-09T08:30:00.000Z",
+    },
+    {
+      "companyId": "<company1>",
+      "createdAt": "2026-01-08T08:30:00.000Z",
+      "email": "lulit@selam.test",
+      "enable2FA": false,
+      "enabled": true,
+      "firstName": "Lulit",
+      "gender": "MALE",
+      "id": "<lockme>",
+      "lastName": "Tester",
+      "notificationMethod": "SMS",
+      "passwordSet": false,
+      "phone": "0911000007",
+      "profilePictureUrl": "https://img/p.png",
+      "realm": "TRANSPORT_COMPANY",
+      "role": "SALES",
+      "updatedAt": "2026-01-08T08:30:00.000Z",
+    },
+    {
+      "companyId": "<company1>",
+      "createdAt": "2026-01-07T08:30:00.000Z",
+      "email": "tewodros@selam.test",
+      "enable2FA": true,
+      "enabled": true,
+      "firstName": "Tewodros",
+      "gender": "MALE",
+      "id": "<twofa>",
+      "lastName": "Tester",
+      "notificationMethod": "SMS",
+      "passwordSet": false,
+      "phone": "0911000006",
+      "profilePictureUrl": "https://img/p.png",
+      "realm": "TRANSPORT_COMPANY",
+      "role": "SALES",
+      "updatedAt": "2026-01-07T08:30:00.000Z",
+    },
+    {
+      "companyId": "<company1>",
+      "createdAt": "2026-01-06T08:30:00.000Z",
+      "email": "dina@selam.test",
+      "enable2FA": false,
+      "enabled": false,
+      "firstName": "Dina",
+      "gender": "MALE",
+      "id": "<disabled>",
+      "lastName": "Tester",
+      "notificationMethod": "SMS",
+      "passwordSet": false,
+      "phone": "0911000005",
+      "profilePictureUrl": "https://img/p.png",
+      "realm": "TRANSPORT_COMPANY",
+      "role": "SALES",
+      "updatedAt": "2026-01-06T08:30:00.000Z",
+    },
+    {
+      "companyId": "<company1>",
+      "createdAt": "2026-01-04T08:30:00.000Z",
+      "email": "bethel@selam.test",
+      "enable2FA": false,
+      "enabled": true,
+      "firstName": "Bethel",
+      "gender": "MALE",
+      "id": "<sales2>",
+      "lastName": "Tester",
+      "notificationMethod": "SMS",
+      "passwordSet": false,
+      "phone": "0911000003",
+      "profilePictureUrl": "https://img/p.png",
+      "realm": "TRANSPORT_COMPANY",
+      "role": "SALES",
+      "updatedAt": "2026-01-04T08:30:00.000Z",
+    },
+    {
+      "companyId": "<company1>",
+      "createdAt": "2026-01-03T08:30:00.000Z",
+      "createdBy": {
+        "companyId": "<company1>",
+        "createdAt": "2026-01-02T08:30:00.000Z",
+        "createdById": "<admin>",
+        "email": "cora@selam.test",
+        "enable2FA": false,
+        "enabled": true,
+        "firstName": "Cora",
+        "gender": "MALE",
+        "id": "<companyAdmin>",
+        "lastName": "Tester",
+        "notificationMethod": "SMS",
+        "passwordSet": false,
+        "phone": "0911000001",
+        "profilePictureUrl": "https://img/p.png",
+        "realm": "TRANSPORT_COMPANY",
+        "role": "COMPANY_ADMIN",
+        "updatedAt": "2026-01-02T08:30:00.000Z",
+      },
+      "createdById": "<companyAdmin>",
+      "email": "abel@selam.test",
+      "enable2FA": false,
+      "enabled": true,
+      "firstName": "Abel",
+      "gender": "MALE",
+      "id": "<sales1>",
+      "lastName": "Tester",
+      "notificationMethod": "SMS",
+      "passwordSet": false,
+      "phone": "0911000002",
+      "profilePictureUrl": "https://img/p.png",
+      "realm": "TRANSPORT_COMPANY",
+      "role": "SALES",
+      "updatedAt": "2026-01-03T08:30:00.000Z",
+    },
+    {
+      "companyId": "<company1>",
+      "createdAt": "2026-01-02T08:30:00.000Z",
+      "createdBy": {
+        "createdAt": "2026-01-01T08:30:00.000Z",
+        "email": "ada@example.com",
+        "enable2FA": false,
+        "enabled": true,
+        "firstName": "Ada",
+        "gender": "MALE",
+        "id": "<admin>",
+        "lastName": "Tester",
+        "notificationMethod": "SMS",
+        "passwordSet": false,
+        "phone": "0911000000",
+        "profilePictureUrl": "https://img/p.png",
+        "realm": "SYSTEM",
+        "role": "SUPER_ADMIN",
+        "updatedAt": "2026-01-01T08:30:00.000Z",
+      },
+      "createdById": "<admin>",
+      "email": "cora@selam.test",
+      "enable2FA": false,
+      "enabled": true,
+      "firstName": "Cora",
+      "gender": "MALE",
+      "id": "<companyAdmin>",
+      "lastName": "Tester",
+      "notificationMethod": "SMS",
+      "passwordSet": false,
+      "phone": "0911000001",
+      "profilePictureUrl": "https://img/p.png",
+      "realm": "TRANSPORT_COMPANY",
+      "role": "COMPANY_ADMIN",
+      "updatedAt": "2026-01-02T08:30:00.000Z",
+    },
+  ],
+  "meta": {
+    "hasNextPage": false,
+    "hasPreviousPage": false,
+    "limit": 10,
+    "page": 1,
+    "totalItems": 8,
+    "totalPages": 1,
+  },
+}
+`;
+
+exports[`UserService reads findAll: search with and without a company filter 1`] = `
+{
+  "companyId": "<company1>",
+  "ids": [
+    "<sales1>",
+  ],
+  "search": "abe",
+  "total": 1,
+}
+`;
+
+exports[`UserService reads findAll: search with and without a company filter 2`] = `
+{
+  "companyId": undefined,
+  "ids": [
+    "<sales3>",
+    "<sales1>",
+  ],
+  "search": "abe",
+  "total": 2,
+}
+`;
+
+exports[`UserService reads findAll: search with and without a company filter 3`] = `
+{
+  "companyId": "<company2>",
+  "ids": [
+    "<sales3>",
+  ],
+  "search": "TESTER",
+  "total": 1,
+}
+`;
+
+exports[`UserService reads findAll: search with and without a company filter 4`] = `
+{
+  "companyId": undefined,
+  "ids": [],
+  "search": "nobody",
+  "total": 0,
+}
+`;
+
+exports[`UserService reads findOneByPhone: found, not found 1`] = `
+{
+  "companyId": "<company1>",
+  "createdAt": "2026-01-04T08:30:00.000Z",
+  "email": "bethel@selam.test",
+  "enable2FA": false,
+  "enabled": true,
+  "firstName": "Bethel",
+  "gender": "MALE",
+  "id": "<sales2>",
+  "lastName": "Tester",
+  "notificationMethod": "SMS",
+  "passwordSet": false,
+  "phone": "0911000003",
+  "profilePictureUrl": "https://img/p.png",
+  "realm": "TRANSPORT_COMPANY",
+  "role": "SALES",
+  "updatedAt": "2026-01-04T08:30:00.000Z",
+}
+`;
+
+exports[`UserService reads findOneByPhone: found, not found 2`] = `
+{
+  "error": "NotFoundException",
+  "message": "Could not find user",
+  "status": 404,
+}
+`;
+
+exports[`UserService reads getUserByPhone: same company, other company 1`] = `
+{
+  "companyCity": "Bole",
+  "companyId": "<company1>",
+  "companyName": "Selam Bus",
+  "companyPhone": "0911111111",
+  "companyRegion": "Addis Ababa",
+  "createdAt": "2026-01-03T08:30:00.000Z",
+  "email": "abel@selam.test",
+  "enable2FA": false,
+  "enabled": true,
+  "firstName": "Abel",
+  "gender": "MALE",
+  "id": "<sales1>",
+  "lastName": "Tester",
+  "phone": "0911000002",
+  "profilePictureUrl": "https://img/p.png",
+  "realm": "TRANSPORT_COMPANY",
+  "role": "SALES",
+}
+`;
+
+exports[`UserService reads getUserByPhone: same company, other company 2`] = `
+{
+  "error": "NotFoundException",
+  "message": "User with id = 0911000004 not found.",
+  "status": 404,
+}
+`;
+
+exports[`UserService reads getUserDetail: company user, user without company, not found 1`] = `
+{
+  "companyCity": "Bole",
+  "companyId": "<company1>",
+  "companyName": "Selam Bus",
+  "companyPhone": "0911111111",
+  "companyRegion": "Addis Ababa",
+  "createdAt": "2026-01-02T08:30:00.000Z",
+  "email": "cora@selam.test",
+  "enable2FA": false,
+  "enabled": true,
+  "firstName": "Cora",
+  "gender": "MALE",
+  "id": "<companyAdmin>",
+  "lastName": "Tester",
+  "phone": "0911000001",
+  "realm": "TRANSPORT_COMPANY",
+  "role": "COMPANY_ADMIN",
+}
+`;
+
+exports[`UserService reads getUserDetail: company user, user without company, not found 2`] = `
+{
+  "createdAt": "2026-01-01T08:30:00.000Z",
+  "email": "ada@example.com",
+  "enable2FA": false,
+  "enabled": true,
+  "firstName": "Ada",
+  "gender": "MALE",
+  "id": "<admin>",
+  "lastName": "Tester",
+  "phone": "0911000000",
+  "realm": "SYSTEM",
+  "role": "SUPER_ADMIN",
+}
+`;
+
+exports[`UserService reads getUserDetail: company user, user without company, not found 3`] = `
+{
+  "error": "NotFoundException",
+  "message": "User with id = <uuid> not found.",
+  "status": 404,
+}
+`;
+
+exports[`UserService writes createUser: creates the user, texts a one-time password 1`] = `
+{
+  "companyId": "<company2>",
+  "createdAt": "<date>",
+  "createdById": "<admin>",
+  "email": "nardos@sky.test",
+  "enable2FA": false,
+  "enabled": true,
+  "firstName": "Nardos",
+  "gender": "FEMALE",
+  "id": "<uuid>",
+  "lastName": "New",
+  "notificationMethod": "SMS",
+  "passwordSet": false,
+  "phone": "0922000001",
+  "realm": "TRANSPORT_COMPANY",
+  "role": "SALES",
+  "updatedAt": "<date>",
+}
+`;
+
+exports[`UserService writes createUser: creates the user, texts a one-time password 2`] = `
+{
+  "companyId": "<company2>",
+  "createdById": "<admin>",
+  "email": "nardos@sky.test",
+  "enabled": true,
+  "fanNumber": null,
+  "firstName": "Nardos",
+  "gender": "FEMALE",
+  "hasPassword": true,
+  "lastName": "New",
+  "passwordHistoryLength": 1,
+  "passwordSet": false,
+  "phone": "0922000001",
+  "realm": "TRANSPORT_COMPANY",
+  "role": "SALES",
+  "updatedAt": "<date>",
+}
+`;
+
+exports[`UserService writes createUser: creates the user, texts a one-time password 3`] = `
+{
+  "message": "Dear Nardos New. Your password is <otp>. Please login to our system and change your password before doing anything. ",
+  "to": "0922000001",
+}
+`;
+
+exports[`UserService writes createUser: duplicate phone 1`] = `
+{
+  "error": "BadRequestException",
+  "message": "User with phone number 0911000002 already exist.",
+  "status": 400,
+}
+`;
+
+exports[`UserService writes updateUserStatus: toggles enabled; not found 1`] = `
+{
+  "afterFirst": false,
+  "afterSecond": true,
+  "first": {
+    "affected": 1,
+    "generatedMaps": [],
+    "raw": [],
+  },
+  "second": {
+    "affected": 1,
+    "generatedMaps": [],
+    "raw": [],
+  },
+}
+`;
+
+exports[`UserService writes updateUserStatus: toggles enabled; not found 2`] = `
+{
+  "error": "BadRequestException",
+  "message": "User not found.",
+  "status": 400,
+}
+`;
+
+exports[`UserService writes updateateUser: the path id is only checked for existence; the body id is updated 1`] = `
+{
+  "error": "BadRequestException",
+  "message": "User not found.",
+  "status": 400,
+}
+`;
+
+exports[`UserService writes updateateUser: the path id is only checked for existence; the body id is updated 2`] = `
+{
+  "affected": 1,
+  "generatedMaps": [],
+  "raw": [],
+}
+`;
+
+exports[`UserService writes updateateUser: updates the user named in the body 1`] = `
+{
+  "affected": 1,
+  "generatedMaps": [],
+  "raw": [],
+}
+`;
+
+exports[`UserService writes updateateUser: updates the user named in the body 2`] = `
+{
+  "companyId": "<company1>",
+  "email": "bethelhem@selam.test",
+  "enabled": true,
+  "fanNumber": "FAN",
+  "firstName": "Bethelhem",
+  "gender": "MALE",
+  "hasPassword": true,
+  "lastName": "Updated",
+  "passwordHistoryLength": 2,
+  "passwordSet": false,
+  "phone": "0911000003",
+  "realm": "TRANSPORT_COMPANY",
+  "role": "SALES",
+  "updatedAt": "<date>",
+}
+`;

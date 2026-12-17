@@ -6,16 +6,41 @@ import {
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
-import { InjectRepository } from '@nestjs/typeorm';
 import { LoginDTO } from '../dto/loing.dto';
-import { User } from '../entity/user.entity';
-import { Repository } from 'typeorm';
 import * as bcrypt from 'bcrypt';
 import { JwtService } from '@nestjs/jwt';
 import axios from 'axios';
-import { randomInt, randomBytes, randomUUID } from 'crypto';
+import { randomInt, randomBytes } from 'crypto';
 import { REDIS_CLIENT } from '../redis/redis.provider';
 import Redis from 'ioredis';
+import { PrismaService } from '../prisma/prisma.service';
+import {
+  UserCompanyDetail,
+  UserPublicRow,
+  toUserCompanyDetail,
+  userCompanySelect,
+  userPublicSelect,
+} from '../prisma/selects';
+
+/**
+ * Columns kept out of access-token claims. fanNumber was added during the Prisma
+ * port (D7: no user secrets in what the client receives).
+ */
+const NON_CLAIM_COLUMNS = new Set([
+  'password',
+  'passwordHistory',
+  'enabled',
+  'enable2FA',
+  'lastLogin',
+  'fanNumber',
+  'id',
+]);
+
+function accessTokenClaims(user: object): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(user).filter(([key]) => !NON_CLAIM_COLUMNS.has(key)),
+  );
+}
 
 export function generateOtp(length = 6): string {
   let otp = '';
@@ -28,50 +53,23 @@ export function generateOtp(length = 6): string {
 @Injectable()
 export class AuthService {
   constructor(
-    @InjectRepository(User) private userRepo: Repository<User>,
+    private readonly prisma: PrismaService,
     private jwtService: JwtService,
     @Inject(REDIS_CLIENT)
     private readonly redis: Redis,
   ) {}
 
-  async getMe(id: string): Promise<
-    Partial<User> & {
-      companyId?: string;
-      companyName?: string;
-      companyPhone?: string;
-      companyRegion?: string;
-      companyCity?: string;
-    }
-  > {
-    const user = await this.userRepo
-      .createQueryBuilder('user')
-      .leftJoinAndSelect('user.company', 'company')
-      .where('user.id = :id', { id })
-      .getOne();
+  async getMe(id: string): Promise<UserCompanyDetail> {
+    const user = await this.prisma.user.findUnique({
+      where: { id },
+      select: userCompanySelect,
+    });
 
     if (!user) {
       throw new NotFoundException(`User with id = ${id} not found.`);
     }
 
-    return {
-      id: user.id,
-      firstName: user.firstName,
-      lastName: user.lastName,
-      realm: user.realm,
-      role: user.role,
-      email: user.email,
-      phone: user.phone,
-      gender: user.gender,
-      enable2FA: user.enable2FA,
-      createdAt: user.createdAt,
-      enabled: user.enabled,
-      profilePictureUrl: user.profilePictureUrl,
-      companyId: user.companyId,
-      companyName: user.company?.name,
-      companyPhone: user.company?.phoneNumber,
-      companyCity: user.company?.city,
-      companyRegion: user.company?.region,
-    };
+    return toUserCompanyDetail(user, true);
   }
 
   async login(
@@ -81,14 +79,12 @@ export class AuthService {
     | { success: boolean }
     | HttpException
   > {
-    const user = await this.userRepo.findOneBy({
-      phone: loginDTO.phone,
+    const user = await this.prisma.user.findUnique({
+      where: { phone: loginDTO.phone },
     });
 
     if (!user) {
-      throw new UnauthorizedException(
-        'Incorrect credentials.',
-      );
+      throw new UnauthorizedException('Incorrect credentials.');
     }
 
     if (!user.enabled) {
@@ -100,14 +96,14 @@ export class AuthService {
     const loginAttemptKey = `auth:login-attempt-count:user:${user.id}`;
     const temporaryLockKey = `auth:temporary-lock:user:${user.id}`;
     const blockUserKey = `auth:block-user:user:${user.id}`;
-    
+
     const temporaryLocked = (await this.redis.get(
       temporaryLockKey,
     )) as unknown as boolean;
 
     const loginAttemptCount = await this.redis.incr(loginAttemptKey);
     this.redis.expire(loginAttemptKey, 180);
-    
+
     if (temporaryLocked) {
       throw new UnauthorizedException(
         'You are temporarly locked. Please try again later.',
@@ -116,19 +112,13 @@ export class AuthService {
 
     const passwordMatched = await bcrypt.compare(
       loginDTO.password,
-      user.password,
+      // a null password fails the comparison, as it did under TypeORM
+      user.password as string,
     );
 
     if (passwordMatched) {
-      const {
-        password,
-        passwordHistory,
-        enabled,
-        enable2FA,
-        lastLogin,
-        id: sub,
-        ...payload
-      } = user;
+      const sub = user.id;
+      const payload = accessTokenClaims(user);
 
       const jti = randomBytes(64).toString('hex');
 
@@ -138,7 +128,7 @@ export class AuthService {
           jti,
           purpose: 'refreshToken',
         },
-        { expiresIn: '7d', secret: process.env.JWT_REFRESH_SECRET }, 
+        { expiresIn: '7d', secret: process.env.JWT_REFRESH_SECRET },
       );
 
       const loginToken = this.jwtService.sign(
@@ -162,9 +152,14 @@ export class AuthService {
         const otp = generateOtp();
 
         // save accessToken on redis
-        await this.redis.set(`auth:accessToken:user:${sub}`, loginToken, 'EX', 500);
+        await this.redis.set(
+          `auth:accessToken:user:${sub}`,
+          loginToken,
+          'EX',
+          500,
+        );
         // save otp on redis
-        await this.redis.set(`auth:otp:user:${sub}`, otp, 'EX', 300 );
+        await this.redis.set(`auth:otp:user:${sub}`, otp, 'EX', 300);
         const url = process.env.SMS_URL!;
         const sender_short_code = process.env.SMS_SHORT_CODE!;
         const message = `Your one time password is ${otp}. Use this to login`;
@@ -217,10 +212,10 @@ export class AuthService {
           'You are temporarly locked. Please try again later.',
         );
       } else if (loginAttemptCount === 5 && userBlocked) {
-        await this.userRepo.update(
-          { id: user.id },
-          { enabled: false, lockedReason: 'Too many login attempt' },
-        );
+        await this.prisma.user.update({
+          where: { id: user.id },
+          data: { enabled: false, lockedReason: 'Too many login attempt' },
+        });
 
         throw new UnauthorizedException(
           'Your account has been blocked. Please contact the administrator.',
@@ -268,9 +263,10 @@ export class AuthService {
     };
   }
 
-  async findOne(email: string): Promise<User> {
-    const user = await this.userRepo.findOneBy({
-      email,
+  async findOne(email: string): Promise<UserPublicRow> {
+    const user = await this.prisma.user.findFirst({
+      where: { email },
+      select: userPublicSelect,
     });
 
     if (!user) {
@@ -283,7 +279,7 @@ export class AuthService {
   async refreshToken(
     id: string,
   ): Promise<{ accessToken: string; refreshToken: string } | HttpException> {
-    const user = await this.userRepo.findOneBy({ id });
+    const user = await this.prisma.user.findUnique({ where: { id } });
 
     if (!user) {
       return new UnauthorizedException('Refresh token revoked or expired');
@@ -291,15 +287,8 @@ export class AuthService {
 
     const jti = randomBytes(64).toString('hex');
 
-    const {
-      password,
-      passwordHistory,
-      enabled,
-      enable2FA,
-      lastLogin,
-      id: sub,
-      ...payload
-    } = user;
+    const sub = user.id;
+    const payload = accessTokenClaims(user);
 
     const refreshToken = this.jwtService.sign(
       {
@@ -320,7 +309,12 @@ export class AuthService {
     );
 
     // save refreshToken on redis
-    await this.redis.set(`auth:refreshToken:user:${sub}`, refreshToken, 'EX', 604800);
+    await this.redis.set(
+      `auth:refreshToken:user:${sub}`,
+      refreshToken,
+      'EX',
+      604800,
+    );
 
     return { refreshToken: refreshToken, accessToken: accessToken };
   }
@@ -330,7 +324,7 @@ export class AuthService {
     currentPassword: string,
     newPassword: string,
   ): Promise<{ message: string } | HttpException> {
-    const user = await this.userRepo.findOneBy({ id });
+    const user = await this.prisma.user.findUnique({ where: { id } });
 
     if (!user) {
       return new UnauthorizedException();
@@ -349,7 +343,8 @@ export class AuthService {
 
     const passwordMatched = await bcrypt.compare(
       currentPassword.trim(),
-      user.password,
+      // a null password fails the comparison, as it did under TypeORM
+      user.password as string,
     );
 
     if (!passwordMatched) {
@@ -368,14 +363,14 @@ export class AuthService {
       parseInt(process.env.MAX_PASSWORD_HISTORY || '7'),
     );
 
-    await this.userRepo.update(
-      { id },
-      {
+    await this.prisma.user.update({
+      where: { id },
+      data: {
         password: hashedPassword,
         passwordHistory: newPasswordHistory,
         passwordSet: true,
       },
-    );
+    });
 
     return { message: 'your password is successfully changed' };
   }
@@ -383,7 +378,7 @@ export class AuthService {
   async resetPasswordRequest(
     phone: string,
   ): Promise<{ message: string } | HttpException> {
-    const user = await this.userRepo.findOneBy({ phone });
+    const user = await this.prisma.user.findUnique({ where: { phone } });
 
     if (!user) {
       return new UnauthorizedException(`${phone} is not registered`);
@@ -395,7 +390,12 @@ export class AuthService {
     const message = `Your one time password is ${otp}. Use this to reset your password`;
 
     // save otp on redis
-    await this.redis.set(`auth:reset-password-otp:user:${user.id}`, otp, 'EX', 300);
+    await this.redis.set(
+      `auth:reset-password-otp:user:${user.id}`,
+      otp,
+      'EX',
+      300,
+    );
 
     // this should be removed from here and be included in the notification service
     await axios.post(
@@ -420,7 +420,7 @@ export class AuthService {
     phone: string,
     otp: string,
   ): Promise<{ message: string } | HttpException> {
-    const user = await this.userRepo.findOneBy({ phone });
+    const user = await this.prisma.user.findUnique({ where: { phone } });
 
     if (!user) {
       return new UnauthorizedException(
@@ -463,14 +463,14 @@ export class AuthService {
       parseInt(process.env.MAX_PASSWORD_HISTORY || '7'),
     );
 
-    await this.userRepo.update(
-      { id: user.id },
-      {
+    await this.prisma.user.update({
+      where: { id: user.id },
+      data: {
         password: hashedPassword,
         passwordHistory: newPasswordHistory,
         passwordSet: true,
       },
-    );
+    });
 
     return { message: 'your password is successfully changed' };
   }

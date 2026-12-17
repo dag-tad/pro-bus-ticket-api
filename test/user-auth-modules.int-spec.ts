@@ -1,0 +1,1006 @@
+/**
+ * Characterization tests for the user and auth services and the user handler
+ * (PRISMA_MIGRATION_PLAN.md step 4d). The snapshots were recorded with the TypeORM
+ * implementation; the Prisma implementation must produce the same output.
+ *
+ *   npm run test:db:up
+ *   TEST_DB_URL=postgres://bticket_test:bticket_test@127.0.0.1:55442/bticket_test npm run test:integration
+ *   npm run test:db:down
+ *
+ * Normalization is the one used by catalog-modules.int-spec.ts: JSON round trip,
+ * seeded ids become labels, other uuids `<uuid>`, dates not seeded here `<date>`,
+ * keys with null values dropped, user secrets dropped. Redis is an in-memory fake,
+ * SMS (sendSMS and the axios calls in AuthService) are mocks, and JWTs are decoded
+ * with their timestamps reduced to a lifetime.
+ */
+// Time zone: test/support/global-setup.ts sets TZ=UTC (production runs in UTC).
+import { randomUUID } from 'crypto';
+import * as bcrypt from 'bcrypt';
+import { ConfigService } from '@nestjs/config';
+import { HttpException } from '@nestjs/common';
+import { JwtService } from '@nestjs/jwt';
+import type Redis from 'ioredis';
+import { UserService } from 'src/user/user.service';
+import { UserHandler } from 'src/handlers/user.handler';
+import { AuthService } from 'src/auth/auth.service';
+import { PaginationDto } from 'src/dto/pagination.dto';
+import { CreateUserDTO } from 'src/dto/create-user.dto';
+import { UpdateUserDTO } from 'src/dto/update-user.dto ';
+import { ROLE } from 'src/enums/role.enum';
+import { REALM } from 'src/enums/realm.enum';
+import { Gender } from 'src/enums/gender.enum';
+import { PrismaService } from 'src/prisma/prisma.service';
+import {
+  resetSchemaFromMigrations,
+  testDatabaseUrl,
+  withoutTls,
+} from './support/test-db';
+
+const mockedSendSMS = jest.fn((...args: unknown[]) => {
+  void args;
+  return Promise.resolve();
+});
+jest.mock('src/util/send-message', () => ({
+  sendSMS: (...args: unknown[]) => mockedSendSMS(...args),
+}));
+
+const mockedAxiosPost = jest.fn((...args: unknown[]) => {
+  void args;
+  return Promise.resolve({ data: {} });
+});
+jest.mock('axios', () => ({
+  __esModule: true,
+  default: { post: (...args: unknown[]) => mockedAxiosPost(...args) },
+}));
+
+process.env.JWT_REFRESH_SECRET = 'test-refresh-secret';
+process.env.SMS_URL = 'https://sms.test/send';
+process.env.SMS_SHORT_CODE = '1234';
+process.env.SMS_AUTHORIZATION = 'test-sms-auth';
+
+/** In-memory stand-in for the ioredis calls AuthService makes (no expiry). */
+class FakeRedis {
+  store = new Map<string, string>();
+  get(key: string) {
+    return Promise.resolve(this.store.get(key) ?? null);
+  }
+  set(key: string, value: unknown) {
+    this.store.set(key, String(value));
+    return Promise.resolve('OK');
+  }
+  incr(key: string) {
+    const next = Number(this.store.get(key) ?? 0) + 1;
+    this.store.set(key, String(next));
+    return Promise.resolve(next);
+  }
+  expire() {
+    return Promise.resolve(1);
+  }
+  del(key: string) {
+    return Promise.resolve(this.store.delete(key) ? 1 : 0);
+  }
+}
+
+// ---------------------------------------------------------------- services under test
+
+interface Services {
+  users: UserService;
+  handler: UserHandler;
+  auth: AuthService;
+}
+
+const jwt = new JwtService({
+  secret: 'test-access-secret',
+  signOptions: { expiresIn: '1d' },
+});
+const redis = new FakeRedis();
+
+// The snapshots were recorded with the TypeORM services (same scenarios, same
+// normalization); since step 4d the services run on Prisma.
+function buildServices(client: PrismaService): Services {
+  return {
+    users: new UserService(client),
+    handler: new UserHandler(client),
+    auth: new AuthService(client, jwt, redis as unknown as Redis),
+  };
+}
+
+// ---------------------------------------------------------------- seed + normalization
+
+const ids = {
+  admin: randomUUID(),
+  companyAdmin: randomUUID(),
+  sales1: randomUUID(),
+  sales2: randomUUID(),
+  sales3: randomUUID(),
+  disabled: randomUUID(),
+  twofa: randomUUID(),
+  lockme: randomUUID(),
+  pwuser: randomUUID(),
+  resetuser: randomUUID(),
+  company1: randomUUID(),
+  company2: randomUUID(),
+};
+const labelById = new Map<string, string>(
+  Object.entries(ids).map(([k, v]) => [v, `<${k}>`]),
+);
+
+const day = (n: number) => new Date(Date.UTC(2026, 0, n, 8, 30, 0));
+const seededDates = new Set(
+  [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map((n) => day(n).toISOString()),
+);
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
+const SECRET_KEYS = new Set(['password', 'passwordHistory', 'fanNumber']);
+
+function normalizeValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(normalizeValue);
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v === null || SECRET_KEYS.has(k)) continue;
+      out[k] = normalizeValue(v);
+    }
+    return out;
+  }
+  if (typeof value === 'string') {
+    if (labelById.has(value)) return labelById.get(value);
+    if (UUID_RE.test(value)) return '<uuid>';
+    if (ISO_RE.test(value)) return seededDates.has(value) ? value : '<date>';
+  }
+  return value;
+}
+
+/** JSON round trip (what the HTTP layer sends), then normalize. */
+function norm(value: unknown): unknown {
+  return normalizeValue(JSON.parse(JSON.stringify(value ?? null)));
+}
+
+type Row = { [key: string]: unknown };
+interface PageResult {
+  data: Row[];
+  meta: { totalItems: number } & Row;
+}
+const normPage = (value: unknown) => norm(value) as PageResult;
+
+const maskOtp = (text: string) => text.replace(/\b\d{6}\b/g, '<otp>');
+
+function describeError(e: unknown) {
+  const err = e as {
+    constructor: { name: string };
+    message: string;
+    getStatus?: () => number;
+  };
+  return {
+    error: err.constructor.name,
+    status: err.getStatus?.(),
+    message: err.message.replace(
+      /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi,
+      (id) => labelById.get(id) ?? '<uuid>',
+    ),
+  };
+}
+
+async function errorOf(fn: () => Promise<unknown>): Promise<unknown> {
+  try {
+    await fn();
+    return 'no error';
+  } catch (e) {
+    return describeError(e);
+  }
+}
+
+/** Several AuthService methods return exceptions instead of throwing them. */
+async function settle(fn: () => Promise<unknown>): Promise<unknown> {
+  try {
+    const value = await fn();
+    if (value instanceof HttpException)
+      return { returned: describeError(value) };
+    return { value: norm(value) };
+  } catch (e) {
+    return { thrown: describeError(e) };
+  }
+}
+
+/** Decoded JWT with iat/exp reduced to a lifetime and the random jti hidden. */
+function token(raw: unknown) {
+  const payload = jwt.decode<Record<string, unknown>>(String(raw));
+  const { iat, exp, ...rest } = payload;
+  if (rest.jti) rest.jti = '<jti>';
+  return { ...(norm(rest) as Row), lifetime: Number(exp) - Number(iat) };
+}
+
+function page(over: Partial<PaginationDto> = {}): PaginationDto {
+  return Object.assign(new PaginationDto(), over);
+}
+
+const PASSWORDS = {
+  current: 'Current#1',
+  old: 'Old#1',
+};
+let currentHash = '';
+let oldHash = '';
+
+interface SeedUser {
+  id: string;
+  first: string;
+  email: string;
+  phone: string;
+  companyId: string | null;
+  n: number;
+  role?: string;
+  realm?: string;
+  enabled?: boolean;
+  enable2FA?: boolean;
+  createdById?: string | null;
+}
+
+async function seedUser(prisma: PrismaService, u: SeedUser) {
+  const role = u.role ?? 'SALES';
+  const realm = u.realm ?? 'TRANSPORT_COMPANY';
+  const history = [currentHash, oldHash];
+  await prisma.$executeRaw`
+    INSERT INTO users (id, "firstName", "lastName", email, phone, password, "passwordHistory",
+                       "fanNumber", realm, role, enabled, "enable2FA", gender, "profilePictureUrl",
+                       "companyId", "createdById", "createdAt", "updatedAt")
+    VALUES (${u.id}::uuid, ${u.first}, 'Tester', ${u.email}, ${u.phone}, ${currentHash}, ${history}::text[],
+            'FAN', ${realm}::users_realm_enum, ${role}::users_role_enum, ${u.enabled ?? true},
+            ${u.enable2FA ?? false}, 'MALE', 'https://img/p.png', ${u.companyId}::uuid,
+            ${u.createdById ?? null}::uuid, ${day(u.n)}, ${day(u.n)})`;
+}
+
+async function seed(prisma: PrismaService): Promise<void> {
+  currentHash = await bcrypt.hash(PASSWORDS.current, 4);
+  oldHash = await bcrypt.hash(PASSWORDS.old, 4);
+  for (const [id, name, lic, n] of [
+    [ids.company1, 'Selam Bus', 'LIC-1', 1],
+    [ids.company2, 'Sky Bus', 'LIC-2', 2],
+  ] as const) {
+    await prisma.$executeRaw`
+      INSERT INTO transport_companies (id, "licenseNumber", name, "tradeName", "phoneNumber", region,
+                                       city, status, "commissionValue", "createdAt", "updatedAt")
+      VALUES (${id}::uuid, ${lic}, ${name}, ${name}, '0911111111', 'Addis Ababa', 'Bole',
+              'ACTIVE'::transport_companies_status_enum, 7.5, ${day(n)}, ${day(n)})`;
+  }
+  const users: SeedUser[] = [
+    {
+      id: ids.admin,
+      first: 'Ada',
+      email: 'ada@example.com',
+      phone: '0911000000',
+      companyId: null,
+      n: 1,
+      role: 'SUPER_ADMIN',
+      realm: 'SYSTEM',
+    },
+    {
+      id: ids.companyAdmin,
+      first: 'Cora',
+      email: 'cora@selam.test',
+      phone: '0911000001',
+      companyId: ids.company1,
+      n: 2,
+      role: 'COMPANY_ADMIN',
+      createdById: ids.admin,
+    },
+    {
+      id: ids.sales1,
+      first: 'Abel',
+      email: 'abel@selam.test',
+      phone: '0911000002',
+      companyId: ids.company1,
+      n: 3,
+      createdById: ids.companyAdmin,
+    },
+    {
+      id: ids.sales2,
+      first: 'Bethel',
+      email: 'bethel@selam.test',
+      phone: '0911000003',
+      companyId: ids.company1,
+      n: 4,
+    },
+    {
+      id: ids.sales3,
+      first: 'Abenezer',
+      email: 'abenezer@sky.test',
+      phone: '0911000004',
+      companyId: ids.company2,
+      n: 5,
+    },
+    {
+      id: ids.disabled,
+      first: 'Dina',
+      email: 'dina@selam.test',
+      phone: '0911000005',
+      companyId: ids.company1,
+      n: 6,
+      enabled: false,
+    },
+    {
+      id: ids.twofa,
+      first: 'Tewodros',
+      email: 'tewodros@selam.test',
+      phone: '0911000006',
+      companyId: ids.company1,
+      n: 7,
+      enable2FA: true,
+    },
+    {
+      id: ids.lockme,
+      first: 'Lulit',
+      email: 'lulit@selam.test',
+      phone: '0911000007',
+      companyId: ids.company1,
+      n: 8,
+    },
+    {
+      id: ids.pwuser,
+      first: 'Paulos',
+      email: 'paulos@selam.test',
+      phone: '0911000008',
+      companyId: ids.company1,
+      n: 9,
+    },
+    {
+      id: ids.resetuser,
+      first: 'Rahel',
+      email: 'rahel@selam.test',
+      phone: '0911000009',
+      companyId: ids.company1,
+      n: 10,
+    },
+  ];
+  for (const u of users) await seedUser(prisma, u);
+}
+
+let prisma: PrismaService;
+let s: Services;
+
+beforeAll(async () => {
+  if (new Date(2026, 0, 1).getTimezoneOffset() !== 0) {
+    throw new Error(
+      'Tests must run with TZ=UTC (see test/support/global-setup.ts)',
+    );
+  }
+  const url = testDatabaseUrl();
+  await resetSchemaFromMigrations(url);
+  prisma = new PrismaService({
+    get: () => withoutTls(url),
+  } as unknown as ConfigService);
+  await prisma.$connect();
+  await seed(prisma);
+  s = buildServices(prisma);
+}, 120000);
+
+afterAll(async () => {
+  await prisma?.$disconnect();
+});
+
+beforeEach(() => {
+  mockedSendSMS.mockClear();
+  mockedAxiosPost.mockClear();
+});
+
+const userRow = (id: string) =>
+  prisma.user.findUniqueOrThrow({
+    where: { id },
+    select: {
+      firstName: true,
+      lastName: true,
+      email: true,
+      phone: true,
+      password: true,
+      passwordHistory: true,
+      passwordSet: true,
+      fanNumber: true,
+      enabled: true,
+      lockedReason: true,
+      role: true,
+      realm: true,
+      gender: true,
+      companyId: true,
+      createdById: true,
+      updatedAt: true,
+    },
+  });
+
+/** userRow without the hashes, which are random. */
+async function visibleRow(id: string): Promise<Row> {
+  const { password, passwordHistory, ...rest } = await userRow(id);
+  return {
+    ...(norm(rest) as Row),
+    fanNumber: rest.fanNumber,
+    hasPassword: password !== null,
+    passwordHistoryLength: passwordHistory.length,
+  };
+}
+
+// ---------------------------------------------------------------- user service: reads
+
+describe('UserService reads', () => {
+  it('findAll: company users, default sort (createdAt DESC)', async () => {
+    expect(
+      norm(await s.users.findAll({ options: page(), companyId: ids.company1 })),
+    ).toMatchSnapshot();
+  });
+
+  it('findAll: all companies, firstName ASC, page 2', async () => {
+    const result = normPage(
+      await s.users.findAll({
+        options: page({
+          page: 2,
+          limit: 3,
+          sortBy: 'firstName',
+          sortOrder: 'ASC',
+        }),
+      }),
+    );
+    expect({
+      ids: result.data.map((u) => u.id),
+      meta: result.meta,
+    }).toMatchSnapshot();
+  });
+
+  it('findAll: search with and without a company filter', async () => {
+    for (const [search, companyId] of [
+      ['abe', ids.company1],
+      ['abe', undefined],
+      ['TESTER', ids.company2],
+      ['nobody', undefined],
+    ] as const) {
+      const result = normPage(
+        await s.users.findAll({ options: page({ search }), companyId }),
+      );
+      expect({
+        search,
+        companyId: companyId && labelById.get(companyId),
+        ids: result.data.map((u) => u.id),
+        total: result.meta.totalItems,
+      }).toMatchSnapshot();
+    }
+  });
+
+  it('countUsers: one company and all', async () => {
+    expect({
+      company1: await s.users.countUsers(ids.company1),
+      company2: await s.users.countUsers(ids.company2),
+      all: await s.users.countUsers(undefined),
+    }).toMatchSnapshot();
+  });
+
+  it('getUserDetail: company user, user without company, not found', async () => {
+    expect(
+      norm(await s.users.getUserDetail(ids.companyAdmin)),
+    ).toMatchSnapshot();
+    expect(norm(await s.users.getUserDetail(ids.admin))).toMatchSnapshot();
+    expect(
+      await errorOf(() => s.users.getUserDetail(randomUUID())),
+    ).toMatchSnapshot();
+  });
+
+  it('getUserByPhone: same company, other company', async () => {
+    expect(
+      norm(await s.users.getUserByPhone('0911000002', ids.company1)),
+    ).toMatchSnapshot();
+    expect(
+      await errorOf(() => s.users.getUserByPhone('0911000004', ids.company1)),
+    ).toMatchSnapshot();
+  });
+
+  it('findOneByPhone: found, not found', async () => {
+    expect(norm(await s.users.findOneByPhone('0911000003'))).toMatchSnapshot();
+    expect(
+      await errorOf(() => s.users.findOneByPhone('0999999999')),
+    ).toMatchSnapshot();
+  });
+});
+
+// ---------------------------------------------------------------- user service: writes
+
+const newUser = (over: Partial<CreateUserDTO> = {}): CreateUserDTO =>
+  Object.assign(new CreateUserDTO(), {
+    firstName: 'Nardos',
+    lastName: 'New',
+    email: 'nardos@sky.test',
+    phone: '0922000001',
+    gender: Gender.FEMALE,
+    role: ROLE.SALES,
+    realm: REALM.TRANSPORT_COMPANY,
+    ...over,
+  });
+
+const updateDto = (over: Partial<UpdateUserDTO>): UpdateUserDTO =>
+  Object.assign(new UpdateUserDTO(), over);
+
+describe('UserService writes', () => {
+  it('createUser: creates the user, texts a one-time password', async () => {
+    const created = await s.users.createUser({
+      createdById: ids.admin,
+      companyId: ids.company2,
+      data: newUser(),
+    });
+    expect(norm(created)).toMatchSnapshot();
+    const id = (created as unknown as { id: string }).id;
+    expect(await visibleRow(id)).toMatchSnapshot();
+
+    expect(mockedSendSMS).toHaveBeenCalledTimes(1);
+    const [to, message] = mockedSendSMS.mock.calls[0] as [string, string];
+    expect({ to, message: maskOtp(message) }).toMatchSnapshot();
+    const otp = /\b(\d{6})\b/.exec(message)![1];
+    const row = await userRow(id);
+    expect(await bcrypt.compare(otp, row.password!)).toBe(true);
+    expect(await bcrypt.compare(otp, row.passwordHistory[0])).toBe(true);
+  });
+
+  it('createUser: duplicate phone', async () => {
+    expect(
+      await errorOf(() =>
+        s.users.createUser({
+          createdById: ids.admin,
+          companyId: ids.company1,
+          data: newUser({ phone: '0911000002' }),
+        }),
+      ),
+    ).toMatchSnapshot();
+    expect(mockedSendSMS).not.toHaveBeenCalled();
+  });
+
+  it('createUser: without a role fails and sends nothing', async () => {
+    await expect(
+      s.users.createUser({
+        createdById: ids.admin,
+        companyId: ids.company1,
+        data: newUser({
+          phone: '0922000009',
+          role: undefined as unknown as ROLE,
+        }),
+      }),
+    ).rejects.toBeDefined();
+    expect(mockedSendSMS).not.toHaveBeenCalled();
+    expect(await prisma.user.count({ where: { phone: '0922000009' } })).toBe(0);
+  });
+
+  it('updateateUser: updates the user named in the body', async () => {
+    const result = await s.users.updateateUser({
+      id: ids.sales2,
+      data: updateDto({
+        id: ids.sales2,
+        firstName: 'Bethelhem',
+        lastName: 'Updated',
+        phone: '0911000003',
+        email: 'bethelhem@selam.test',
+      }),
+    });
+    expect(norm(result)).toMatchSnapshot();
+    expect(await visibleRow(ids.sales2)).toMatchSnapshot();
+  });
+
+  it('updateateUser: the path id is only checked for existence; the body id is updated', async () => {
+    expect(
+      await errorOf(() =>
+        s.users.updateateUser({
+          id: randomUUID(),
+          data: updateDto({
+            id: ids.sales2,
+            firstName: 'X',
+            lastName: 'Y',
+            phone: '0911000003',
+          }),
+        }),
+      ),
+    ).toMatchSnapshot();
+    const result = await s.users.updateateUser({
+      id: ids.sales1,
+      data: updateDto({
+        id: ids.sales3,
+        firstName: 'Abenezer',
+        lastName: 'Moved',
+        phone: '0911000004',
+      }),
+    });
+    expect(norm(result)).toMatchSnapshot();
+    expect((await visibleRow(ids.sales1)).lastName).toBe('Tester');
+    expect((await visibleRow(ids.sales3)).lastName).toBe('Moved');
+  });
+
+  it('updateateUser: a password in the body is stored as given', async () => {
+    await s.users.updateateUser({
+      id: ids.sales3,
+      data: updateDto({
+        id: ids.sales3,
+        firstName: 'Abenezer',
+        lastName: 'Moved',
+        phone: '0911000004',
+        password: 'plain-text',
+        fanNumber: 'FAN-2',
+      }),
+    });
+    const row = await userRow(ids.sales3);
+    expect({ password: row.password, fanNumber: row.fanNumber }).toEqual({
+      password: 'plain-text',
+      fanNumber: 'FAN-2',
+    });
+  });
+
+  it('updateateUser: a phone already in use fails', async () => {
+    await expect(
+      s.users.updateateUser({
+        id: ids.sales3,
+        data: updateDto({
+          id: ids.sales3,
+          firstName: 'Abenezer',
+          lastName: 'Moved',
+          phone: '0911000002',
+        }),
+      }),
+    ).rejects.toBeDefined();
+    expect((await visibleRow(ids.sales3)).phone).toBe('0911000004');
+  });
+
+  it('updateUserStatus: toggles enabled; not found', async () => {
+    const first = await s.users.updateUserStatus(ids.sales2, ids.admin);
+    const afterFirst = (await visibleRow(ids.sales2)).enabled;
+    const second = await s.users.updateUserStatus(ids.sales2, ids.admin);
+    const afterSecond = (await visibleRow(ids.sales2)).enabled;
+    expect({
+      first: norm(first),
+      afterFirst,
+      second: norm(second),
+      afterSecond,
+    }).toMatchSnapshot();
+    expect(
+      await errorOf(() => s.users.updateUserStatus(randomUUID(), ids.admin)),
+    ).toMatchSnapshot();
+  });
+});
+
+// ---------------------------------------------------------------- user handler
+
+describe('UserHandler', () => {
+  it('create: duplicate phone; a new user without role/realm fails', async () => {
+    expect(
+      await errorOf(() =>
+        s.handler.create(newUser({ phone: '0911000002', fanNumber: 'F' })),
+      ),
+    ).toMatchSnapshot();
+    await expect(
+      s.handler.create(newUser({ phone: '0922000010', fanNumber: 'F' })),
+    ).rejects.toBeDefined();
+    expect(await prisma.user.count({ where: { phone: '0922000010' } })).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------- auth service
+
+describe('AuthService profile and lookups', () => {
+  it('getMe: company user, user without company, not found', async () => {
+    expect(norm(await s.auth.getMe(ids.companyAdmin))).toMatchSnapshot();
+    expect(norm(await s.auth.getMe(ids.admin))).toMatchSnapshot();
+    expect(await errorOf(() => s.auth.getMe(randomUUID()))).toMatchSnapshot();
+  });
+
+  it('findOne: by email; not found', async () => {
+    expect(norm(await s.auth.findOne('cora@selam.test'))).toMatchSnapshot();
+    expect(
+      await errorOf(() => s.auth.findOne('nobody@example.com')),
+    ).toMatchSnapshot();
+  });
+});
+
+describe('AuthService login', () => {
+  it('unknown phone and disabled account', async () => {
+    expect(
+      await settle(() => s.auth.login({ phone: '0999999999', password: 'x' })),
+    ).toMatchSnapshot();
+    expect(
+      await settle(() =>
+        s.auth.login({ phone: '0911000005', password: PASSWORDS.current }),
+      ),
+    ).toMatchSnapshot();
+  });
+
+  it('success without 2FA: tokens, refresh token kept in redis', async () => {
+    const result = (await s.auth.login({
+      phone: '0911000001',
+      password: PASSWORDS.current,
+    })) as { accessToken: string; refreshToken: string; success: boolean };
+    expect({
+      success: result.success,
+      accessToken: token(result.accessToken),
+      refreshToken: token(result.refreshToken),
+    }).toMatchSnapshot();
+    expect(redis.store.get(`auth:refreshToken:user:${ids.companyAdmin}`)).toBe(
+      result.refreshToken,
+    );
+    expect(
+      redis.store.has(`auth:login-attempt-count:user:${ids.companyAdmin}`),
+    ).toBe(false);
+  });
+
+  it('success with 2FA, then verifyOTP', async () => {
+    const result = (await s.auth.login({
+      phone: '0911000006',
+      password: PASSWORDS.current,
+    })) as { accessToken: string; refreshToken: string; success: boolean };
+    expect(mockedAxiosPost).toHaveBeenCalledTimes(1);
+    const [url, body] = mockedAxiosPost.mock.calls[0] as [
+      string,
+      { sender: string; to: string; message: string },
+    ];
+    expect({
+      url,
+      body: { ...body, message: maskOtp(body.message) },
+      success: result.success,
+      accessToken: token(result.accessToken),
+      refreshToken: token(result.refreshToken),
+    }).toMatchSnapshot();
+
+    const otp = Number(redis.store.get(`auth:otp:user:${ids.twofa}`));
+    const stored = redis.store.get(`auth:accessToken:user:${ids.twofa}`);
+    expect(
+      await settle(() => s.auth.verifyOTP(ids.twofa, otp === 1 ? 2 : 1)),
+    ).toMatchSnapshot();
+    const verified = (await s.auth.verifyOTP(ids.twofa, otp)) as {
+      accessToken: string;
+      refreshToken: string;
+    };
+    expect(verified.accessToken).toBe(stored);
+    expect(verified.refreshToken).toBe(result.refreshToken);
+    expect(token(verified.accessToken)).toMatchSnapshot();
+    expect(redis.store.has(`auth:otp:user:${ids.twofa}`)).toBe(false);
+    expect(
+      await settle(() => s.auth.verifyOTP(ids.twofa, otp)),
+    ).toMatchSnapshot();
+  });
+
+  it('wrong passwords: temporary lock, then the account is blocked', async () => {
+    const attempt = () =>
+      settle(() => s.auth.login({ phone: '0911000007', password: 'wrong' }));
+    const lockKey = `auth:temporary-lock:user:${ids.lockme}`;
+    const outcomes: unknown[] = [];
+    for (let i = 0; i < 4; i++) outcomes.push(await attempt());
+    // the temporary lock expires (the fake redis has no expiry)
+    redis.store.delete(lockKey);
+    for (let i = 0; i < 5; i++) outcomes.push(await attempt());
+    expect(outcomes).toMatchSnapshot();
+    expect(await visibleRow(ids.lockme)).toMatchSnapshot();
+    expect(
+      await settle(() =>
+        s.auth.login({ phone: '0911000007', password: PASSWORDS.current }),
+      ),
+    ).toMatchSnapshot();
+  });
+});
+
+describe('AuthService tokens and passwords', () => {
+  it('refreshToken: unknown user; new tokens', async () => {
+    expect(
+      await settle(() => s.auth.refreshToken(randomUUID())),
+    ).toMatchSnapshot();
+    const result = (await s.auth.refreshToken(ids.admin)) as {
+      accessToken: string;
+      refreshToken: string;
+    };
+    expect({
+      accessToken: token(result.accessToken),
+      refreshToken: token(result.refreshToken),
+    }).toMatchSnapshot();
+    expect(redis.store.get(`auth:refreshToken:user:${ids.admin}`)).toBe(
+      result.refreshToken,
+    );
+  });
+
+  it('changePassword: unknown, reused, wrong current, success', async () => {
+    expect({
+      unknown: await settle(() =>
+        s.auth.changePassword(randomUUID(), PASSWORDS.current, 'New#1'),
+      ),
+      reused: await settle(() =>
+        s.auth.changePassword(ids.pwuser, PASSWORDS.current, PASSWORDS.old),
+      ),
+      wrongCurrent: await settle(() =>
+        s.auth.changePassword(ids.pwuser, 'nope', 'New#1'),
+      ),
+      success: await settle(() =>
+        s.auth.changePassword(ids.pwuser, ` ${PASSWORDS.current} `, 'New#1'),
+      ),
+    }).toMatchSnapshot();
+    const row = await userRow(ids.pwuser);
+    expect(await bcrypt.compare('New#1', row.password!)).toBe(true);
+    expect(await bcrypt.compare('New#1', row.passwordHistory[0])).toBe(true);
+    expect(await visibleRow(ids.pwuser)).toMatchSnapshot();
+  });
+
+  it('reset password: request and verify', async () => {
+    expect(
+      await settle(() => s.auth.resetPasswordRequest('0999999999')),
+    ).toMatchSnapshot();
+    expect(
+      await settle(() => s.auth.resetPasswordRequest('0911000009')),
+    ).toMatchSnapshot();
+    const [, body] = mockedAxiosPost.mock.calls[0] as [
+      string,
+      { to: string; message: string },
+    ];
+    expect({ ...body, message: maskOtp(body.message) }).toMatchSnapshot();
+    const otp = redis.store.get(
+      `auth:reset-password-otp:user:${ids.resetuser}`,
+    )!;
+    expect(body.message).toContain(otp);
+
+    expect({
+      unknown: await settle(() =>
+        s.auth.VerifyResetPasswordRequest('New#2', '0999999999', otp),
+      ),
+      noOtp: await settle(() =>
+        s.auth.VerifyResetPasswordRequest('New#2', '0911000008', otp),
+      ),
+      wrongOtp: await settle(() =>
+        s.auth.VerifyResetPasswordRequest(
+          'New#2',
+          '0911000009',
+          otp === '000000' ? '111111' : '000000',
+        ),
+      ),
+      reused: await settle(() =>
+        s.auth.VerifyResetPasswordRequest(PASSWORDS.old, '0911000009', otp),
+      ),
+      success: await settle(() =>
+        s.auth.VerifyResetPasswordRequest('New#2', '0911000009', otp),
+      ),
+    }).toMatchSnapshot();
+    const row = await userRow(ids.resetuser);
+    expect(await bcrypt.compare('New#2', row.password!)).toBe(true);
+    expect(await visibleRow(ids.resetuser)).toMatchSnapshot();
+  });
+
+  it('logout removes the refresh token', async () => {
+    redis.store.set(`auth:refreshToken:user:${ids.admin}`, 'x');
+    expect(await s.auth.logout(ids.admin)).toMatchSnapshot();
+    expect(redis.store.has(`auth:refreshToken:user:${ids.admin}`)).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------- intended changes
+
+describe('Changes made during the Prisma port (step 4d)', () => {
+  it('a company-filtered search no longer reaches other companies (snapshot updated)', async () => {
+    const result = normPage(
+      await s.users.findAll({
+        options: page({ search: 'abe' }),
+        companyId: ids.company1,
+      }),
+    );
+    expect(result.data.map((u) => u.id)).toEqual(['<sales1>']);
+  });
+
+  it('findAll: an unknown or secret sortBy is a 400', async () => {
+    for (const sortBy of ['nope', 'password', 'passwordHistory']) {
+      expect(
+        await errorOf(() =>
+          s.users.findAll({
+            options: page({ sortBy }),
+            companyId: ids.company1,
+          }),
+        ),
+      ).toMatchObject({ error: 'BadRequestException', status: 400 });
+    }
+  });
+
+  it('responses carry no user secrets', async () => {
+    const secrets = (value: unknown) =>
+      [...SECRET_KEYS].filter((k) => JSON.stringify(value).includes(`"${k}"`));
+    const list = await s.users.findAll({ options: page() });
+    expect(secrets(list)).toEqual([]);
+    expect(secrets(await s.users.findOneByPhone('0911000003'))).toEqual([]);
+    expect(secrets(await s.auth.findOne('cora@selam.test'))).toEqual([]);
+    const created = await s.users.createUser({
+      createdById: ids.admin,
+      companyId: ids.company1,
+      data: newUser({ phone: '0922000020', email: 'x@selam.test' }),
+    });
+    expect(secrets(created)).toEqual([]);
+  });
+
+  it('access tokens no longer carry the fanNumber', async () => {
+    const login = (await s.auth.login({
+      phone: '0911000000',
+      password: PASSWORDS.current,
+    })) as { accessToken: string };
+    const refreshed = (await s.auth.refreshToken(ids.admin)) as {
+      accessToken: string;
+    };
+    for (const raw of [login.accessToken, refreshed.accessToken]) {
+      const payload = jwt.decode<Record<string, unknown>>(raw);
+      expect(payload).not.toHaveProperty('fanNumber');
+      expect(payload).not.toHaveProperty('password');
+      expect(payload).not.toHaveProperty('passwordHistory');
+      expect(payload).toMatchObject({ sub: ids.admin, role: 'SUPER_ADMIN' });
+    }
+  });
+
+  it('createUser: company admins need a company, super admins must have none', async () => {
+    const attempt = (
+      role: ROLE,
+      companyId: string | undefined,
+      phone: string,
+    ) =>
+      errorOf(() =>
+        s.users.createUser({
+          createdById: ids.admin,
+          companyId: companyId as string,
+          data: newUser({ role, phone, email: `${phone}@x.test` }),
+        }),
+      );
+    expect(await attempt(ROLE.COMPANY_ADMIN, undefined, '0922000030')).toEqual({
+      error: 'BadRequestException',
+      status: 400,
+      message: 'A company admin must belong to a company.',
+    });
+    expect(await attempt(ROLE.SUPER_ADMIN, ids.company1, '0922000031')).toEqual(
+      {
+        error: 'BadRequestException',
+        status: 400,
+        message: 'A super admin must not belong to a company.',
+      },
+    );
+    expect(mockedSendSMS).not.toHaveBeenCalled();
+    expect(
+      await prisma.user.count({
+        where: { phone: { in: ['0922000030', '0922000031'] } },
+      }),
+    ).toBe(0);
+
+    expect(await attempt(ROLE.COMPANY_ADMIN, ids.company2, '0922000032')).toBe(
+      'no error',
+    );
+    expect(await attempt(ROLE.SUPER_ADMIN, undefined, '0922000033')).toBe(
+      'no error',
+    );
+    const rows = await prisma.user.findMany({
+      where: { phone: { in: ['0922000032', '0922000033'] } },
+      select: { role: true, companyId: true },
+      orderBy: { phone: 'asc' },
+    });
+    expect(norm(rows)).toEqual([
+      { role: 'COMPANY_ADMIN', companyId: '<company2>' },
+      { role: 'SUPER_ADMIN' },
+    ]);
+  });
+
+  it('updateateUser: a role change must keep the admin/company rule', async () => {
+    const update = (id: string, role: ROLE, phone: string) =>
+      errorOf(() =>
+        s.users.updateateUser({
+          id,
+          data: updateDto({
+            id,
+            firstName: 'Changed',
+            lastName: 'Role',
+            phone,
+            role,
+          }),
+        }),
+      );
+    expect(await update(ids.sales1, ROLE.SUPER_ADMIN, '0911000002')).toEqual({
+      error: 'BadRequestException',
+      status: 400,
+      message: 'A super admin must not belong to a company.',
+    });
+    expect(await update(ids.admin, ROLE.COMPANY_ADMIN, '0911000000')).toEqual({
+      error: 'BadRequestException',
+      status: 400,
+      message: 'A company admin must belong to a company.',
+    });
+    expect((await visibleRow(ids.sales1)).role).toBe('SALES');
+    expect((await visibleRow(ids.admin)).role).toBe('SUPER_ADMIN');
+
+    expect(await update(ids.sales1, ROLE.COMPANY_ADMIN, '0911000002')).toBe(
+      'no error',
+    );
+    expect((await visibleRow(ids.sales1)).role).toBe('COMPANY_ADMIN');
+  });
+});
