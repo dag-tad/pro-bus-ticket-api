@@ -5,14 +5,15 @@ import {
   InternalServerErrorException,
   NotFoundException,
 } from '@nestjs/common';
-import { InjectRepository } from '@nestjs/typeorm';
 import { CreateRouteDto } from 'src/dto/create-route.dto';
 import { PaginationDto } from 'src/dto/pagination.dto';
-import { City } from 'src/entity/cities.entity';
-import { Route } from 'src/entity/route.entity';
-import { User } from 'src/entity/user.entity';
 import { PaginatedResponse } from 'src/interfaces/paginatedResponse.interface';
-import { In, Repository } from 'typeorm';
+import { PrismaService } from 'src/prisma/prisma.service';
+import { Prisma } from 'src/generated/prisma/client';
+import { buildPaginatedResponse, toSkipTake } from 'src/common/pagination';
+import { resolveSort } from 'src/common/sorting';
+import { formatDecimal } from 'src/prisma/decimal';
+import { regionFromPrisma } from 'src/prisma/region';
 
 export class RouteResponseDTO {
   id: string;
@@ -38,420 +39,424 @@ export class RouteResponseDTO {
     region: string;
     cityName: string;
   };
-  description: string;
+  description: string | null;
   distance: number;
-  price: number;
+  /** Decimal as a string with two places, e.g. "350.50". */
+  price: string;
   stops: {
-    cityId: string;
-    distanceFromOrigin: number;
-    cityName: string;
+    cityId?: string;
+    distanceFromOrigin?: number;
+    cityName?: string;
   }[];
   isActive: boolean;
   estimatedDurationMinutes: number;
   createdBy: {
     id: string;
-    firstName: string;
-    lastName: string;
-    email: string;
-    phone: string;
-    profilePictureUrl: string;
+    firstName?: string;
+    lastName?: string;
+    email?: string | null;
+    phone?: string;
+    profilePictureUrl?: string | null;
   };
   updatedBy?: {
-    id: string;
-    firstName: string;
-    lastName: string;
-    email: string;
-    phone: string;
-    profilePictureUrl: string;
+    id?: string;
+    firstName?: string;
+    lastName?: string;
+    email?: string | null;
+    phone?: string;
+    profilePictureUrl?: string | null;
   };
   createdAt: Date;
   updatedAt: Date;
 }
 
+/** Shape of the `stops` JSON column. */
+type RouteStop = {
+  cityId?: string;
+  cityName?: string;
+  stopOrder?: number;
+  distanceFromOrigin?: number;
+};
+
+type Coordinates = { lat: number; lng: number } | null;
+
+const ROUTE_SORT_FIELDS = [
+  'id',
+  'companyId',
+  'originCityId',
+  'originTerminalId',
+  'destinationCityId',
+  'destinationTerminalId',
+  'description',
+  'distance',
+  'price',
+  'isActive',
+  'estimatedDurationMinutes',
+  'createdById',
+  'updatedById',
+  'createdAt',
+  'updatedAt',
+] as const;
+
+const routeUserSelect = {
+  id: true,
+  firstName: true,
+  lastName: true,
+  email: true,
+  phone: true,
+  profilePictureUrl: true,
+} satisfies Prisma.UserSelect;
+
+const routeCitySelect = {
+  id: true,
+  region: true,
+  cityName: true,
+} satisfies Prisma.CitySelect;
+
+const routeTerminalSelect = {
+  id: true,
+  name: true,
+  coordinates: true,
+} satisfies Prisma.TerminalSelect;
+
+const routeDetailInclude = {
+  originCity: { select: routeCitySelect },
+  destinationCity: { select: routeCitySelect },
+  originTerminal: { select: routeTerminalSelect },
+  destinationTerminal: { select: routeTerminalSelect },
+  createdBy: { select: routeUserSelect },
+  updatedBy: { select: routeUserSelect },
+} satisfies Prisma.RouteInclude;
+
+type RouteDetailRow = Prisma.RouteGetPayload<{
+  include: typeof routeDetailInclude;
+}>;
+type RouteRow = Prisma.RouteGetPayload<object>;
+export type RouteRecord = Omit<RouteRow, 'price'> & { price: string };
+
+/** JSON column input: plain data (request DTOs are class-transformer instances). */
+const json = (value: unknown) =>
+  JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
+
+function toRouteRecord(route: RouteRow): RouteRecord {
+  return { ...route, price: formatDecimal(route.price) };
+}
+
+function stopsOf(route: { stops: Prisma.JsonValue }): RouteStop[] {
+  // TypeORM failed with a 500 on a route without stops; it is an empty list now.
+  return (route.stops as RouteStop[] | null) ?? [];
+}
+
+function terminalResponse(terminal: RouteDetailRow['originTerminal']) {
+  // TypeORM failed with a 500 on a terminal without coordinates.
+  const coordinates = terminal.coordinates as Coordinates;
+  return {
+    id: terminal.id,
+    name: terminal.name,
+    latitude: coordinates?.lat as number,
+    longitude: coordinates?.lng as number,
+  };
+}
+
+function cityResponse(id: string, city: RouteDetailRow['originCity']) {
+  return { id, region: regionFromPrisma(city.region), cityName: city.cityName };
+}
+
+function updatedByResponse(user: RouteDetailRow['updatedBy']) {
+  // An object of undefined fields when nobody updated the route, as before.
+  return {
+    id: user?.id,
+    firstName: user?.firstName,
+    lastName: user?.lastName,
+    email: user?.email,
+    phone: user?.phone,
+    profilePictureUrl: user?.profilePictureUrl,
+  };
+}
+
 @Injectable()
 export class RouteService {
-  constructor(
-    @InjectRepository(Route) private repo: Repository<Route>,
-    @InjectRepository(User) private userRepo: Repository<User>,
-    @InjectRepository(City) private cityRepo: Repository<City>,
-  ) {}
+  constructor(private readonly prisma: PrismaService) {}
 
   async getRoutes(
     options: PaginationDto,
   ): Promise<PaginatedResponse<RouteResponseDTO>> {
     const { page = 1, limit = 10, search, sortBy, sortOrder } = options;
-    const skip = (page - 1) * limit;
+    const orderBy = resolveSort(
+      sortBy,
+      sortOrder,
+      ROUTE_SORT_FIELDS,
+      'createdAt',
+    );
 
-    const queryBuilder = this.repo
-      .createQueryBuilder('routes')
-      .leftJoinAndSelect('routes.originCity', 'originCity')
-      .leftJoinAndSelect('routes.destinationCity', 'destinationCity')
-      .leftJoinAndSelect('routes.originTerminal', 'originTerminal')
-      .leftJoinAndSelect('routes.destinationTerminal', 'destinationTerminal')
-      .leftJoinAndSelect('routes.createdBy', 'createdBy')
-      .leftJoinAndSelect('routes.updatedBy', 'updatedBy')
-      .addSelect([
-        'createdBy.id',
-        'createdBy.firstName',
-        'createdBy.lastName',
-        'createdBy.email',
-        'createdBy.phone',
+    // TypeORM searched a city `name` column that does not exist (every search was a
+    // 500); search the origin and destination city names instead.
+    const where: Prisma.RouteWhereInput = search
+      ? {
+          OR: [
+            {
+              originCity: {
+                cityName: { contains: search, mode: 'insensitive' },
+              },
+            },
+            {
+              destinationCity: {
+                cityName: { contains: search, mode: 'insensitive' },
+              },
+            },
+          ],
+        }
+      : {};
 
-        'updatedBy.id',
-        'updatedBy.firstName',
-        'updatedBy.lastName',
-        'updatedBy.email',
-        'updatedBy.phone',
-      ]);
+    const [rows, totalItems] = await this.prisma.$transaction([
+      this.prisma.route.findMany({
+        where,
+        include: routeDetailInclude,
+        orderBy,
+        ...toSkipTake(page, limit),
+      }),
+      this.prisma.route.count({ where }),
+    ]);
 
-    if (search) {
-      queryBuilder.where(
-        `originCity.name ILIKE :search OR destinationCity.name ILIKE :search`,
-        { search: `%${search}%` },
-      );
-    }
-
-    const [data, totalItems] = await queryBuilder
-      .orderBy(`routes.${sortBy}`, sortOrder)
-      .skip(skip)
-      .take(limit)
-      .getManyAndCount();
-    
-    const cityIds = [
-      ...new Set(
-        data.flatMap(
-          (route) =>
-            route.stops?.map((stop) => {
-              return stop.cityName;
-            }) ?? [],
-        ),
-      ),
-    ];
-
-    // const cities = await this.cityRepo.find({
-    //   where: {
-    //     id: In(cityIds),
-    //   },
-    // });
-
-    // const cityMap = new Map(cities.map((city) => [city.id, city]));
-    
-    // for (const route of data) {
-    //   route.stops =
-    //     route.stops?.map((stop) => ({
-    //       ...stop,
-    //       cityName: cityMap.get(stop.cityId)?.cityName ?? '',
-    //     })) ?? [];
-    // }
-
-    const totalPages = Math.ceil(totalItems / limit!);
-    const hasNextPage = page! < totalPages;
-    const hasPreviousPage = page! > 1;
-
-    let _data: RouteResponseDTO[] = [];
-
-    data.forEach((d) => {
-      _data.push({
-        id: d.id,
-        originCity: {
-          id: d.originCityId,
-          region: d.originCity.region,
-          cityName: d.originCity.cityName,
-        },
-        originTerminal: {
-          id: d.originTerminal.id,
-          name: d.originTerminal.name,
-          latitude: d.originTerminal.coordinates.lat,
-          longitude: d.originTerminal.coordinates.lng,
-        },
-        destinationTerminal: {
-          id: d.destinationTerminal.id,
-          name: d.destinationTerminal.name,
-          latitude: d.destinationTerminal.coordinates.lat,
-          longitude: d.destinationTerminal.coordinates.lng,
-        },
-        destinationCity: {
-          id: d.destinationCityId,
-          region: d.destinationCity.region,
-          cityName: d.destinationCity.cityName,
-        },
-        description: d.description,
-        distance: d.distance,
-        price: d.price,
-        stops: d.stops.map((stop) => {
-          return {
-            cityId: stop.cityId,
-            cityName: stop.cityName,
-            distanceFromOrigin: stop.distanceFromOrigin!,
-          };
-        }),
-        isActive: d.isActive,
-        estimatedDurationMinutes: d.estimatedDurationMinutes,
-        createdBy: {
-          id: 'd.createdBy.id',
-          firstName: d.createdBy.firstName,
-          lastName: d.createdBy.lastName,
-          email: d.createdBy.email,
-          phone: d.createdBy.phone,
-          profilePictureUrl: d.createdBy.profilePictureUrl,
-        },
-        updatedBy: {
-          id: d.updatedBy?.id,
-          firstName: d.updatedBy?.firstName,
-          lastName: d.updatedBy?.lastName,
-          email: d.updatedBy?.email,
-          phone: d.updatedBy?.phone,
-          profilePictureUrl: d.updatedBy?.profilePictureUrl,
-        },
-        createdAt: d.createdAt,
-        updatedAt: d.updatedAt,
-      });
-    });
-
-    return {
-      data: _data,
-      meta: {
-        limit: limit!,
-        totalItems,
-        totalPages,
-        hasNextPage,
-        hasPreviousPage,
-        page: page!,
+    const data: RouteResponseDTO[] = rows.map((d) => ({
+      id: d.id,
+      originCity: cityResponse(d.originCityId, d.originCity),
+      originTerminal: terminalResponse(d.originTerminal),
+      destinationTerminal: terminalResponse(d.destinationTerminal),
+      destinationCity: cityResponse(d.destinationCityId, d.destinationCity),
+      description: d.description,
+      distance: d.distance,
+      price: formatDecimal(d.price),
+      stops: stopsOf(d).map((stop) => ({
+        cityId: stop.cityId,
+        cityName: stop.cityName,
+        distanceFromOrigin: stop.distanceFromOrigin,
+      })),
+      isActive: d.isActive,
+      estimatedDurationMinutes: d.estimatedDurationMinutes,
+      createdBy: {
+        // Kept as before: the list returns this literal text, not the user id
+        // (getRouteDetail returns the real id).
+        id: 'd.createdBy.id',
+        firstName: d.createdBy?.firstName,
+        lastName: d.createdBy?.lastName,
+        email: d.createdBy?.email,
+        phone: d.createdBy?.phone,
+        profilePictureUrl: d.createdBy?.profilePictureUrl,
       },
-    };
+      updatedBy: updatedByResponse(d.updatedBy),
+      createdAt: d.createdAt,
+      updatedAt: d.updatedAt,
+    }));
+
+    return buildPaginatedResponse(data, totalItems, page, limit);
   }
 
   async countRoutes(): Promise<number> {
-    const totalRoutes = await this.repo.count({
-      where: {
-        isActive: true,
-      },
-    });
-
-    return totalRoutes;
+    return this.prisma.route.count({ where: { isActive: true } });
   }
 
-  async getRouteDetail(id: string): Promise<RouteResponseDTO> {
-    const route = await this.repo
-      .createQueryBuilder('route')
-      .leftJoinAndSelect('route.createdBy', 'createdBy')
-      .leftJoinAndSelect('route.updatedBy', 'updatedBy')
-      .leftJoinAndSelect('route.originCity', 'originCity')
-      .leftJoinAndSelect('route.originTerminal', 'originTerminal')
-      .leftJoinAndSelect('route.destinationCity', 'destinationCity')
-      .leftJoinAndSelect('route.destinationTerminal', 'destinationTerminal')
-      .where('route.id = :id', { id })
-      .getOne();
+  async getRouteDetail(
+    id: string,
+  ): Promise<RouteResponseDTO & { duration: number }> {
+    const route = await this.prisma.route.findUnique({
+      where: { id },
+      include: routeDetailInclude,
+    });
 
     if (!route) {
       throw new NotFoundException(`Route with id = ${id} not found.`);
     }
 
-    const _route: any = {
+    const routeStops = stopsOf(route);
+    // Stops saved by create() carry only a city name; they resolve to no city.
+    const cityIds = [
+      ...new Set(
+        routeStops
+          .map((stop) => stop.cityId)
+          .filter((cityId): cityId is string => typeof cityId === 'string'),
+      ),
+    ];
+    const cities = cityIds.length
+      ? await this.prisma.city.findMany({
+          where: { id: { in: cityIds } },
+          select: { id: true, cityName: true },
+        })
+      : [];
+
+    return {
       id: route.id,
-      originCity: {
-        id: route.originCityId,
-        region: route.originCity.region,
-        cityName: route.originCity.cityName,
-      },
-      originTerminal: {
-        id: route.originTerminal.id,
-        name: route.originTerminal.name,
-        latitude: route.originTerminal.coordinates.lat,
-        longitude: route.originTerminal.coordinates.lng,
-      },
-      destinationTerminal: {
-        id: route.destinationTerminal.id,
-        name: route.destinationTerminal.name,
-        latitude: route.destinationTerminal.coordinates.lat,
-        longitude: route.destinationTerminal.coordinates.lng,
-      },
-      destinationCity: {
-        id: route.destinationCityId,
-        region: route.destinationCity.region,
-        cityName: route.destinationCity.cityName,
-      },
+      originCity: cityResponse(route.originCityId, route.originCity),
+      originTerminal: terminalResponse(route.originTerminal),
+      destinationTerminal: terminalResponse(route.destinationTerminal),
+      destinationCity: cityResponse(
+        route.destinationCityId,
+        route.destinationCity,
+      ),
       description: route.description,
       duration: route.estimatedDurationMinutes,
       distance: route.distance,
-      price: route.price,
+      price: formatDecimal(route.price),
       isActive: route.isActive,
       estimatedDurationMinutes: route.estimatedDurationMinutes,
       createdBy: {
-        id: route.createdBy.id,
-        firstName: route.createdBy.firstName,
-        lastName: route.createdBy.lastName,
-        email: route.createdBy.email,
-        phone: route.createdBy.phone,
-        profilePictureUrl: route.createdBy.profilePictureUrl,
+        id: route.createdBy?.id as string,
+        firstName: route.createdBy?.firstName,
+        lastName: route.createdBy?.lastName,
+        email: route.createdBy?.email,
+        phone: route.createdBy?.phone,
+        profilePictureUrl: route.createdBy?.profilePictureUrl,
       },
-      updatedBy: {
-        id: route.updatedBy?.id,
-        firstName: route.updatedBy?.firstName,
-        lastName: route.updatedBy?.lastName,
-        email: route.updatedBy?.email,
-        phone: route.updatedBy?.phone,
-        profilePictureUrl: route.updatedBy?.profilePictureUrl,
-      },
+      updatedBy: updatedByResponse(route.updatedBy),
       createdAt: route.createdAt,
       updatedAt: route.updatedAt,
+      stops: routeStops.map((stop) => {
+        const city = cities.find((c) => c.id === stop.cityId);
+        return {
+          distanceFromOrigin: stop.distanceFromOrigin,
+          cityName: city?.cityName,
+          cityId: city?.id,
+        };
+      }),
     };
-
-    const cityIds = [...new Set(route.stops.map((item) => item.cityId))];
-
-    const cities = await this.cityRepo.find({
-      where: {
-        id: In(cityIds),
-      },
-    });
-
-    const cityMap = new Map(cities.map((city) => [city.id, city]));
-
-    const stops = route.stops.map((r) => {
-      const city = cities.find((s) => s.id === r.cityId);
-
-      return {
-        // ...r,
-        distanceFromOrigin: r.distanceFromOrigin,
-        cityName: city?.cityName,
-        cityId: city?.id,
-      };
-    });
-    _route.stops = stops;
-
-    return _route;
   }
 
+  private async userExists(userId: string): Promise<boolean> {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true },
+    });
+    return user !== null;
+  }
+
+  private async findRoute(id: string): Promise<RouteRecord | null> {
+    const route = await this.prisma.route.findUnique({ where: { id } });
+    return route && toRouteRecord(route);
+  }
+
+  /**
+   * Kept as before: a rejected request returns the exception object (sent with
+   * status 201) instead of throwing it, and any other failure is a 500.
+   */
   async create(data: {
     userId: string;
     companyId: string;
     route: CreateRouteDto;
-  }) {
+  }): Promise<
+    RouteRecord | null | ForbiddenException | BadRequestException | undefined
+  > {
     try {
       const { userId, companyId, route } = data;
 
-      let user: User | null = null;
-      if (userId) {
-        user = await this.userRepo.findOne({
-          where: { id: userId },
-        });
+      if (!userId) return undefined;
 
-        if (!user) {
-          return new ForbiddenException(`Forbbiden or session timeout`);
-        }
+      if (!(await this.userExists(userId))) {
+        return new ForbiddenException(`Forbbiden or session timeout`);
+      }
 
-        const existingRoute = await this.repo.findOne({
-          where: {
-            originCityId: route.origin,
-            destinationCityId: route.destination,
-          },
-        });
+      const existingRoute = await this.prisma.route.findFirst({
+        where: {
+          originCityId: route.origin,
+          destinationCityId: route.destination,
+        },
+        select: { id: true },
+      });
+      if (existingRoute) {
+        return new BadRequestException(`Route already exists`);
+      }
 
-        if (existingRoute) {
-          return new BadRequestException(`Route already exists`);
-        }
-
-        const newRoute = this.repo.create({
+      const saved = await this.prisma.route.create({
+        data: {
           originCityId: route.origin,
           originTerminalId: route.originTerminalId,
           destinationCityId: route.destination,
           destinationTerminalId: route.destinationTerminalId,
           price: route.fare,
-          stops: route.stops,
+          stops: json(route.stops),
           estimatedDurationMinutes: route.duration,
           distance: route.distance,
           description: route.description,
           isActive: true,
           companyId,
-          createdById: userId!,
-        });
+          createdById: userId,
+        },
+        select: { id: true },
+      });
 
-        const savedRoute = await this.repo.save(newRoute);
-        return await this.repo.findOne({
-          where: { id: savedRoute.id },
-        });
-      }
-    } catch (error) {
+      return await this.findRoute(saved.id);
+    } catch {
       throw new InternalServerErrorException();
     }
   }
 
-  async update(data: { userId: string; id: string; route: CreateRouteDto }) {
+  async update(data: {
+    userId: string;
+    id: string;
+    route: CreateRouteDto;
+  }): Promise<
+    RouteRecord | null | ForbiddenException | BadRequestException | undefined
+  > {
     try {
       const { userId, id, route } = data;
 
-      let user: User | null = null;
-      if (userId) {
-        user = await this.userRepo.findOne({
-          where: { id: userId },
-        });
+      if (!userId) return undefined;
 
-        if (!user) {
-          return new ForbiddenException(`Forbbiden or session timeout`);
-        }
-
-        const existingRoute = await this.repo.findOne({
-          where: {
-            id,
-          },
-        });
-
-        if (!existingRoute) {
-          return new BadRequestException(`Route not found`);
-        }
-
-        await this.repo.update(
-          {
-            id,
-          },
-          {
-            originCityId: route.origin,
-            destinationCityId: route.destination,
-            price: route.fare,
-            stops: route.stops,
-            estimatedDurationMinutes: route.duration,
-            distance: route.distance,
-            description: route.description,
-            updatedById: userId!,
-          },
-        );
-
-        return await this.repo.findOne({
-          where: { id },
-        });
+      if (!(await this.userExists(userId))) {
+        return new ForbiddenException(`Forbbiden or session timeout`);
       }
-    } catch (error) {
+
+      const existingRoute = await this.prisma.route.findUnique({
+        where: { id },
+        select: { id: true },
+      });
+      if (!existingRoute) {
+        return new BadRequestException(`Route not found`);
+      }
+
+      await this.prisma.route.update({
+        where: { id },
+        data: {
+          originCityId: route.origin,
+          destinationCityId: route.destination,
+          price: route.fare,
+          stops: json(route.stops),
+          estimatedDurationMinutes: route.duration,
+          distance: route.distance,
+          description: route.description,
+          updatedById: userId,
+        },
+      });
+
+      return await this.findRoute(id);
+    } catch {
       throw new InternalServerErrorException();
     }
   }
 
-  async toggleRouteStatus(id: string, userId: string) {
-    const user = await this.userRepo.findOne({
-      where: { id: userId },
-    });
-
-    if (!user) {
+  async toggleRouteStatus(
+    id: string,
+    userId: string,
+  ): Promise<RouteRecord | null> {
+    if (!(await this.userExists(userId))) {
       throw new NotFoundException(`Invalid user`);
     }
 
-    const route = await this.repo.findOne({
+    const route = await this.prisma.route.findUnique({
       where: { id },
+      select: { isActive: true },
     });
-
     if (!route) {
       throw new NotFoundException(`Route with ID ${id} not found`);
     }
 
-    const result = await this.repo.update(id, {
-      isActive: !route.isActive,
-      updatedById: userId,
-      updatedBy: user,
+    const result = await this.prisma.route.updateMany({
+      where: { id },
+      data: { isActive: !route.isActive, updatedById: userId },
     });
-
-    if (result.affected === 0) {
+    if (result.count === 0) {
       throw new NotFoundException(`Route with ID ${id} not found`);
     }
 
-    return await this.repo.findOne({ where: { id } });
+    return this.findRoute(id);
   }
 }
