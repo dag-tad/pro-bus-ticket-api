@@ -602,13 +602,14 @@ export class BookingService {
       );
     }
 
-    // Side effects only after the transaction has committed.
+    // Side effects only after the transaction has committed. sendSMS never
+    // throws (F09); a failure is logged here with the order for follow-up.
     for (const notification of notifications) {
-      sendSMS(notification.phone, notification.message).catch((error) =>
-        this.logger.error(
-          `Confirmation SMS failed for order ${billRefNo}: ${(error as Error)?.message}`,
-        ),
-      );
+      void sendSMS(notification.phone, notification.message).then((sent) => {
+        if (!sent) {
+          this.logger.error(`Confirmation SMS failed for order ${billRefNo}`);
+        }
+      });
     }
 
     return { received: true, outcome };

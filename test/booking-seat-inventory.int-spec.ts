@@ -29,9 +29,10 @@ import {
 } from './support/test-db';
 
 const mockedPost = jest.fn();
+// sendSMS never throws and resolves to whether the provider accepted it.
 const mockedSendSMS = jest.fn((...args: unknown[]) => {
   void args;
-  return Promise.resolve();
+  return Promise.resolve(true);
 });
 
 // Factories reference the mocks lazily (at call time), so hoisting is safe.

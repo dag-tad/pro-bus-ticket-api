@@ -15,6 +15,7 @@
  */
 // Time zone: test/support/global-setup.ts sets TZ=UTC (production runs in UTC).
 import { randomUUID } from 'crypto';
+import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { BookingService } from 'src/booking/booking.service';
 import { SeatInventoryService } from 'src/booking/seat-inventory.service';
@@ -30,9 +31,10 @@ const mockedPost = jest.fn((...args: unknown[]) => {
   void args;
   return Promise.resolve({ data: { data: { order_id: 'ORD-1' } } });
 });
+// sendSMS never throws and resolves to whether the provider accepted it.
 const mockedSendSMS = jest.fn((...args: unknown[]) => {
   void args;
-  return Promise.resolve();
+  return Promise.resolve(true);
 });
 jest.mock('axios', () => ({
   __esModule: true,
@@ -897,5 +899,43 @@ describe('F08: the StarPay order carries the configured return address and our b
         select: { seatNumber: true, status: true },
       }),
     ).toEqual(seatsBefore);
+  });
+});
+
+// ---------------------------------------------------------------- F09
+
+describe('F09: a failed confirmation SMS does not affect the payment', () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  it('the PAID callback still confirms; the failure is logged with the order', async () => {
+    // The F08 booking holding seat 3 of trip B is still pending.
+    const seat = await prisma.tripSeat.findFirstOrThrow({
+      where: { tripId: ids.tripB, seatNumber: '3' },
+      select: { bookingId: true },
+    });
+    const { orderNumber } = await prisma.booking.findUniqueOrThrow({
+      where: { id: seat.bookingId! },
+      select: { orderNumber: true },
+    });
+    const errorLog = jest
+      .spyOn(Logger.prototype, 'error')
+      .mockImplementation(() => undefined);
+    mockedSendSMS.mockResolvedValueOnce(false);
+
+    expect(
+      await s.starpayCallback({ billRefNo: orderNumber!, status: 'paid' }),
+    ).toEqual({ received: true, outcome: 'confirmed' });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(mockedSendSMS).toHaveBeenCalledTimes(1);
+    expect(errorLog).toHaveBeenCalledWith(
+      `Confirmation SMS failed for order ${orderNumber}`,
+    );
+    expect(
+      await prisma.booking.findUniqueOrThrow({
+        where: { id: seat.bookingId! },
+        select: { status: true },
+      }),
+    ).toEqual({ status: 'confirmed' });
   });
 });
