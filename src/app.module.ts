@@ -27,6 +27,7 @@ import { TripModule } from './trip/trip.module';
 import { BookingModule } from './booking/booking.module';
 import { CancellationPolicyModule } from './cancellation-policy/cancellation-policy.module';
 import { PrismaModule } from './prisma/prisma.module';
+import { PlatformFeeModule } from './platform-fee/platform-fee.module';
 
 @Module({
   imports: [
@@ -48,6 +49,7 @@ import { PrismaModule } from './prisma/prisma.module';
     TripModule,
     BookingModule,
     CancellationPolicyModule,
+    PlatformFeeModule,
   ],
   controllers: [AppController],
   providers: [AppService],

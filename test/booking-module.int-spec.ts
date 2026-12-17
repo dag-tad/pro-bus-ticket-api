@@ -658,3 +658,168 @@ describe('F04: ticket numbers per passenger, unique per trip, lookup with phone'
     expect(code).toBe('P2002');
   });
 });
+
+// ---------------------------------------------------------------- F05
+
+describe('F05: one booking amount, base fare per seat plus the configured service fee', () => {
+  // Trip D: baseFare 250, company1, four free seats. Fees are added per test and
+  // removed afterwards.
+  afterEach(async () => {
+    await prisma.platformFee.deleteMany();
+  });
+
+  const addFee = (
+    data: Partial<{
+      type: 'percentage' | 'fixed';
+      value: string;
+      companyId: string | null;
+      enabled: boolean;
+    }>,
+  ) =>
+    prisma.platformFee.create({
+      data: {
+        type: data.type ?? 'percentage',
+        value: data.value ?? '7.5',
+        companyId: data.companyId ?? null,
+        enabled: data.enabled ?? true,
+        createdById: ids.admin,
+      },
+    });
+
+  let order = 0;
+  beforeEach(() => {
+    order += 1;
+    mockedPost.mockImplementationOnce(() =>
+      Promise.resolve({ data: { data: { order_id: `ORD-F05-${order}` } } }),
+    );
+  });
+
+  /** The booking holding a seat of trip D: its amounts, passenger rows and StarPay order. */
+  const amountsOf = async (seatNumber: string) => {
+    const seat = await prisma.tripSeat.findFirstOrThrow({
+      where: { tripId: ids.tripD, seatNumber },
+      select: { bookingId: true },
+    });
+    const row = await prisma.booking.findUniqueOrThrow({
+      where: { id: seat.bookingId! },
+      include: { passengers: { orderBy: { seatNumber: 'asc' } } },
+    });
+    const [, body] = mockedPost.mock.calls[0] as [
+      string,
+      { amount: number; items: { unit_price: number; quantity: number }[] },
+    ];
+    const cents = (n: number) => Math.round(n * 100);
+    return {
+      booking: [row.fare, row.platformFee, row.totalAmount].map((v) =>
+        v.toFixed(2),
+      ),
+      passengers: row.passengers.map((p) => [
+        p.platformFee.toFixed(2),
+        p.totalAmount.toFixed(2),
+      ]),
+      starPayAmount: body.amount,
+      starPayItemsSumCents: body.items.reduce(
+        (sum, i) => sum + cents(i.unit_price) * i.quantity,
+        0,
+      ),
+    };
+  };
+
+  it('global percentage fee; another company’s fee is ignored', async () => {
+    await addFee({ type: 'percentage', value: '7.5' });
+    await addFee({ type: 'fixed', value: '99', companyId: ids.company2 });
+
+    await s.createBooking(
+      booking(ids.tripD, [
+        { fullName: 'Fee One', phone: '0933000001', seatNumber: '1' },
+        { fullName: 'Fee Two', phone: '0933000002', seatNumber: '2' },
+      ]),
+    );
+
+    // 250 × 7.5% = 18.75 per seat.
+    expect(await amountsOf('1')).toEqual({
+      booking: ['500.00', '37.50', '537.50'],
+      passengers: [
+        ['18.75', '268.75'],
+        ['18.75', '268.75'],
+      ],
+      starPayAmount: 537.5,
+      starPayItemsSumCents: 53750,
+    });
+  });
+
+  it('the company’s own fee wins over the global one', async () => {
+    await addFee({ type: 'percentage', value: '7.5' });
+    await addFee({ type: 'fixed', value: '20', companyId: ids.company1 });
+
+    await s.createBooking(
+      booking(ids.tripD, [
+        { fullName: 'Fee Three', phone: '0933000003', seatNumber: '3' },
+      ]),
+    );
+
+    expect(await amountsOf('3')).toEqual({
+      booking: ['250.00', '20.00', '270.00'],
+      passengers: [['20.00', '270.00']],
+      starPayAmount: 270,
+      starPayItemsSumCents: 27000,
+    });
+  });
+
+  it('a disabled company fee is ignored, so the global one applies', async () => {
+    await addFee({ type: 'percentage', value: '10' });
+    await addFee({
+      type: 'fixed',
+      value: '20',
+      companyId: ids.company1,
+      enabled: false,
+    });
+
+    await s.createBooking(
+      booking(ids.tripD, [
+        { fullName: 'Fee Four', phone: '0933000004', seatNumber: '4' },
+      ]),
+    );
+
+    expect(await amountsOf('4')).toEqual({
+      booking: ['250.00', '25.00', '275.00'],
+      passengers: [['25.00', '275.00']],
+      starPayAmount: 275,
+      starPayItemsSumCents: 27500,
+    });
+  });
+
+  it('the database allows one enabled fee per scope and only sensible values', async () => {
+    await addFee({ companyId: null });
+    await addFee({ companyId: ids.company1 });
+    await addFee({ companyId: null, enabled: false });
+    const codeOf = (p: Promise<unknown>) =>
+      p.then(
+        () => null,
+        (e: { code?: string; message?: string }) =>
+          e.code ?? String(e.message).slice(0, 80),
+      );
+
+    expect(await codeOf(addFee({ companyId: null }))).toBe('P2002');
+    expect(await codeOf(addFee({ companyId: ids.company1 }))).toBe('P2002');
+    // A second company may have its own.
+    expect(await codeOf(addFee({ companyId: ids.company2 }))).toBeNull();
+
+    const checkFailures = await Promise.all([
+      codeOf(addFee({ type: 'percentage', value: '100.01', enabled: false })),
+      codeOf(addFee({ type: 'fixed', value: '-1', enabled: false })),
+    ]);
+    for (const failure of checkFailures) {
+      expect(String(failure)).not.toBe('null');
+    }
+    expect(
+      await prisma.platformFee.count({
+        where: { OR: [{ value: { lt: 0 } }, { value: { gt: 100 } }] },
+      }),
+    ).toBe(0);
+    // A fixed fee may be above 100.
+    expect(
+      await codeOf(addFee({ type: 'fixed', value: '150', enabled: false })),
+    ).toBeNull();
+  });
+});
