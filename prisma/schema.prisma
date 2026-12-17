@@ -1,0 +1,885 @@
+// Introspected from the production database (`prisma db pull`) and then cleaned:
+// - model / enum names follow the TypeORM entity / TypeScript enum names; @@map keeps the
+//   real table and enum type names, so the database is unchanged;
+// - relation field names follow the TypeORM entity relation properties, so `include`
+//   produces the same JSON keys the API returns today (PRISMA_MIGRATION_PLAN.md section 6);
+// - constraint / index names (map: "...") are kept exactly as TypeORM created them;
+// - `@updatedAt` (set by the Prisma client, not the database) is on exactly the models
+//   whose entity used @UpdateDateColumn, so `updatedAt` keeps refreshing on every update.
+//   Raw SQL updates ($executeRaw) must still set "updatedAt" = now() themselves.
+// Enum member names equal the stored values (the Prisma client returns member names),
+// except Region, whose stored values contain spaces: see the note on that enum.
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model BookingPassenger {
+  id           String    @id(map: "PK_cc75ac043d2aee4cca8907ae5d7") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  bookingId    String    @db.Uuid
+  passengerId  String    @db.Uuid
+  tripSeatId   String    @db.Uuid
+  seatNumber   String    @db.VarChar
+  platformFee  Decimal   @default(0) @db.Decimal(10, 2)
+  totalAmount  Decimal   @db.Decimal(10, 2)
+  isBoarded    Boolean   @default(false)
+  boardedAt    DateTime? @db.Timestamptz(6)
+  ticketNumber String?   @db.VarChar
+  qrCodeUrl    String?   @db.VarChar
+  createdAt    DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt    DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
+  passenger    Passenger @relation(fields: [passengerId], references: [id], onUpdate: NoAction, map: "FK_1ec6ea01f1fbc347e9064d573ec")
+  tripSeat     TripSeat  @relation(fields: [tripSeatId], references: [id], onUpdate: NoAction, map: "FK_782612622c2bb96d299d7ec31ac")
+  booking      Booking   @relation(fields: [bookingId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "FK_89cc361c56db5ac3af384794cc9")
+
+  @@unique([bookingId, passengerId], map: "IDX_03f930c5658548b60c31092868")
+  @@unique([bookingId, tripSeatId], map: "IDX_1c94bd46b98b147fc88c729319")
+  @@map("booking_passengers")
+}
+
+model Booking {
+  id                   String             @id(map: "PK_bee6805982cc1e248e94ce94957") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  orderNumber          String?            @db.VarChar
+  externalReferenceId  String?            @db.VarChar
+  bookingType          BookingType
+  status               BookingStatus      @default(pending)
+  fare                 Decimal            @db.Decimal(10, 2)
+  platformFee          Decimal            @db.Decimal(10, 2)
+  totalAmount          Decimal            @db.Decimal(10, 2)
+  expiresAt            DateTime?          @db.Timestamptz(6)
+  paymentTime          DateTime?          @db.Timestamptz(6)
+  cancellationTime     DateTime?          @db.Timestamptz(6)
+  cancellationReason   String?            @db.VarChar
+  refundAmount         Decimal?           @db.Decimal(10, 2)
+  isBoarded            Boolean            @default(false)
+  boardedAt            DateTime?          @db.Timestamptz(6)
+  qrCodeUrl            String?            @db.VarChar
+  specialRequests      Json?
+  cancellationPolicyId String?            @db.VarChar
+  bookerId             String?            @db.Uuid
+  tripId               String             @db.Uuid
+  createdAt            DateTime           @default(now()) @db.Timestamptz(6)
+  updatedAt            DateTime           @default(now()) @updatedAt @db.Timestamptz(6)
+  reviewRequired       Boolean?           @default(false)
+  reviewReason         String?
+  passengers           BookingPassenger[]
+  booker               User?              @relation(fields: [bookerId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_90a688dc05b1e57bb15ce040d92")
+  trip                 Trip               @relation(fields: [tripId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_e33f0b046a54956d011b3d377ef")
+  ratings              CompanyRating[]
+  payments             Payment[]
+  ratingRequests       RatingRequest[]
+  refunds              Refund[]
+  tripSeats            TripSeat[]
+
+  @@index([status, expiresAt], map: "IDX_7d895a3f015624351717b1ef0a")
+  @@index([tripId, status], map: "IDX_9e20110f546c6dc24d8d88b8db")
+  @@map("bookings")
+}
+
+model BusModelCompany {
+  id         String           @id(map: "PK_06f1e84e907f64b0bcdaa517089") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  busModelId String           @db.Uuid
+  companyId  String           @db.Uuid
+  seatLayout Json             @db.Json
+  busModel   BusModel         @relation(fields: [busModelId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_330e2e15662d473798acf163404")
+  company    TransportCompany @relation(fields: [companyId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_bfaf658746d82983aed2b44fbc6")
+
+  @@map("busModel_company")
+}
+
+model BusModel {
+  id                String            @id(map: "PK_1d5672bc032127e0b11e84cf13c") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  model             String            @db.VarChar
+  manufacturer      String            @db.VarChar
+  yearOfManufacture Int
+  totalSeats        Int
+  class             BusClass?
+  fuelType          FuelType?
+  seatLayout        Json?             @db.Json
+  amenities         Json?             @db.Json
+  description       String?
+  enabled           Boolean           @default(true)
+  createdById       String            @db.Uuid
+  updatedById       String?           @db.Uuid
+  createdAt         DateTime          @default(now()) @db.Timestamptz(6)
+  updatedAt         DateTime?         @default(now()) @db.Timestamptz(6)
+  companyLinks      BusModelCompany[]
+  createdBy         User              @relation("BusModelCreatedBy", fields: [createdById], references: [id], map: "FK_12cb450b2ad7986e59c842363ff")
+  updatedBy         User?             @relation("BusModelUpdatedBy", fields: [updatedById], references: [id], onDelete: Restrict, map: "FK_7f27954d7a0fefd318bcf42c729")
+  buses             Bus[]
+
+  @@map("bus_models")
+}
+
+model Bus {
+  id          String           @id(map: "PK_ddebc0eeba64a019ae072975947") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  companyId   String           @db.Uuid
+  busModelId  String           @db.Uuid
+  plateNumber String           @unique(map: "UQ_077c163f18b75a197b171f95457") @db.VarChar
+  busNumber   String           @db.VarChar
+  status      BusStatus        @default(active)
+  seatLayout  Json?            @db.Json
+  createdById String           @db.Uuid
+  updatedById String?          @db.Uuid
+  createdAt   DateTime         @default(now()) @db.Timestamp(6)
+  updatedAt   DateTime         @default(now()) @updatedAt @db.Timestamp(6)
+  model       BusModel         @relation(fields: [busModelId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_19fd42838f131adf973adeba067")
+  updatedBy   User?            @relation("BusUpdatedBy", fields: [updatedById], references: [id], onDelete: Restrict, map: "FK_3a711e4d22ed54fe7bf39c18873")
+  createdBy   User             @relation("BusCreatedBy", fields: [createdById], references: [id], map: "FK_6b8947f250a88bc6f9d52c3404f")
+  company     TransportCompany @relation(fields: [companyId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_9c95dd427817f6ad645263473f6")
+  driverBuses DriverBus[]
+  trips       Trip[]
+
+  @@map("buses")
+}
+
+/// Leftover table (no TypeORM entity, not used by the code). Kept so the baseline matches
+/// the database; drop in a later migration after its contents are checked.
+model LegacyBussModelCompany {
+  id         String @id(map: "PK_633dc7e124e4e3c6b51cdbdb0ba") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  busModelId String @db.VarChar
+  seats      String @db.VarChar
+  companyId  String @db.VarChar
+
+  @@map("bussModel_company")
+}
+
+model CancellationPolicy {
+  id                       String                   @id(map: "PK_325e14a8f8003ef85146eecfc57") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  companyId                String                   @db.Uuid
+  description              String?
+  enabled                  Boolean                  @default(true)
+  createdAt                DateTime                 @default(now()) @db.Timestamp(6)
+  updatedAt                DateTime                 @default(now()) @updatedAt @db.Timestamp(6)
+  company                  TransportCompany         @relation(fields: [companyId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_d5b1d338c416add0e791d868d09")
+  tiers                    CancellationPolicyTier[]
+  tripCancellationPolicies TripCancellationPolicy[]
+
+  @@map("cancellation_policies")
+}
+
+model CancellationPolicyTier {
+  id                   String             @id(map: "PK_45a84afa47e99605785ad63c2b2") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  hoursBeforeDeparture Decimal            @db.Decimal(5, 2)
+  refundPercentage     Decimal            @db.Decimal(5, 2)
+  timeWindowLabel      String?            @db.VarChar
+  policy_tier_id       String             @db.Uuid
+  cancellationPolicy   CancellationPolicy @relation(fields: [policy_tier_id], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "FK_09e38ecffbcf6c7df639ae4513b")
+
+  @@map("cancellation_policy_tiers")
+}
+
+model City {
+  id                String     @id(map: "PK_4762ffb6e5d198cfec5606bc11e") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  region            Region
+  cityName          String     @db.VarChar
+  createdById       String?    @db.Uuid
+  updatedById       String?    @db.Uuid
+  createdAt         DateTime?  @default(now()) @db.Timestamptz(6)
+  updatedAt         DateTime?  @db.Timestamp(6)
+  createdByUser     User?      @relation("CityCreatedBy", fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_961fea4fee387519eed7bd21709")
+  updatedByUser     User?      @relation("CityUpdatedBy", fields: [updatedById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_de2990137584139a475a7f07750")
+  destinationRoutes Route[]    @relation("RouteDestinationCity")
+  originRoutes      Route[]    @relation("RouteOriginCity")
+  terminals         Terminal[]
+  arrivingTrips     Trip[]     @relation("TripDestinationCity")
+  departingTrips    Trip[]     @relation("TripOriginCity")
+
+  @@unique([region, cityName], map: "UQ_e193b4d65da9f0781947280086c")
+  @@map("cities")
+}
+
+model CompanyDocument {
+  id           String           @id(map: "PK_df54bfe584d2de1b722f3072629") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  type         String           @db.VarChar
+  name         String           @db.VarChar
+  fileUrl      String           @db.VarChar
+  companyId    String           @db.Uuid
+  uploadedById String           @db.Uuid
+  createdAt    DateTime         @default(now()) @db.Timestamp(6)
+  updatedAt    DateTime         @default(now()) @updatedAt @db.Timestamp(6)
+  uploadedBy   User             @relation(fields: [uploadedById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_39fd42fc76f424c44d528e8e77e")
+  company      TransportCompany @relation(fields: [companyId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_5df6423bde85f3552abe9931acc")
+
+  @@map("company_documents")
+}
+
+model CompanyPayout {
+  id                 String       @id(map: "PK_71d84b0c284a85b772094623085") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  payoutReference    String       @unique(map: "UQ_379ef1e19c20b48ca210365fdb8") @db.VarChar
+  totalBookingAmount Decimal      @db.Decimal(10, 2)
+  totalCommission    Decimal      @db.Decimal(10, 2)
+  netAmount          Decimal      @db.Decimal(10, 2)
+  amountPaid         Decimal      @db.Decimal(10, 2)
+  status             PayoutStatus @default(pending)
+  transactionId      String?      @db.VarChar
+  bookingBreakdown   Json?        @db.Json
+  notes              Json?        @db.Json
+  companyId          String       @db.VarChar
+  periodStart        DateTime     @db.Timestamp(6)
+  periodEnd          DateTime     @db.Timestamp(6)
+  processedAt        DateTime?    @db.Timestamp(6)
+  createdAt          DateTime     @default(now()) @db.Timestamp(6)
+  updatedAt          DateTime     @default(now()) @updatedAt @db.Timestamp(6)
+
+  @@map("company_payouts")
+}
+
+model CompanyRating {
+  id             String           @id(map: "PK_a10de09a8e4bb68ae92eb40876b") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  rating         Int
+  comment        String?
+  passengerName  String?          @db.VarChar
+  passengerPhone String           @db.VarChar
+  categories     Json?            @db.Json
+  tags           Json?            @db.Json
+  isVerified     Boolean          @default(false)
+  response       String?          @db.VarChar
+  companyId      String           @db.Uuid
+  bookingId      String?          @db.Uuid
+  respondedAt    DateTime?        @db.Timestamp(6)
+  createdAt      DateTime         @default(now()) @db.Timestamp(6)
+  company        TransportCompany @relation(fields: [companyId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_08f1627c7e090ded99b38e33c57")
+  booking        Booking?         @relation(fields: [bookingId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_74665487a698fa8ea13c7766a78")
+  ratingRequest  RatingRequest?
+
+  @@map("company_ratings")
+}
+
+model CompanySubscription {
+  id                 String             @id(map: "PK_2dad37af4a389c2878c9b67a050") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  plan               SubscriptionPlan
+  monthlyFee         Decimal            @db.Decimal(10, 2)
+  commissionRate     Decimal            @db.Decimal(10, 2)
+  status             SubscriptionStatus @default(active)
+  features           Json?              @db.Json
+  cancellationReason String?            @db.VarChar
+  companyId          String             @db.VarChar
+  startDate          DateTime           @db.Timestamp(6)
+  endDate            DateTime           @db.Timestamp(6)
+  cancelledAt        DateTime?          @db.Timestamp(6)
+  createdAt          DateTime           @default(now()) @db.Timestamp(6)
+  updatedAt          DateTime           @default(now()) @updatedAt @db.Timestamp(6)
+
+  @@map("company_subscriptions")
+}
+
+model DriverBus {
+  id           String    @id(map: "PK_92e49676aedd6940153fa7572e6") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  driverId     String    @db.Uuid
+  busId        String    @db.Uuid
+  isActive     Boolean   @default(true)
+  assignedAt   DateTime  @db.Timestamptz(6)
+  unassignedAt DateTime? @db.Timestamptz(6)
+  createdAt    DateTime  @default(now()) @db.Timestamp(6)
+  updatedAt    DateTime  @default(now()) @updatedAt @db.Timestamp(6)
+  driver       Driver    @relation(fields: [driverId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "FK_047fc56b045126395f479230488")
+  bus          Bus       @relation(fields: [busId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "FK_1f761f2b1b9b9904436cd095303")
+
+  @@map("driver_bus")
+}
+
+model Driver {
+  id                     String           @id(map: "PK_92ab3fb69e566d3eb0cae896047") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  companyId              String           @db.Uuid
+  userId                 String           @unique(map: "UQ_57d866371f392f459cd9ee46f6a") @db.Uuid
+  licenseNumber          String?          @unique(map: "UQ_754b3d50a8cc64f7ad5c24f62b4") @db.VarChar
+  licenseClass           String?          @db.VarChar
+  status                 DriverStatus     @default(ACTIVE)
+  createdById            String           @db.Uuid
+  updatedById            String?          @db.Uuid
+  drivingLicensIssuedOn  DateTime         @db.Timestamp(6)
+  drivingLicenseExpresOn DateTime         @db.Timestamp(6)
+  createdAt              DateTime         @default(now()) @db.Timestamp(6)
+  updatedAt              DateTime         @default(now()) @updatedAt @db.Timestamp(6)
+  driverBuses            DriverBus[]
+  user                   User             @relation("DriverUser", fields: [userId], references: [id], onDelete: Cascade, map: "FK_57d866371f392f459cd9ee46f6a")
+  company                TransportCompany @relation(fields: [companyId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_658e386266eb3045c0fc9776dd2")
+  updatedBy              User?            @relation("DriverUpdatedBy", fields: [updatedById], references: [id], onDelete: Restrict, map: "FK_a8e9a03dac5e1a29598654428c4")
+  createdBy              User             @relation("DriverCreatedBy", fields: [createdById], references: [id], map: "FK_b6d45999d44bfe69a3bff80355d")
+  trips                  Trip[]
+
+  @@map("drivers")
+}
+
+model Passenger {
+  id                String             @id(map: "PK_9863c72acd866e4529f65c6c98c") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  fullName          String?            @db.VarChar
+  phoneNumber       String?            @db.VarChar
+  idNumber          String?            @db.VarChar
+  createdAt         DateTime           @default(now()) @db.Timestamp(6)
+  updatedAt         DateTime           @default(now()) @updatedAt @db.Timestamp(6)
+  bookingPassengers BookingPassenger[]
+
+  @@map("passengers")
+}
+
+model Payment {
+  id                         String         @id(map: "PK_197ab7af18c93fbb0c9b28b4a59") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  transactionReference       String         @unique(map: "UQ_3ce03173f1f1ca0ef77a09175ff") @db.VarChar
+  gatewayTransactionId       String?        @db.VarChar
+  bookingId                  String?        @db.Uuid
+  payerId                    String         @db.VarChar
+  companyId                  String         @db.VarChar
+  paymentMethod              PaymentMethod
+  paymentChannel             PaymentChannel
+  status                     PaymentStatus  @default(pending)
+  amount                     Decimal        @db.Decimal(10, 2)
+  platformFee                Decimal        @default(0) @db.Decimal(10, 2)
+  gatewayFee                 Decimal        @default(0) @db.Decimal(10, 2)
+  netAmount                  Decimal        @db.Decimal(10, 2)
+  currency                   String         @default("ETB") @db.VarChar
+  refundReason               String?        @db.VarChar
+  refundAmount               Decimal?       @db.Decimal(10, 2)
+  refundTransactionReference String?        @db.VarChar
+  paymentMetadata            Json?          @db.Json
+  failureDetails             Json?          @db.Json
+  settlementReference        String?        @db.VarChar
+  paymentInitiatedAt         DateTime       @db.Timestamp(6)
+  paymentCompletedAt         DateTime?      @db.Timestamp(6)
+  paymentFailedAt            DateTime?      @db.Timestamp(6)
+  refundProcessedAt          DateTime?      @db.Timestamp(6)
+  settledAt                  DateTime?      @db.Timestamp(6)
+  createdAt                  DateTime       @default(now()) @db.Timestamp(6)
+  updatedAt                  DateTime       @default(now()) @updatedAt @db.Timestamp(6)
+  booking                    Booking?       @relation(fields: [bookingId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_1ead3dc5d71db0ea822706e389d")
+
+  @@map("payments")
+}
+
+/// Table created outside TypeORM (no entity, not used by the code). Kept as is.
+model PlatformFee {
+  id          String            @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  type        CommissionType
+  value       Decimal           @db.Decimal(10, 2)
+  description String?
+  enabled     Boolean           @default(false)
+  createdById String            @db.Uuid
+  updatedById String?           @db.Uuid
+  createdAt   DateTime          @default(now()) @db.Timestamptz(6)
+  updatedAt   DateTime          @default(now()) @db.Timestamptz(6)
+  companyId   String?           @db.Uuid
+  company     TransportCompany? @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  createdBy   User              @relation("PlatformFeeCreatedBy", fields: [createdById], references: [id])
+  updatedBy   User?             @relation("PlatformFeeUpdatedBy", fields: [updatedById], references: [id])
+
+  @@index([companyId, enabled])
+  @@index([enabled])
+  @@map("platform_fees")
+}
+
+/// Table created outside TypeORM (no entity, not used by the code). Kept as is.
+model PlatformSetting {
+  key         String   @id @db.VarChar
+  value       Json
+  updatedById String?  @db.Uuid
+  updatedAt   DateTime @default(now()) @db.Timestamptz(6)
+  updatedBy   User?    @relation(fields: [updatedById], references: [id])
+
+  @@map("platform_settings")
+}
+
+/// Table created outside TypeORM (no entity, not used by the code). Kept as is.
+model RatingRequest {
+  id            String           @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  code          String           @unique @db.VarChar(16)
+  tripId        String           @db.Uuid
+  companyId     String           @db.Uuid
+  bookingId     String?          @db.Uuid
+  phone         String           @db.VarChar
+  passengerName String?          @db.VarChar
+  expiresAt     DateTime         @db.Timestamptz(6)
+  ratingId      String?          @unique @db.Uuid
+  createdAt     DateTime         @default(now()) @db.Timestamptz(6)
+  booking       Booking?         @relation(fields: [bookingId], references: [id])
+  company       TransportCompany @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  rating        CompanyRating?   @relation(fields: [ratingId], references: [id])
+  trip          Trip             @relation(fields: [tripId], references: [id], onDelete: Cascade)
+
+  @@unique([tripId, phone])
+  @@index([phone, createdAt])
+  @@map("rating_requests")
+}
+
+model Refund {
+  id                  String       @id(map: "PK_5106efb01eeda7e49a78b869738") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  refundReference     String       @unique(map: "UQ_ebb1308cf93c4a07c2cf6b4c964") @db.VarChar
+  paymentId           String       @db.VarChar
+  bookingId           String       @db.Uuid
+  requestedById       String       @db.Uuid
+  reason              RefundReason
+  reasonDescription   String?
+  originalAmount      Decimal      @db.Decimal(10, 2)
+  refundAmount        Decimal      @db.Decimal(10, 2)
+  platformFeeRefunded Decimal      @default(0) @db.Decimal(10, 2)
+  status              RefundStatus @default(pending)
+  approvedBy          String?      @db.VarChar
+  gatewayRefundId     String?      @db.VarChar
+  metadata            Json?        @db.Json
+  approvedAt          DateTime?    @db.Timestamp(6)
+  processedAt         DateTime?    @db.Timestamp(6)
+  createdAt           DateTime     @default(now()) @db.Timestamp(6)
+  updatedAt           DateTime     @default(now()) @updatedAt @db.Timestamp(6)
+  requestedBy         User         @relation(fields: [requestedById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_d629c71e0de9132100a4b4b81fc")
+  booking             Booking      @relation(fields: [bookingId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_fe9b2d56085ba9f921253b663c8")
+
+  @@map("refunds")
+}
+
+model Route {
+  id                       String           @id(map: "PK_76100511cdfa1d013c859f01d8b") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  companyId                String           @db.Uuid
+  originCityId             String           @db.Uuid
+  originTerminalId         String           @db.Uuid
+  destinationCityId        String           @db.Uuid
+  destinationTerminalId    String           @db.Uuid
+  description              String?          @db.VarChar(255)
+  distance                 Int
+  price                    Decimal          @default(0) @db.Decimal(10, 2)
+  stops                    Json?            @db.Json
+  isActive                 Boolean          @default(true)
+  estimatedDurationMinutes Int              @default(0)
+  createdById              String?          @db.Uuid
+  updatedById              String?          @db.Uuid
+  createdAt                DateTime         @default(now()) @db.Timestamptz(6)
+  updatedAt                DateTime         @default(now()) @updatedAt @db.Timestamptz(6)
+  originTerminal           Terminal         @relation("RouteOriginTerminal", fields: [originTerminalId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_034259e2e09c483d4c28aba8753")
+  company                  TransportCompany @relation(fields: [companyId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_46a82fa51b26ea2c331fef3ba96")
+  updatedBy                User?            @relation("RouteUpdatedBy", fields: [updatedById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_721c4d2f0ec7ae2b5ba3921529c")
+  destinationTerminal      Terminal         @relation("RouteDestinationTerminal", fields: [destinationTerminalId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_98ff7ec0eb2a11892b256e6d833")
+  createdBy                User?            @relation("RouteCreatedBy", fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_af47350668aa83286f2489daa03")
+  destinationCity          City             @relation("RouteDestinationCity", fields: [destinationCityId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_bfc50e825a9f05056cedc389765")
+  originCity               City             @relation("RouteOriginCity", fields: [originCityId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_ce7884f211069a99a4384eee6f1")
+  trips                    Trip[]
+
+  @@index([originTerminalId], map: "IDX_034259e2e09c483d4c28aba875")
+  @@index([originCityId, destinationCityId], map: "IDX_0e445a64b0dfc6deb0e994b61d")
+  @@index([destinationTerminalId], map: "IDX_98ff7ec0eb2a11892b256e6d83")
+  @@index([destinationCityId], map: "IDX_bfc50e825a9f05056cedc38976")
+  @@index([originCityId], map: "IDX_ce7884f211069a99a4384eee6f")
+  @@map("routes")
+}
+
+model Terminal {
+  id                String   @id(map: "PK_cd9f1bbe36836bffd5217d3fe60") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  name              String   @db.VarChar
+  address           Json?    @db.Json
+  coordinates       Json?    @db.Json
+  phone             String?  @db.VarChar
+  email             String?  @db.VarChar
+  description       String?
+  isActive          Boolean  @default(true)
+  cityId            String?  @db.Uuid
+  createdAt         DateTime @default(now()) @db.Timestamp(6)
+  updatedAt         DateTime @default(now()) @updatedAt @db.Timestamp(6)
+  originRoutes      Route[]  @relation("RouteOriginTerminal")
+  destinationRoutes Route[]  @relation("RouteDestinationTerminal")
+  city              City?    @relation(fields: [cityId], references: [id], onDelete: Cascade, map: "FK_00383460d7c8d52b12cb0a47bfc")
+  arrivingTrips     Trip[]   @relation("TripDestinationTerminal")
+  departingTrips    Trip[]   @relation("TripOriginTerminal")
+
+  @@map("terminals")
+}
+
+model TransportCompany {
+  id                      String               @id(map: "PK_9c14c4f40ca8b114e30106ae403") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  licenseNumber           String               @unique(map: "UQ_522b55447fb9b7dd07f1612172a") @db.VarChar
+  name                    String               @unique(map: "UQ_97f96904a43ef2868a791a3cf5a") @db.VarChar
+  tradeName               String?              @db.VarChar
+  description             String?
+  logoUrl                 String?              @db.VarChar
+  website                 String?              @db.VarChar
+  email                   String?              @db.VarChar
+  phoneNumber             String               @db.VarChar
+  alternativePhone        String?              @db.VarChar
+  region                  String               @db.VarChar
+  city                    String               @db.VarChar
+  subcity                 String?              @db.VarChar
+  woreda                  String?              @db.VarChar
+  status                  CompanyStatus        @default(PENDING)
+  rejectionReason         String?
+  commissionValue         Decimal              @default(5) @db.Decimal(10, 2)
+  commissionType          CommissionType       @default(percentage)
+  settings                Json?                @db.Json
+  notificationPreferences Json?                @db.Json
+  createdById             String?              @db.Uuid
+  updatedById             String?              @db.Uuid
+  approvedById            String?              @db.Uuid
+  createdAt               DateTime             @db.Timestamp(6)
+  approvedAt              DateTime?            @db.Timestamp(6)
+  subscriptionStartDate   DateTime?            @db.Timestamp(6)
+  subscriptionEndDate     DateTime?            @db.Timestamp(6)
+  updatedAt               DateTime             @default(now()) @updatedAt @db.Timestamp(6)
+  lastActiveAt            DateTime?            @db.Timestamp(6)
+  busModelLinks           BusModelCompany[]
+  buses                   Bus[]
+  cancellationPolicies    CancellationPolicy[]
+  documents               CompanyDocument[]
+  ratings                 CompanyRating[]
+  drivers                 Driver[]
+  platformFees            PlatformFee[]
+  ratingRequests          RatingRequest[]
+  routes                  Route[]
+  approvedBy              User?                @relation("CompanyApprovedBy", fields: [approvedById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_08f27bec14e170111fb61e0302f")
+  updatedBy               User?                @relation("CompanyUpdatedBy", fields: [updatedById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_b3b351bb494011fd4046da528ec")
+  createdBy               User?                @relation("CompanyCreatedBy", fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_bc0ea720feafa17594a8850375c")
+  trips                   Trip[]
+  users                   User[]               @relation("UserCompany")
+
+  @@map("transport_companies")
+}
+
+/// Join table created outside TypeORM (no entity, not used by the code). Kept as is.
+model TripCancellationPolicy {
+  policyId String             @db.Uuid
+  tripId   String             @db.Uuid
+  policy   CancellationPolicy @relation(fields: [policyId], references: [id], onDelete: Cascade, map: "FK_35e2197744ddd20c944dfe4776d")
+  trip     Trip               @relation(fields: [tripId], references: [id], onDelete: Cascade, map: "FK_ce3bfc614f6710eb8cc540eff51")
+
+  @@id([policyId, tripId], map: "PK_95200e025229aff85b9e892148e")
+  @@index([policyId], map: "IDX_35e2197744ddd20c944dfe4776")
+  @@index([tripId], map: "IDX_ce3bfc614f6710eb8cc540eff5")
+  @@map("trip_cancellation_policies")
+}
+
+model TripSeat {
+  id                String             @id(map: "PK_cd38b2d3168a1f4cbaeabf82adc") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  tripId            String             @db.Uuid
+  seatNumber        String             @db.VarChar
+  status            TripSeatStatus     @default(AVAILABLE)
+  bookingId         String?            @db.Uuid
+  expiresAt         DateTime?          @db.Timestamp(6)
+  createdAt         DateTime           @default(now()) @db.Timestamp(6)
+  updatedAt         DateTime           @default(now()) @updatedAt @db.Timestamp(6)
+  bookingPassengers BookingPassenger[]
+  trip              Trip               @relation(fields: [tripId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "FK_d96322c68924e81ea660a9fc69e")
+  booking           Booking?           @relation(fields: [bookingId], references: [id], onUpdate: NoAction, map: "FK_fa977a0cd428ba2d55730225eb0")
+
+  @@unique([tripId, seatNumber], map: "IDX_e0854d9988af63e16ce5263ca4")
+  @@index([tripId, status], map: "IDX_40bdf16879345235d174492af0")
+  @@index([expiresAt], map: "IDX_d8bf201a27cc7e384dc053f5f8")
+  @@map("trip_seats")
+}
+
+model Trip {
+  id                       String                   @id(map: "PK_f71c231dee9c05a9522f9e840f5") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  companyId                String                   @db.Uuid
+  routeId                  String                   @db.Uuid
+  busId                    String                   @db.Uuid
+  driverId                 String                   @db.Uuid
+  originCityId             String                   @db.Uuid
+  originTerminalId         String                   @db.Uuid
+  destinationCityId        String                   @db.Uuid
+  destinationTerminalId    String                   @db.Uuid
+  estimatedDuration        Int                      @default(0)
+  baseFare                 Decimal                  @db.Decimal(10, 2)
+  currentFare              Decimal                  @db.Decimal(10, 2)
+  totalSeats               Int                      @default(0)
+  availableSeats           Int                      @default(0)
+  bookedSeats              Int                      @default(0)
+  status                   TripStatus               @default(scheduled)
+  delayMinutes             Int?
+  delayReason              String?                  @db.VarChar
+  isDynamicPricing         Boolean                  @default(false)
+  departureTime            DateTime                 @db.Timestamp(6)
+  arrivalTime              DateTime                 @db.Timestamp(6)
+  createdAt                DateTime                 @default(now()) @db.Timestamp(6)
+  updatedAt                DateTime                 @default(now()) @updatedAt @db.Timestamp(6)
+  bookings                 Booking[]
+  ratingRequests           RatingRequest[]
+  tripCancellationPolicies TripCancellationPolicy[]
+  tripSeats                TripSeat[]
+  destinationCity          City                     @relation("TripDestinationCity", fields: [destinationCityId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_2170f3d64d7e1c0750816b62464")
+  destinationTerminal      Terminal                 @relation("TripDestinationTerminal", fields: [destinationTerminalId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_2f16a49b89f54ff9f3234a2524e")
+  company                  TransportCompany         @relation(fields: [companyId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_3394c9a34dd5b2c8a35d5e140db")
+  route                    Route                    @relation(fields: [routeId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_3fcad6442389eeb7aea5f1f25a8")
+  bus                      Bus                      @relation(fields: [busId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_5cb200e0bc5828053dd3d60cfd8")
+  originCity               City                     @relation("TripOriginCity", fields: [originCityId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_bb4d5563a6a7cba5640c10ee6ee")
+  originTerminal           Terminal                 @relation("TripOriginTerminal", fields: [originTerminalId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_eaee6e71cfe37fde5f7f31a37e9")
+  driver                   Driver                   @relation(fields: [driverId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_fc5a8911f85074a660a4304baa1")
+
+  @@map("trips")
+}
+
+model User {
+  id                  String             @id(map: "PK_a3ffb1c0c8416b9fc6f907b7433") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  firstName           String             @db.VarChar
+  lastName            String             @db.VarChar
+  email               String?            @db.VarChar
+  phone               String             @unique(map: "UQ_a000cca60bcf04454e727699490") @db.VarChar
+  password            String?            @db.VarChar
+  passwordHistory     String[]           @default([])
+  passwordSet         Boolean            @default(false)
+  fanNumber           String?            @db.VarChar
+  enabled             Boolean            @default(true)
+  lockedReason        String?
+  enable2FA           Boolean            @default(false)
+  notificationMethod  NotificationMethod @default(SMS)
+  gender              Gender?
+  realm               Realm
+  role                Role
+  profilePictureUrl   String?
+  lastLogin           DateTime?          @db.Timestamptz(6)
+  createdAt           DateTime           @default(now()) @db.Timestamptz(6)
+  updatedAt           DateTime           @default(now()) @db.Timestamptz(6)
+  createdById         String?            @db.Uuid
+  companyId           String?            @db.Uuid
+  bookings            Booking[]
+  busModels           BusModel[]         @relation("BusModelCreatedBy")
+  updatedBusModels    BusModel[]         @relation("BusModelUpdatedBy")
+  updatedBusses       Bus[]              @relation("BusUpdatedBy")
+  createdBusses       Bus[]              @relation("BusCreatedBy")
+  createdCities       City[]             @relation("CityCreatedBy")
+  updatedCities       City[]             @relation("CityUpdatedBy")
+  uploadedDocuments   CompanyDocument[]
+  driver              Driver?            @relation("DriverUser")
+  updatedDrivers      Driver[]           @relation("DriverUpdatedBy")
+  createdDrivers      Driver[]           @relation("DriverCreatedBy")
+  createdPlatformFees PlatformFee[]      @relation("PlatformFeeCreatedBy")
+  updatedPlatformFees PlatformFee[]      @relation("PlatformFeeUpdatedBy")
+  platformSettings    PlatformSetting[]
+  refundRequests      Refund[]
+  updatedRoutes       Route[]            @relation("RouteUpdatedBy")
+  createdRoutes       Route[]            @relation("RouteCreatedBy")
+  approvedCompanies   TransportCompany[] @relation("CompanyApprovedBy")
+  updatedCompanies    TransportCompany[] @relation("CompanyUpdatedBy")
+  createdCompanies    TransportCompany[] @relation("CompanyCreatedBy")
+  createdBy           User?              @relation("UserCreatedBy", fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_51d635f1d983d505fb5a2f44c52")
+  createdUsers        User[]             @relation("UserCreatedBy")
+  company             TransportCompany?  @relation("UserCompany", fields: [companyId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_6f9395c9037632a31107c8a9e58")
+
+  @@map("users")
+}
+
+enum BookingType {
+  self
+  proxy
+
+  @@map("bookings_bookingtype_enum")
+}
+
+enum BookingStatus {
+  pending
+  confirmed
+  cancelled
+  completed
+  expired
+
+  @@map("bookings_status_enum")
+}
+
+enum BusClass {
+  standard
+  vip
+  lexury
+  sleeper
+
+  @@map("bus_models_class_enum")
+}
+
+enum FuelType {
+  diesel
+  petrol
+  electric
+  hybrid
+
+  @@map("bus_models_fueltype_enum")
+}
+
+enum BusStatus {
+  active
+  maintenance
+  retired
+  inactive
+
+  @@map("buses_status_enum")
+}
+
+/// The stored values contain spaces ("Addis Ababa"), which Prisma enum member names cannot.
+/// The Prisma client returns the member NAME (Addis_Ababa), not the stored value, so code
+/// that returns or accepts regions must translate to/from the REGION values
+/// ('Addis Ababa', ...) to keep the API unchanged (city module, plan step 4a).
+enum Region {
+  Addis_Ababa            @map("Addis Ababa")
+  Dire_Dawa              @map("Dire Dawa")
+  Tigray
+  Afar
+  Amhara
+  Benishangul
+  Central_Ethiopia       @map("Central Ethiopia")
+  Gambela
+  Harari
+  Oromia
+  Sidama
+  Somali
+  South_western_Ethiopia @map("South western Ethiopia")
+
+  @@map("cities_region_enum")
+}
+
+enum PayoutStatus {
+  pending
+  processing
+  completed
+  failed
+
+  @@map("company_payouts_status_enum")
+}
+
+enum SubscriptionPlan {
+  basic
+  premium
+  enterprise
+
+  @@map("company_subscriptions_plan_enum")
+}
+
+enum SubscriptionStatus {
+  active
+  expired
+  cancelled
+  pending
+
+  @@map("company_subscriptions_status_enum")
+}
+
+enum DriverStatus {
+  ACTIVE
+  ON_LIVE
+  SUSPENDED
+  INACTIVE
+
+  @@map("drivers_status_enum")
+}
+
+enum PaymentChannel {
+  mobile_app
+  web
+  ussd
+  agent
+  terminal
+
+  @@map("payments_paymentchannel_enum")
+}
+
+enum PaymentMethod {
+  telebirr
+  bank_transfer
+  card
+  cash
+
+  @@map("payments_paymentmethod_enum")
+}
+
+enum PaymentStatus {
+  pending
+  completed
+  failed
+  refunded
+  partially_refunded
+  cancelled
+  expired
+
+  @@map("payments_status_enum")
+}
+
+enum RefundReason {
+  cancellation
+  dispute
+  duplicate_payment
+  fraud
+  technical_error
+  company_cancellation
+
+  @@map("refunds_reason_enum")
+}
+
+enum RefundStatus {
+  pending
+  approved
+  rejected
+  processed
+  failed
+
+  @@map("refunds_status_enum")
+}
+
+enum CommissionType {
+  percentage
+  fixed
+
+  @@map("transport_companies_commissiontype_enum")
+}
+
+enum CompanyStatus {
+  PENDING
+  ACTIVE
+  SUSPENDED
+  INACTIVE
+  REJECTED
+
+  @@map("transport_companies_status_enum")
+}
+
+enum TripSeatStatus {
+  AVAILABLE
+  HELD
+  BOOKED
+  BLOCKED
+
+  @@map("trip_seats_status_enum")
+}
+
+enum TripStatus {
+  scheduled
+  on_time
+  delayed
+  cancelled
+  completed
+
+  @@map("trips_status_enum")
+}
+
+enum Gender {
+  MALE
+  FEMALE
+
+  @@map("users_gender_enum")
+}
+
+enum NotificationMethod {
+  EMAIL
+  SMS
+
+  @@map("users_notificationmethod_enum")
+}
+
+enum Realm {
+  SYSTEM
+  TRANSPORT_COMPANY
+  PASSANGER
+  PROXY_BOOKER
+
+  @@map("users_realm_enum")
+}
+
+enum Role {
+  COMPANY_ADMIN
+  SUPER_ADMIN
+  TRANSPORT_COMPANY_MANAGER
+  DISPACHER
+  DRIVER
+  CONDUCTOR
+  CHECKER
+  MAKER
+  PASSANGER
+  SALES
+
+  @@map("users_role_enum")
+}

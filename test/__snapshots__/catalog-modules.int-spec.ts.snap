@@ -1,0 +1,721 @@
+// Jest Snapshot v1, https://jestjs.io/docs/snapshot-testing
+
+exports[`CancellationPolicyService create: an invalid tier fails as 502 and leaves nothing behind 1`] = `
+{
+  "error": "BadGatewayException",
+  "message": "Internal server error. Please try again.",
+  "status": 502,
+}
+`;
+
+exports[`CancellationPolicyService create: disables the company policies and returns the new one with tiers 1`] = `
+{
+  "companyId": "<company1>",
+  "createdAt": "<date>",
+  "description": "Holiday",
+  "enabled": true,
+  "id": "<uuid>",
+  "tiers": [
+    {
+      "hoursBeforeDeparture": "0.50",
+      "id": "<uuid>",
+      "policy_tier_id": "<uuid>",
+      "refundPercentage": "10.00",
+      "timeWindowLabel": "30 minutes",
+    },
+    {
+      "hoursBeforeDeparture": "48.00",
+      "id": "<uuid>",
+      "policy_tier_id": "<uuid>",
+      "refundPercentage": "90.00",
+      "timeWindowLabel": "2 days",
+    },
+  ],
+  "updatedAt": "<date>",
+}
+`;
+
+exports[`CancellationPolicyService create: disables the company policies and returns the new one with tiers 2`] = `
+[
+  {
+    "description": "Holiday",
+    "enabled": true,
+  },
+  {
+    "description": "Standard",
+    "enabled": false,
+  },
+]
+`;
+
+exports[`CancellationPolicyService findAll: every company, then one company 1`] = `
+{
+  "data": [
+    {
+      "company": {
+        "city": "Addis Ababa",
+        "commissionType": "percentage",
+        "commissionValue": "7.50",
+        "createdAt": "2026-01-02T08:30:00.000Z",
+        "id": "<company2>",
+        "licenseNumber": "LIC-2",
+        "name": "Sky Bus",
+        "phoneNumber": "0911111111",
+        "region": "Addis Ababa",
+        "settings": {
+          "maxSeats": 10,
+        },
+        "status": "ACTIVE",
+        "updatedAt": "2026-01-02T08:30:00.000Z",
+      },
+      "companyId": "<company2>",
+      "createdAt": "2026-01-06T08:30:00.000Z",
+      "enabled": true,
+      "id": "<policy2>",
+      "tiers": [
+        {
+          "hoursBeforeDeparture": "24.00",
+          "id": "<tier2a>",
+          "policy_tier_id": "<policy2>",
+          "refundPercentage": "100.00",
+          "timeWindowLabel": "1 day before",
+        },
+      ],
+      "updatedAt": "2026-01-06T08:30:00.000Z",
+    },
+    {
+      "company": {
+        "city": "Addis Ababa",
+        "commissionType": "percentage",
+        "commissionValue": "7.50",
+        "createdAt": "2026-01-01T08:30:00.000Z",
+        "id": "<company1>",
+        "licenseNumber": "LIC-1",
+        "name": "Selam Bus",
+        "phoneNumber": "0911111111",
+        "region": "Addis Ababa",
+        "settings": {
+          "maxSeats": 10,
+        },
+        "status": "ACTIVE",
+        "updatedAt": "2026-01-01T08:30:00.000Z",
+      },
+      "companyId": "<company1>",
+      "createdAt": "2026-01-05T08:30:00.000Z",
+      "description": "Standard",
+      "enabled": true,
+      "id": "<policy1>",
+      "tiers": [
+        {
+          "hoursBeforeDeparture": "1.00",
+          "id": "<tier1b>",
+          "policy_tier_id": "<policy1>",
+          "refundPercentage": "50.00",
+        },
+        {
+          "hoursBeforeDeparture": "2.50",
+          "id": "<tier1a>",
+          "policy_tier_id": "<policy1>",
+          "refundPercentage": "80.00",
+          "timeWindowLabel": "2.5 hours before",
+        },
+      ],
+      "updatedAt": "2026-01-05T08:30:00.000Z",
+    },
+  ],
+  "meta": {
+    "hasNextPage": false,
+    "hasPreviousPage": false,
+    "limit": 10,
+    "page": 1,
+    "totalItems": 2,
+    "totalPages": 1,
+  },
+}
+`;
+
+exports[`CancellationPolicyService findAll: every company, then one company 2`] = `
+{
+  "data": [
+    {
+      "company": {
+        "city": "Addis Ababa",
+        "commissionType": "percentage",
+        "commissionValue": "7.50",
+        "createdAt": "2026-01-01T08:30:00.000Z",
+        "id": "<company1>",
+        "licenseNumber": "LIC-1",
+        "name": "Selam Bus",
+        "phoneNumber": "0911111111",
+        "region": "Addis Ababa",
+        "settings": {
+          "maxSeats": 10,
+        },
+        "status": "ACTIVE",
+        "updatedAt": "2026-01-01T08:30:00.000Z",
+      },
+      "companyId": "<company1>",
+      "createdAt": "2026-01-05T08:30:00.000Z",
+      "description": "Standard",
+      "enabled": true,
+      "id": "<policy1>",
+      "tiers": [
+        {
+          "hoursBeforeDeparture": "1.00",
+          "id": "<tier1b>",
+          "policy_tier_id": "<policy1>",
+          "refundPercentage": "50.00",
+        },
+        {
+          "hoursBeforeDeparture": "2.50",
+          "id": "<tier1a>",
+          "policy_tier_id": "<policy1>",
+          "refundPercentage": "80.00",
+          "timeWindowLabel": "2.5 hours before",
+        },
+      ],
+      "updatedAt": "2026-01-05T08:30:00.000Z",
+    },
+  ],
+  "meta": {
+    "hasNextPage": false,
+    "hasPreviousPage": false,
+    "limit": 10,
+    "page": 1,
+    "totalItems": 1,
+    "totalPages": 1,
+  },
+}
+`;
+
+exports[`CancellationPolicyService getCancellationPolicyById: company scope 1`] = `
+{
+  "company": {
+    "city": "Addis Ababa",
+    "commissionType": "percentage",
+    "commissionValue": "7.50",
+    "createdAt": "2026-01-01T08:30:00.000Z",
+    "id": "<company1>",
+    "licenseNumber": "LIC-1",
+    "name": "Selam Bus",
+    "phoneNumber": "0911111111",
+    "region": "Addis Ababa",
+    "settings": {
+      "maxSeats": 10,
+    },
+    "status": "ACTIVE",
+    "updatedAt": "2026-01-01T08:30:00.000Z",
+  },
+  "companyId": "<company1>",
+  "createdAt": "2026-01-05T08:30:00.000Z",
+  "description": "Standard",
+  "enabled": true,
+  "id": "<policy1>",
+  "tiers": [
+    {
+      "hoursBeforeDeparture": "1.00",
+      "id": "<tier1b>",
+      "policy_tier_id": "<policy1>",
+      "refundPercentage": "50.00",
+    },
+    {
+      "hoursBeforeDeparture": "2.50",
+      "id": "<tier1a>",
+      "policy_tier_id": "<policy1>",
+      "refundPercentage": "80.00",
+      "timeWindowLabel": "2.5 hours before",
+    },
+  ],
+  "updatedAt": "2026-01-05T08:30:00.000Z",
+}
+`;
+
+exports[`CancellationPolicyService getCancellationPolicyById: company scope 2`] = `
+{
+  "company": {
+    "city": "Addis Ababa",
+    "commissionType": "percentage",
+    "commissionValue": "7.50",
+    "createdAt": "2026-01-01T08:30:00.000Z",
+    "id": "<company1>",
+    "licenseNumber": "LIC-1",
+    "name": "Selam Bus",
+    "phoneNumber": "0911111111",
+    "region": "Addis Ababa",
+    "settings": {
+      "maxSeats": 10,
+    },
+    "status": "ACTIVE",
+    "updatedAt": "2026-01-01T08:30:00.000Z",
+  },
+  "companyId": "<company1>",
+  "createdAt": "2026-01-05T08:30:00.000Z",
+  "description": "Standard",
+  "enabled": true,
+  "id": "<policy1>",
+  "tiers": [
+    {
+      "hoursBeforeDeparture": "1.00",
+      "id": "<tier1b>",
+      "policy_tier_id": "<policy1>",
+      "refundPercentage": "50.00",
+    },
+    {
+      "hoursBeforeDeparture": "2.50",
+      "id": "<tier1a>",
+      "policy_tier_id": "<policy1>",
+      "refundPercentage": "80.00",
+      "timeWindowLabel": "2.5 hours before",
+    },
+  ],
+  "updatedAt": "2026-01-05T08:30:00.000Z",
+}
+`;
+
+exports[`CancellationPolicyService update: creates a new enabled policy without description 1`] = `
+{
+  "companyId": "<company2>",
+  "createdAt": "<date>",
+  "enabled": true,
+  "id": "<uuid>",
+  "tiers": [
+    {
+      "hoursBeforeDeparture": "12.00",
+      "id": "<uuid>",
+      "policy_tier_id": "<uuid>",
+      "refundPercentage": "70.00",
+      "timeWindowLabel": "12 hours",
+    },
+  ],
+  "updatedAt": "<date>",
+}
+`;
+
+exports[`CityService create: region with a space, returns creator relations 1`] = `
+{
+  "cityName": "Kality",
+  "createdAt": "<date>",
+  "createdByUser": {
+    "createdAt": "2026-01-01T08:30:00.000Z",
+    "email": "ada@example.com",
+    "enable2FA": false,
+    "enabled": true,
+    "firstName": "Ada",
+    "id": "<admin>",
+    "lastName": "Admin",
+    "notificationMethod": "SMS",
+    "passwordSet": false,
+    "phone": "0911000000",
+    "realm": "SYSTEM",
+    "role": "SUPER_ADMIN",
+    "updatedAt": "2026-01-01T08:30:00.000Z",
+  },
+  "id": "<uuid>",
+  "region": "Addis Ababa",
+  "updatedAt": "<date>",
+  "updatedByUser": {
+    "createdAt": "2026-01-01T08:30:00.000Z",
+    "email": "ada@example.com",
+    "enable2FA": false,
+    "enabled": true,
+    "firstName": "Ada",
+    "id": "<admin>",
+    "lastName": "Admin",
+    "notificationMethod": "SMS",
+    "passwordSet": false,
+    "phone": "0911000000",
+    "realm": "SYSTEM",
+    "role": "SUPER_ADMIN",
+    "updatedAt": "2026-01-01T08:30:00.000Z",
+  },
+}
+`;
+
+exports[`CityService findAll: cityName ASC, page 2 of 2 1`] = `
+{
+  "data": [
+    {
+      "cityName": "Mekelle",
+      "createdAt": "2026-01-03T08:30:00.000Z",
+      "id": "<cityMekelle>",
+      "region": "Tigray",
+    },
+  ],
+  "meta": {
+    "hasNextPage": false,
+    "hasPreviousPage": true,
+    "limit": 2,
+    "page": 2,
+    "totalItems": 3,
+    "totalPages": 2,
+  },
+}
+`;
+
+exports[`CityService findAll: defaults (createdAt DESC) 1`] = `
+{
+  "data": [
+    {
+      "cityName": "Mekelle",
+      "createdAt": "2026-01-03T08:30:00.000Z",
+      "id": "<cityMekelle>",
+      "region": "Tigray",
+    },
+    {
+      "cityName": "Adama",
+      "createdAt": "2026-01-02T08:30:00.000Z",
+      "id": "<cityAdama>",
+      "region": "Oromia",
+      "updatedAt": "2026-01-02T08:30:00.000Z",
+    },
+    {
+      "cityName": "Bole",
+      "createdAt": "2026-01-01T08:30:00.000Z",
+      "id": "<cityAddis>",
+      "region": "Addis Ababa",
+      "updatedAt": "2026-01-01T08:30:00.000Z",
+    },
+  ],
+  "meta": {
+    "hasNextPage": false,
+    "hasPreviousPage": false,
+    "limit": 10,
+    "page": 1,
+    "totalItems": 3,
+    "totalPages": 1,
+  },
+}
+`;
+
+exports[`TerminalsService create: returns the saved terminal 1`] = `
+{
+  "address": {
+    "subCity": "Hawelti",
+    "woreda": "01",
+  },
+  "city": {
+    "id": "<cityMekelle>",
+  },
+  "coordinates": {
+    "lat": "13.49",
+    "lng": "39.47",
+  },
+  "createdAt": "<date>",
+  "id": "<uuid>",
+  "isActive": true,
+  "name": "Mekelle Bus Station",
+  "phone": "0914000000",
+  "updatedAt": "<date>",
+}
+`;
+
+exports[`TerminalsService findAllTerminals: defaults 1`] = `
+{
+  "data": [
+    {
+      "createdAt": "2026-01-04T08:30:00.000Z",
+      "id": "<terminalNoCity>",
+      "isActive": true,
+      "name": "Floating",
+      "updatedAt": "2026-01-04T08:30:00.000Z",
+    },
+    {
+      "city": {
+        "cityName": "Adama",
+        "createdAt": "2026-01-02T08:30:00.000Z",
+        "id": "<cityAdama>",
+        "region": "Oromia",
+        "updatedAt": "2026-01-02T08:30:00.000Z",
+      },
+      "createdAt": "2026-01-03T08:30:00.000Z",
+      "id": "<terminalAdama>",
+      "isActive": true,
+      "name": "Adama Main",
+      "updatedAt": "2026-01-03T08:30:00.000Z",
+    },
+    {
+      "city": {
+        "cityName": "Bole",
+        "createdAt": "2026-01-01T08:30:00.000Z",
+        "id": "<cityAddis>",
+        "region": "Addis Ababa",
+        "updatedAt": "2026-01-01T08:30:00.000Z",
+      },
+      "createdAt": "2026-01-02T08:30:00.000Z",
+      "id": "<terminalLamberet>",
+      "isActive": false,
+      "name": "Lamberet",
+      "updatedAt": "2026-01-02T08:30:00.000Z",
+    },
+    {
+      "address": {
+        "subCity": "Bole",
+        "woreda": "03",
+      },
+      "city": {
+        "cityName": "Bole",
+        "createdAt": "2026-01-01T08:30:00.000Z",
+        "id": "<cityAddis>",
+        "region": "Addis Ababa",
+        "updatedAt": "2026-01-01T08:30:00.000Z",
+      },
+      "coordinates": {
+        "lat": 9,
+        "lng": 38.8,
+      },
+      "createdAt": "2026-01-01T08:30:00.000Z",
+      "description": "Main",
+      "email": "bole@example.com",
+      "id": "<terminalBole>",
+      "isActive": true,
+      "name": "Bole Terminal",
+      "phone": "0911222333",
+      "updatedAt": "2026-01-01T08:30:00.000Z",
+    },
+  ],
+  "meta": {
+    "hasNextPage": false,
+    "hasPreviousPage": false,
+    "limit": 10,
+    "page": 1,
+    "totalItems": 4,
+    "totalPages": 1,
+  },
+}
+`;
+
+exports[`TerminalsService findAllTerminals: name ASC, limit 2 1`] = `
+{
+  "data": [
+    {
+      "city": {
+        "cityName": "Adama",
+        "createdAt": "2026-01-02T08:30:00.000Z",
+        "id": "<cityAdama>",
+        "region": "Oromia",
+        "updatedAt": "2026-01-02T08:30:00.000Z",
+      },
+      "createdAt": "2026-01-03T08:30:00.000Z",
+      "id": "<terminalAdama>",
+      "isActive": true,
+      "name": "Adama Main",
+      "updatedAt": "2026-01-03T08:30:00.000Z",
+    },
+    {
+      "address": {
+        "subCity": "Bole",
+        "woreda": "03",
+      },
+      "city": {
+        "cityName": "Bole",
+        "createdAt": "2026-01-01T08:30:00.000Z",
+        "id": "<cityAddis>",
+        "region": "Addis Ababa",
+        "updatedAt": "2026-01-01T08:30:00.000Z",
+      },
+      "coordinates": {
+        "lat": 9,
+        "lng": 38.8,
+      },
+      "createdAt": "2026-01-01T08:30:00.000Z",
+      "description": "Main",
+      "email": "bole@example.com",
+      "id": "<terminalBole>",
+      "isActive": true,
+      "name": "Bole Terminal",
+      "phone": "0911222333",
+      "updatedAt": "2026-01-01T08:30:00.000Z",
+    },
+  ],
+  "meta": {
+    "hasNextPage": true,
+    "hasPreviousPage": false,
+    "limit": 2,
+    "page": 1,
+    "totalItems": 4,
+    "totalPages": 2,
+  },
+}
+`;
+
+exports[`TerminalsService findAllTerminals: search is case-insensitive 1`] = `
+{
+  "data": [
+    {
+      "address": {
+        "subCity": "Bole",
+        "woreda": "03",
+      },
+      "city": {
+        "cityName": "Bole",
+        "createdAt": "2026-01-01T08:30:00.000Z",
+        "id": "<cityAddis>",
+        "region": "Addis Ababa",
+        "updatedAt": "2026-01-01T08:30:00.000Z",
+      },
+      "coordinates": {
+        "lat": 9,
+        "lng": 38.8,
+      },
+      "createdAt": "2026-01-01T08:30:00.000Z",
+      "description": "Main",
+      "email": "bole@example.com",
+      "id": "<terminalBole>",
+      "isActive": true,
+      "name": "Bole Terminal",
+      "phone": "0911222333",
+      "updatedAt": "2026-01-01T08:30:00.000Z",
+    },
+  ],
+  "meta": {
+    "hasNextPage": false,
+    "hasPreviousPage": false,
+    "limit": 10,
+    "page": 1,
+    "totalItems": 1,
+    "totalPages": 1,
+  },
+}
+`;
+
+exports[`TerminalsService getTerminalById: found and not found 1`] = `
+{
+  "address": {
+    "subCity": "Bole",
+    "woreda": "03",
+  },
+  "city": {
+    "cityName": "Bole",
+    "createdAt": "2026-01-01T08:30:00.000Z",
+    "id": "<cityAddis>",
+    "region": "Addis Ababa",
+    "updatedAt": "2026-01-01T08:30:00.000Z",
+  },
+  "coordinates": {
+    "lat": 9,
+    "lng": 38.8,
+  },
+  "createdAt": "2026-01-01T08:30:00.000Z",
+  "description": "Main",
+  "email": "bole@example.com",
+  "id": "<terminalBole>",
+  "isActive": true,
+  "name": "Bole Terminal",
+  "phone": "0911222333",
+  "updatedAt": "2026-01-01T08:30:00.000Z",
+}
+`;
+
+exports[`TerminalsService getTerminalsByCityId: active terminals of the city with the city 1`] = `
+[
+  {
+    "address": {
+      "subCity": "Bole",
+      "woreda": "03",
+    },
+    "city": {
+      "cityName": "Bole",
+      "createdAt": "2026-01-01T08:30:00.000Z",
+      "id": "<cityAddis>",
+      "region": "Addis Ababa",
+      "updatedAt": "2026-01-01T08:30:00.000Z",
+    },
+    "coordinates": {
+      "lat": 9,
+      "lng": 38.8,
+    },
+    "createdAt": "2026-01-01T08:30:00.000Z",
+    "description": "Main",
+    "email": "bole@example.com",
+    "id": "<terminalBole>",
+    "isActive": true,
+    "name": "Bole Terminal",
+    "phone": "0911222333",
+    "updatedAt": "2026-01-01T08:30:00.000Z",
+  },
+]
+`;
+
+exports[`TerminalsService toggleTerminalStatus: flips isActive; unknown id is 404 1`] = `
+{
+  "createdAt": "2026-01-02T08:30:00.000Z",
+  "id": "<terminalLamberet>",
+  "isActive": true,
+  "name": "Lamberet",
+  "updatedAt": "<date>",
+}
+`;
+
+exports[`TerminalsService toggleTerminalStatus: flips isActive; unknown id is 404 2`] = `
+{
+  "error": "NotFoundException",
+  "message": "Terminal with ID <uuid> not found",
+  "status": 404,
+}
+`;
+
+exports[`TerminalsService update: a same-named terminal without a city does not block the update 1`] = `
+[
+  {
+    "address": {},
+    "coordinates": {},
+    "createdAt": "2026-01-03T08:30:00.000Z",
+    "id": "<terminalAdama>",
+    "isActive": true,
+    "name": "floating",
+    "phone": "0922000000",
+    "updatedAt": "<date>",
+  },
+]
+`;
+
+exports[`TerminalsService update: name used by a terminal in another city is rejected 1`] = `
+{
+  "error": "BadRequestException",
+  "message": "Terminal name "BOLE terminal" in the city already exists",
+  "status": 400,
+}
+`;
+
+exports[`TerminalsService update: returns a list with the updated terminal (no city) 1`] = `
+[
+  {
+    "address": {},
+    "coordinates": {
+      "lat": 8.54,
+      "lng": 39.27,
+    },
+    "createdAt": "2026-01-03T08:30:00.000Z",
+    "id": "<terminalAdama>",
+    "isActive": true,
+    "name": "Adama Central",
+    "phone": "0922000000",
+    "updatedAt": "<date>",
+  },
+]
+`;
+
+exports[`TerminalsService update: returns a list with the updated terminal (no city) 2`] = `
+{
+  "address": {},
+  "city": {
+    "cityName": "Adama",
+    "createdAt": "2026-01-02T08:30:00.000Z",
+    "id": "<cityAdama>",
+    "region": "Oromia",
+    "updatedAt": "2026-01-02T08:30:00.000Z",
+  },
+  "coordinates": {
+    "lat": 8.54,
+    "lng": 39.27,
+  },
+  "createdAt": "2026-01-03T08:30:00.000Z",
+  "id": "<terminalAdama>",
+  "isActive": true,
+  "name": "Adama Central",
+  "phone": "0922000000",
+  "updatedAt": "<date>",
+}
+`;
+
+exports[`TerminalsService update: unknown id returns an empty list 1`] = `[]`;

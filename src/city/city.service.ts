@@ -1,88 +1,103 @@
 import {
-    ConflictException,
+  ConflictException,
   Injectable,
   InternalServerErrorException,
-  Query,
 } from '@nestjs/common';
-import { InjectRepository } from '@nestjs/typeorm';
 import { CreateCityDTO } from 'src/dto/create-city.dto';
 import { PaginationDto } from 'src/dto/pagination.dto';
-import { City } from 'src/entity/cities.entity';
-import { User } from 'src/entity/user.entity';
 import { PaginatedResponse } from 'src/interfaces/paginatedResponse.interface';
-import { Repository } from 'typeorm';
+import { Prisma } from 'src/generated/prisma/client';
+import { PrismaService } from 'src/prisma/prisma.service';
+import { regionToPrisma } from 'src/prisma/region';
+import {
+  CityResponse,
+  citySelect,
+  toCityResponse,
+  userPublicSelect,
+} from 'src/prisma/selects';
+import { buildPaginatedResponse, toSkipTake } from 'src/common/pagination';
+import { resolveSort } from 'src/common/sorting';
+
+const CITY_SORT_FIELDS = [
+  'id',
+  'region',
+  'cityName',
+  'createdAt',
+  'updatedAt',
+] as const;
 
 @Injectable()
 export class CityService {
-  constructor(@InjectRepository(City) private repo: Repository<City>) {}
+  constructor(private readonly prisma: PrismaService) {}
 
   async findAll(
-    @Query() options: PaginationDto,
-  ): Promise<PaginatedResponse<City>> {
-    const { page, limit, search, sortBy, sortOrder } = options;
-    const skip = (page! - 1) * limit!;
+    options: PaginationDto,
+  ): Promise<PaginatedResponse<CityResponse>> {
+    const { page = 1, limit = 10, search, sortBy, sortOrder } = options;
 
-    const queryBuilder = this.repo.createQueryBuilder('cities');
+    // TypeORM searched a non-existent `cities.name` column, so any search failed
+    // with a 500. The search now matches the city name.
+    const where: Prisma.CityWhereInput = search
+      ? { cityName: { contains: search, mode: 'insensitive' } }
+      : {};
 
-    if (search) {
-      queryBuilder.where(
-        'cities.name ILIKE :search OR cities.cityName ILIKE :search',
-        {
-          search: `%${search}%`,
-        },
-      );
-    }
+    const [rows, totalItems] = await this.prisma.$transaction([
+      this.prisma.city.findMany({
+        where,
+        select: citySelect,
+        orderBy: resolveSort(sortBy, sortOrder, CITY_SORT_FIELDS, 'createdAt'),
+        ...toSkipTake(page, limit),
+      }),
+      this.prisma.city.count({ where }),
+    ]);
 
-    const [data, totalItems] = await queryBuilder
-      .orderBy(`cities.${sortBy}`, sortOrder)
-      .skip(skip)
-      .take(limit)
-      .getManyAndCount();
-
-    const totalPages = Math.ceil(totalItems / limit!);
-    const hasNextPage = page! < totalPages;
-    const hasPreviousPage = page! > 1;
-
-    return {
-      data,
-      meta: {
-        limit: limit!,
-        totalItems,
-        totalPages,
-        hasNextPage,
-        hasPreviousPage,
-        page: page!,
-      },
-    };
+    return buildPaginatedResponse(
+      rows.map(toCityResponse),
+      totalItems,
+      page,
+      limit,
+    );
   }
 
   async create(userId: string, data: CreateCityDTO) {
-  try {
-    const city = new City();
+    try {
+      const now = new Date();
+      const city = await this.prisma.city.create({
+        data: {
+          region: regionToPrisma(data.region),
+          cityName: data.cityName,
+          createdById: userId,
+          updatedById: userId,
+          createdAt: now,
+          updatedAt: now,
+        },
+        select: {
+          ...citySelect,
+          createdByUser: { select: userPublicSelect },
+          updatedByUser: { select: userPublicSelect },
+        },
+      });
 
-    city.region = data.region;
-    city.cityName = data.cityName;
-    city.createdByUser = { id: userId } as User;
-    city.createdAt = new Date(); 
-    
-    city.updatedByUser = { id: userId } as User;
-    city.updatedAt = new Date();
+      return {
+        ...toCityResponse(city),
+        createdByUser: city.createdByUser,
+        updatedByUser: city.updatedByUser,
+      };
+    } catch (error) {
+      console.error('Error creating city:', error);
 
-    const savedCity = await this.repo.save(city);
-    
-    return await this.repo.findOne({
-      where: { id: savedCity.id },
-      relations: ['createdByUser', 'updatedByUser']
-    });
-  } catch (error) {
-    console.error('Error creating city:', error);
-    
-    // Handle duplicate key error (unique constraint)
-    if ((error as Error).message.includes('23505')) { // PostgreSQL duplicate key error code
-      throw new ConflictException('City with this region and name already exists');
+      // The TypeORM version looked for '23505' in the error message, which never
+      // contains it, so duplicates surfaced as 500. P2002 = unique constraint.
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        throw new ConflictException(
+          'City with this region and name already exists',
+        );
+      }
+
+      throw new InternalServerErrorException('Failed to create city');
     }
-    
-    throw new InternalServerErrorException('Failed to create city');
   }
-}
 }

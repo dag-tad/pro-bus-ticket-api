@@ -3,9 +3,11 @@
   "rootDir": "..",
   "roots": ["<rootDir>/test"],
   "moduleNameMapper": {
-    "^src/(.*)$": "<rootDir>/src/$1"
+    "^src/(.*)$": "<rootDir>/src/$1",
+    "^(\\.{1,2}/.*)\\.js$": "$1"
   },
   "testEnvironment": "node",
+  "globalSetup": "<rootDir>/test/support/global-setup.ts",
   "testRegex": ".int-spec.ts$",
   "testTimeout": 60000,
   "transform": {

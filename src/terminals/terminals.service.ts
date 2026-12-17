@@ -1,178 +1,199 @@
-import { BadRequestException, Body, Injectable, NotFoundException, Post } from '@nestjs/common';
-import { InjectRepository } from '@nestjs/typeorm';
-import { RequireAccess } from 'src/decorators/access.decorator';
-import { CurrentUser } from 'src/decorators/current-user.decorator';
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { CreateTerminalDTO } from 'src/dto/create-terminal.dto';
 import { PaginationDto } from 'src/dto/pagination.dto';
 import { UpdateTerminalDTO } from 'src/dto/update-terminal.dto';
-import { Terminal } from 'src/entity/terminal.entity';
-import { User } from 'src/entity/user.entity';
-import { REALM } from 'src/enums/realm.enum';
-import { ROLE } from 'src/enums/role.enum';
 import { PaginatedResponse } from 'src/interfaces/paginatedResponse.interface';
-import { ILike, Not, Repository } from 'typeorm';
+import { Prisma } from 'src/generated/prisma/client';
+import { PrismaService } from 'src/prisma/prisma.service';
+import {
+  CityResponse,
+  citySelect,
+  terminalSelect,
+  toCityResponse,
+} from 'src/prisma/selects';
+import { buildPaginatedResponse, toSkipTake } from 'src/common/pagination';
+import { resolveSort } from 'src/common/sorting';
+
+const TERMINAL_SORT_FIELDS = [
+  'id',
+  'name',
+  'phone',
+  'email',
+  'description',
+  'isActive',
+  'createdAt',
+  'updatedAt',
+] as const;
+
+const terminalWithCitySelect = {
+  ...terminalSelect,
+  city: { select: citySelect },
+} satisfies Prisma.TerminalSelect;
+
+type TerminalRow = Prisma.TerminalGetPayload<{ select: typeof terminalSelect }>;
+type TerminalWithCityRow = Prisma.TerminalGetPayload<{
+  select: typeof terminalWithCitySelect;
+}>;
+export type TerminalResponse = TerminalRow & { city?: CityResponse | null };
+
+function toTerminalResponse(row: TerminalWithCityRow): TerminalResponse {
+  return { ...row, city: row.city ? toCityResponse(row.city) : null };
+}
+
+/** JSON column value without undefined members (what JSON.stringify stored before). */
+function jsonValue(value: Record<string, unknown>): Prisma.InputJsonObject {
+  return JSON.parse(JSON.stringify(value)) as Prisma.InputJsonObject;
+}
 
 @Injectable()
 export class TerminalsService {
-  constructor(
-    @InjectRepository(Terminal) private repo: Repository<Terminal>,
-    // @InjectRepository(User) private userRepository: Repository<User>,
-  ) {}
+  constructor(private readonly prisma: PrismaService) {}
 
   async findAllTerminals(
     options: PaginationDto,
-  ): Promise<PaginatedResponse<Terminal>> {
+  ): Promise<PaginatedResponse<TerminalResponse>> {
     const { page = 1, limit = 10, search, sortBy, sortOrder } = options;
-    const skip = (page - 1) * limit;
 
-    const queryBuilder = this.repo
-      .createQueryBuilder('terminals')
-      .leftJoinAndSelect('terminals.city', 'city');
+    const where: Prisma.TerminalWhereInput = search
+      ? { name: { contains: search, mode: 'insensitive' } }
+      : {};
 
-    if (search) {
-      queryBuilder.where(
-        `terminals.name ILIKE :search OR terminals.name ILIKE :search`,
-        { search: `%${search}%` },
-      );
-    }
+    const [rows, totalItems] = await this.prisma.$transaction([
+      this.prisma.terminal.findMany({
+        where,
+        select: terminalWithCitySelect,
+        orderBy: resolveSort(
+          sortBy,
+          sortOrder,
+          TERMINAL_SORT_FIELDS,
+          'createdAt',
+        ),
+        ...toSkipTake(page, limit),
+      }),
+      this.prisma.terminal.count({ where }),
+    ]);
 
-    const [data, totalItems] = await queryBuilder
-      .orderBy(`terminals.${sortBy}`, sortOrder)
-      .skip(skip)
-      .take(limit)
-      .getManyAndCount();
-
-    const totalPages = Math.ceil(totalItems / limit!);
-    const hasNextPage = page! < totalPages;
-    const hasPreviousPage = page! > 1;
-
-    return {
-      data,
-      meta: {
-        limit: limit!,
-        totalItems,
-        totalPages,
-        hasNextPage,
-        hasPreviousPage,
-        page: page!,
-      },
-    };
+    return buildPaginatedResponse(
+      rows.map(toTerminalResponse),
+      totalItems,
+      page,
+      limit,
+    );
   }
 
-  async getTerminalsByCityId(cityId: string): Promise<Terminal[]> {
-    return await this.repo.find({
-      where: {
-        city: { id: cityId },
-        isActive: true, 
-      },
-      relations: ['city'], 
+  async getTerminalsByCityId(cityId: string): Promise<TerminalResponse[]> {
+    const rows = await this.prisma.terminal.findMany({
+      where: { cityId, isActive: true },
+      select: terminalWithCitySelect,
     });
+    return rows.map(toTerminalResponse);
   }
 
-  async getTerminalById(id: string): Promise<Terminal | null> {
-    return await this.repo.findOne({
+  async getTerminalById(id: string): Promise<TerminalResponse | null> {
+    const row = await this.prisma.terminal.findUnique({
       where: { id },
-      relations: ['city'],
+      select: terminalWithCitySelect,
     });
+    return row ? toTerminalResponse(row) : null;
   }
 
   async create(terminal: CreateTerminalDTO) {
-    // const _user = user as unknown as any;
-    // const companyId = user.companyId ? user.companyId : terminal.companyId;
-
-    const existingTerminal = this.repo.findOne({
-      where: {
-        name: ILike(terminal.name),
-        city: { id: terminal.cityId },
+    // The TypeORM version had a duplicate-name check that could never fire (it
+    // tested an un-awaited promise). Behaviour kept: no duplicate check here.
+    const created = await this.prisma.terminal.create({
+      data: {
+        name: terminal.name,
+        cityId: terminal.cityId,
+        address: jsonValue({
+          subCity: terminal.subCity,
+          woreda: terminal.woreda,
+        }),
+        coordinates: jsonValue({
+          lat: terminal.latitude,
+          lng: terminal.longitude,
+        }),
+        description: terminal.description,
+        phone: terminal.phone,
+        email: terminal.email,
+        isActive: true,
       },
+      select: terminalSelect,
     });
 
-    if (!existingTerminal) {
-      throw new BadRequestException(`Terminal name already exists`);
-    }
-
-    const newTerminal = this.repo.create({
-      name: terminal.name,
-      city: { id: terminal.cityId },
-      address: {
-        subCity: terminal.subCity,
-        woreda: terminal.woreda,
-      },
-      coordinates: {
-        lat: terminal.latitude,
-        lng: terminal.longitude,
-      },
-      description: terminal.description,
-      phone: terminal.phone,
-      email: terminal.email,
-      isActive: true,
-    } as unknown as Terminal);
-
-    return await this.repo.save(newTerminal);
+    // TypeORM returned the saved object, whose city was only `{ id }`.
+    return { ...created, city: { id: terminal.cityId } };
   }
 
   async update(id: string, terminal: UpdateTerminalDTO) {
-    const existingTerminal = this.repo.findOne({
+    // Same rule as before: the name may not be used by another terminal whose
+    // city is set and differs from the requested city (case-insensitive).
+    const duplicate = await this.prisma.terminal.findFirst({
       where: {
-        id,
+        name: { equals: terminal.name, mode: 'insensitive' },
+        id: { not: id },
+        AND: [{ cityId: { not: terminal.cityId } }, { cityId: { not: null } }],
       },
+      select: { id: true },
     });
 
-    if (!existingTerminal) {
-      throw new BadRequestException(`Terminal not found.`);
+    if (duplicate !== null) {
+      throw new BadRequestException(
+        `Terminal name "${terminal.name}" in the city already exists`,
+      );
     }
 
-    const _terminal = await this.repo.findOne({
-      where: {
-        name: ILike(terminal.name),
-        id: Not(id),
-        city: { id: Not(terminal.cityId)}
-      },
-    });
-
-    if (_terminal !== null) {
-      throw new BadRequestException(`Terminal name "${terminal.name}" in the city already exists`);
-    }
-
-    await this.repo.update(
-      { id },
-      {
+    // updateMany: an unknown id updates nothing and returns [] (as before).
+    await this.prisma.terminal.updateMany({
+      where: { id },
+      data: {
         name: terminal.name,
-        city: {id: terminal.cityId},
+        cityId: terminal.cityId,
         phone: terminal.phone,
         email: terminal.email,
         description: terminal.description,
-        address: {
-            subCity: terminal.subCity,
-            woreda: terminal.woreda
-        },
-        coordinates: {
-            lat: terminal.latitude ? Number(terminal.latitude) : undefined,
-            lng: terminal.longitude ? Number(terminal.longitude) : undefined
-        }
-    },
-    );
+        address: jsonValue({
+          subCity: terminal.subCity,
+          woreda: terminal.woreda,
+        }),
+        coordinates: jsonValue({
+          lat: terminal.latitude ? Number(terminal.latitude) : undefined,
+          lng: terminal.longitude ? Number(terminal.longitude) : undefined,
+        }),
+      },
+    });
 
-    return await this.repo.findBy({ id });
+    return await this.prisma.terminal.findMany({
+      where: { id },
+      select: terminalSelect,
+    });
   }
 
   async toggleTerminalStatus(id: string) {
-      const terminal = await this.repo.findOne({
-        where: { id },
-      });
-  
-      if (!terminal) {
-        throw new NotFoundException(`Terminal with ID ${id} not found`);
-      }
-  
-      const result = await this.repo.update(id, {
-        isActive: !terminal.isActive,
-      });
-  
-      if (result.affected === 0) {
-        throw new NotFoundException(`Update failed. Please try again.`);
-      }
-  
-      return await this.repo.findOne({ where: { id } });
+    const terminal = await this.prisma.terminal.findUnique({
+      where: { id },
+      select: { isActive: true },
+    });
+
+    if (!terminal) {
+      throw new NotFoundException(`Terminal with ID ${id} not found`);
     }
+
+    const result = await this.prisma.terminal.updateMany({
+      where: { id },
+      data: { isActive: !terminal.isActive },
+    });
+
+    if (result.count === 0) {
+      throw new NotFoundException(`Update failed. Please try again.`);
+    }
+
+    return await this.prisma.terminal.findUnique({
+      where: { id },
+      select: terminalSelect,
+    });
+  }
 }

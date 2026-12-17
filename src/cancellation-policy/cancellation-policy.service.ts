@@ -1,74 +1,124 @@
 import { BadGatewayException, Injectable } from '@nestjs/common';
-import { InjectRepository } from '@nestjs/typeorm';
-import { CancellationPolicyTierDTO, CreateCancellationPolicyDTO } from 'src/dto/cancellation-policy-tier.dto';
+import {
+  CancellationPolicyTierDTO,
+  CreateCancellationPolicyDTO,
+} from 'src/dto/cancellation-policy-tier.dto';
 import { PaginationDto } from 'src/dto/pagination.dto';
-import { UpdateCancellationPolicyDTO } from 'src/dto/update-cancellation-policy.dto';
-import { CancellationPolicyTier } from 'src/entity/cancellation-policy-tiers.entity';
-import { CancellationPolicy } from 'src/entity/cancellation-policy.entity';
 import { PaginatedResponse } from 'src/interfaces/paginatedResponse.interface';
-import { DataSource, Repository } from 'typeorm';
+import { Prisma } from 'src/generated/prisma/client';
+import { PrismaService } from 'src/prisma/prisma.service';
+import { formatDecimal } from 'src/prisma/decimal';
+import {
+  TransportCompanyResponse,
+  toTransportCompanyResponse,
+} from 'src/prisma/selects';
+import { buildPaginatedResponse, toSkipTake } from 'src/common/pagination';
+import { resolveSort } from 'src/common/sorting';
+
+const POLICY_SORT_FIELDS = [
+  'id',
+  'companyId',
+  'description',
+  'enabled',
+  'createdAt',
+  'updatedAt',
+] as const;
+
+type TierRow = Prisma.CancellationPolicyTierGetPayload<object>;
+type PolicyRow = Prisma.CancellationPolicyGetPayload<object>;
+type PolicyWithRelationsRow = Prisma.CancellationPolicyGetPayload<{
+  include: { company: true; tiers: true };
+}>;
+
+export type CancellationPolicyTierResponse = Omit<
+  TierRow,
+  'hoursBeforeDeparture' | 'refundPercentage'
+> & { hoursBeforeDeparture: string; refundPercentage: string };
+
+export type CancellationPolicyResponse = PolicyRow & {
+  company?: TransportCompanyResponse;
+  tiers: CancellationPolicyTierResponse[];
+};
+
+function toTierResponse(tier: TierRow): CancellationPolicyTierResponse {
+  return {
+    ...tier,
+    hoursBeforeDeparture: formatDecimal(tier.hoursBeforeDeparture),
+    refundPercentage: formatDecimal(tier.refundPercentage),
+  };
+}
+
+function toPolicyResponse(
+  policy: PolicyWithRelationsRow,
+): CancellationPolicyResponse {
+  return {
+    ...policy,
+    company: toTransportCompanyResponse(policy.company),
+    tiers: policy.tiers.map(toTierResponse),
+  };
+}
+
+/**
+ * Only the tier fields the DTO defines. The TypeORM version spread the request
+ * object into save(), so an `id` in a tier would update (and move) an existing tier.
+ */
+function tierData(tier: CancellationPolicyTierDTO, policyId: string) {
+  return {
+    hoursBeforeDeparture: tier.hoursBeforeDeparture,
+    refundPercentage: tier.refundPercentage,
+    timeWindowLabel: tier.timeWindowLabel,
+    policy_tier_id: policyId,
+  };
+}
 
 @Injectable()
 export class CancellationPolicyService {
-  constructor(
-    @InjectRepository(CancellationPolicy)
-    private repo: Repository<CancellationPolicy>,
-    @InjectRepository(CancellationPolicyTier)
-    private tierRepo: Repository<CancellationPolicyTier>,
-    private readonly dataSource: DataSource,
-  ) {}
+  constructor(private readonly prisma: PrismaService) {}
 
   async findAllCancellationPolicies(
     options: PaginationDto,
     companyId?: string,
-  ): Promise<PaginatedResponse<CancellationPolicy>> {
-    const { page = 1, limit = 10, search, sortBy, sortOrder } = options;
-    const skip = (page - 1) * limit;
+  ): Promise<PaginatedResponse<CancellationPolicyResponse>> {
+    const { page = 1, limit = 10, sortBy, sortOrder } = options;
 
-    const queryBuilder = this.repo.createQueryBuilder('cancellation_policies');
+    const where: Prisma.CancellationPolicyWhereInput = companyId
+      ? { companyId }
+      : {};
 
-    if (companyId) {
-      queryBuilder.where('cancellation_policies.companyId = :companyId', {
-        companyId,
-      });
-    }
+    const [rows, totalItems] = await this.prisma.$transaction([
+      this.prisma.cancellationPolicy.findMany({
+        where,
+        include: { company: true, tiers: true },
+        orderBy: resolveSort(
+          sortBy,
+          sortOrder,
+          POLICY_SORT_FIELDS,
+          'createdAt',
+        ),
+        ...toSkipTake(page, limit),
+      }),
+      this.prisma.cancellationPolicy.count({ where }),
+    ]);
 
-    queryBuilder.leftJoinAndSelect('cancellation_policies.company', 'company');
-    queryBuilder.leftJoinAndSelect('cancellation_policies.tiers', 'tiers');
-
-    const [data, totalItems] = await queryBuilder
-      .orderBy(`cancellation_policies.${sortBy}`, sortOrder)
-      .skip(skip)
-      .take(limit)
-      .getManyAndCount();
-
-    const totalPages = Math.ceil(totalItems / limit!);
-    const hasNextPage = page! < totalPages;
-    const hasPreviousPage = page! > 1;
-
-    return {
-      data,
-      meta: {
-        limit: limit!,
-        totalItems,
-        totalPages,
-        hasNextPage,
-        hasPreviousPage,
-        page: page!,
-      },
-    };
+    return buildPaginatedResponse(
+      rows.map(toPolicyResponse),
+      totalItems,
+      page,
+      limit,
+    );
   }
 
-  async getCancellationPolicyById(id: string, companyId?: string): Promise<CancellationPolicy | null> {
-    const filter = {
-        id,
-        companyId
-    }
-
-    return await this.repo.findOne({
-      where: filter,
-      relations: ['company', 'tiers'],
+  async getCancellationPolicyById(
+    id: string,
+    companyId?: string | null,
+  ): Promise<CancellationPolicyResponse | null> {
+    // TypeORM ignored an undefined or null companyId (no company filter);
+    // Prisma would match `companyId IS NULL` for null, so both become undefined.
+    const row = await this.prisma.cancellationPolicy.findFirst({
+      where: { id, companyId: companyId ?? undefined },
+      include: { company: true, tiers: true },
     });
+    return row ? toPolicyResponse(row) : null;
   }
 
   async createCancellationPolicy(
@@ -76,102 +126,61 @@ export class CancellationPolicyService {
   ) {
     try {
       const { companyId, description, tiers } = data;
-
-      const policy = await this.dataSource.transaction(async (manager) => {
-        await manager.update(
-          CancellationPolicy,
-          { companyId },
-          { enabled: false },
-        );
-        const _policy = await manager.save(CancellationPolicy, {
-          companyId,
-          description,
-          enabled: true,
-        });
-
-        const savedTiers: CancellationPolicyTier[] = [];
-
-        for (let i = 0; i < tiers.length; i++) {
-          const tierData = {
-            ...tiers[i],
-            policy_tier_id: _policy.id,
-          };
-
-          const savedTier = await manager.save(
-            CancellationPolicyTier,
-            tierData,
-          );
-          savedTiers.push(savedTier);
-        }
-
-        const allTiers = await manager.find(CancellationPolicyTier, {
-          where: {
-            policy_tier_id: _policy.id,
-          },
-        });
-
-        return {
-          ..._policy,
-          tiers: allTiers,
-        };
-      });
-
-      return policy;
+      return await this.replaceCompanyPolicy(companyId, description, tiers);
     } catch (error) {
       console.log(JSON.stringify(error, null, 2));
       throw new BadGatewayException('Internal server error. Please try again.');
     }
   }
 
-  async updateCancellationPolicy(
-    data: {tiers: CancellationPolicyTierDTO[], companyId: string, id: string },
-  ) {
+  async updateCancellationPolicy(data: {
+    tiers: CancellationPolicyTierDTO[];
+    companyId: string;
+    id: string;
+  }) {
     try {
-      const { companyId, tiers, id } = data;
-
-      const policy = await this.dataSource.transaction(async (manager) => {
-        await manager.update(
-          CancellationPolicy,
-          { companyId },
-          { enabled: false },
-        );
-
-        const _policy = await manager.save(CancellationPolicy, {
-          companyId,
-          enabled: true,
-        });
-
-        const savedTiers: CancellationPolicyTier[] = [];
-
-        for (let i = 0; i < tiers.length; i++) {
-          const tierData = {
-            ...tiers[i],
-            policy_tier_id: _policy.id,
-          };
-
-          const savedTier = await manager.save(
-            CancellationPolicyTier,
-            tierData,
-          );
-
-          savedTiers.push(savedTier);
-        }
-
-        const allTiers = await manager.find(CancellationPolicyTier, {
-          where: {
-            policy_tier_id: _policy.id,
-          },
-        });
-
-        return {
-          ..._policy,
-          tiers: allTiers,
-        };
-      });
-
-      return policy;
-    } catch (error) {
+      // As before: "update" creates a new enabled policy for the company and
+      // disables the others; `id` is not used.
+      const { companyId, tiers } = data;
+      return await this.replaceCompanyPolicy(companyId, undefined, tiers);
+    } catch {
       throw new BadGatewayException('Internal server error. Please try again.');
     }
+  }
+
+  /** Disables the company's policies and creates a new enabled one, atomically. */
+  private async replaceCompanyPolicy(
+    companyId: string,
+    description: string | undefined,
+    tiers: CancellationPolicyTierDTO[],
+  ): Promise<CancellationPolicyResponse> {
+    if (!companyId) {
+      // TypeORM failed on the NOT NULL column; without this guard the
+      // updateMany below would disable every company's policies before failing.
+      throw new Error('companyId is required');
+    }
+
+    return await this.prisma.$transaction(async (tx) => {
+      await tx.cancellationPolicy.updateMany({
+        where: { companyId },
+        data: { enabled: false },
+      });
+
+      const policy = await tx.cancellationPolicy.create({
+        data: { companyId, description, enabled: true },
+      });
+
+      for (const tier of tiers) {
+        await tx.cancellationPolicyTier.create({
+          data: tierData(tier, policy.id),
+        });
+      }
+
+      const allTiers = await tx.cancellationPolicyTier.findMany({
+        where: { policy_tier_id: policy.id },
+      });
+
+      return { ...policy, tiers: allTiers.map(toTierResponse) };
+    });
   }
 }

@@ -9,7 +9,7 @@ import {
   Post,
   Query,
 } from '@nestjs/common';
-import { TerminalsService } from './terminals.service';
+import { TerminalResponse, TerminalsService } from './terminals.service';
 import { RequireAccess } from 'src/decorators/access.decorator';
 import { REALM } from 'src/enums/realm.enum';
 import { ROLE } from 'src/enums/role.enum';
@@ -19,7 +19,6 @@ import { User } from 'src/entity/user.entity';
 import { CreateTerminalDTO } from 'src/dto/create-terminal.dto';
 import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
 import { PaginationDto } from 'src/dto/pagination.dto';
-import { Terminal } from 'src/entity/terminal.entity';
 import { UpdateTerminalDTO } from 'src/dto/update-terminal.dto';
 
 @Controller('terminals')
@@ -56,7 +55,7 @@ export class TerminalsController {
   @Get('detail/:id')
   async getTerminalById(
     @Param('id', ParseUUIDPipe) id: string,
-  ): Promise<{ data: Terminal }> {
+  ): Promise<{ data: TerminalResponse }> {
     const result = await this.service.getTerminalById(id);
 
     if (!result) {
@@ -83,7 +82,7 @@ export class TerminalsController {
   @Get('city/:id')
   async getTerminalsByCityIdId(
     @Param('id', ParseUUIDPipe) id: string,
-  ): Promise<{ data: Terminal[] }> {
+  ): Promise<{ data: TerminalResponse[] }> {
     const result = await this.service.getTerminalsByCityId(id);
 
     if (!result) {
@@ -149,7 +148,7 @@ export class TerminalsController {
   @Patch('status/:id')
   async toggleTerminalStatus(
     @Param('id', ParseUUIDPipe) id: string,
-  ): Promise<{ data: Terminal }> {
+  ): Promise<{ data: TerminalResponse }> {
     const result = await this.service.toggleTerminalStatus(id);
 
     if (!result) {
