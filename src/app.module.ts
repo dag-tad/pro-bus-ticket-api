@@ -27,6 +27,7 @@ import { DriverModule } from './driver/driver.module';
 import { TripModule } from './trip/trip.module';
 import { BookingModule } from './booking/booking.module';
 import { CancellationPolicyModule } from './cancellation-policy/cancellation-policy.module';
+import { PrismaModule } from './prisma/prisma.module';
 
 @Module({
   imports: [
@@ -35,6 +36,7 @@ import { CancellationPolicyModule } from './cancellation-policy/cancellation-pol
       isGlobal: true,
       load: [configuration]
     }),
+    PrismaModule,
     AuthModule,
     UserModule,
     BusModule,
@@ -55,7 +57,10 @@ import { CancellationPolicyModule } from './cancellation-policy/cancellation-pol
           rejectUnauthorized: false
         },
         // autoLoadEntities: true,
-        synchronize: true,
+        // Schema changes go through Prisma migrations only
+        // (PRISMA_MIGRATION_PLAN.md step 1). Never re-enable: TypeORM would
+        // alter or drop what Prisma manages.
+        synchronize: false,
         // logging: true,
         entities: ['dist/**/*.entity.js']
       }),

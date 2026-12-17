@@ -1,5 +1,7 @@
 # compiled output
 /dist
+# generated Prisma client (run `npx prisma generate`)
+/src/generated/prisma
 /node_modules
 /build
 /.agents
@@ -40,6 +42,7 @@ lerna-debug.log*
 
 # dotenv environment variable files
 .env
+.env.development
 .env.development.local
 .env.test.local
 .env.production.local

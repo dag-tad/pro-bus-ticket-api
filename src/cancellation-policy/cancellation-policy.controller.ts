@@ -10,7 +10,10 @@ import {
   Query,
   UseGuards,
 } from '@nestjs/common';
-import { CancellationPolicyService } from './cancellation-policy.service';
+import {
+  CancellationPolicyResponse,
+  CancellationPolicyService,
+} from './cancellation-policy.service';
 import { ApiBody, ApiOperation, ApiParam, ApiResponse } from '@nestjs/swagger';
 import { CancellationPolicyTierDTO, CreateCancellationPolicyDTO } from 'src/dto/cancellation-policy-tier.dto';
 import { CurrentUser } from 'src/decorators/current-user.decorator';
@@ -22,7 +25,6 @@ import { AccessTokenJWTGuard } from 'src/auth/guard/access-token-jwt.guard';
 import { AccessGuard } from 'src/auth/guard/access.guard';
 import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
 import { PaginationDto } from 'src/dto/pagination.dto';
-import { CancellationPolicy } from 'src/entity/cancellation-policy.entity';
 import { UpdateCancellationPolicyDTO } from 'src/dto/update-cancellation-policy.dto';
 
 @Controller('cancellation-policy')
@@ -65,7 +67,7 @@ export class CancellationPolicyController {
   async getBusModelById(
     @CurrentUser() user: User,
     @Param('id', ParseUUIDPipe) id: string,
-  ): Promise<{ data: CancellationPolicy }> {
+  ): Promise<{ data: CancellationPolicyResponse }> {
     const companyId = user.companyId;
 
     const result = await this.service.getCancellationPolicyById(id, companyId);
