@@ -384,71 +384,7 @@ exports[`AuthService tokens and passwords refreshToken: unknown user; new tokens
 }
 `;
 
-exports[`AuthService tokens and passwords reset password: request and verify 1`] = `
-{
-  "returned": {
-    "error": "UnauthorizedException",
-    "message": "0999999999 is not registered",
-    "status": 401,
-  },
-}
-`;
-
-exports[`AuthService tokens and passwords reset password: request and verify 2`] = `
-{
-  "value": {
-    "message": "OTP sent successfully",
-  },
-}
-`;
-
-exports[`AuthService tokens and passwords reset password: request and verify 3`] = `
-{
-  "message": "Your one time password is <otp>. Use this to reset your password",
-  "sender": "1234",
-  "to": "0911000009",
-}
-`;
-
-exports[`AuthService tokens and passwords reset password: request and verify 4`] = `
-{
-  "noOtp": {
-    "returned": {
-      "error": "UnauthorizedException",
-      "message": "OTP expired",
-      "status": 401,
-    },
-  },
-  "reused": {
-    "thrown": {
-      "error": "BadRequestException",
-      "message": "You cannot reuse an old password",
-      "status": 400,
-    },
-  },
-  "success": {
-    "value": {
-      "message": "your password is successfully changed",
-    },
-  },
-  "unknown": {
-    "returned": {
-      "error": "UnauthorizedException",
-      "message": "0999999999 is not registered registered phone number",
-      "status": 401,
-    },
-  },
-  "wrongOtp": {
-    "returned": {
-      "error": "UnauthorizedException",
-      "message": "Incorrect OTP",
-      "status": 401,
-    },
-  },
-}
-`;
-
-exports[`AuthService tokens and passwords reset password: request and verify 5`] = `
+exports[`AuthService tokens and passwords reset password: request and verify (F12: same reply for every number, codes thrown not returned) 1`] = `
 {
   "companyId": "<company1>",
   "email": "rahel@selam.test",

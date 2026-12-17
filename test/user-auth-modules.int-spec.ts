@@ -64,7 +64,10 @@ class FakeRedis {
   get(key: string) {
     return Promise.resolve(this.store.get(key) ?? null);
   }
-  set(key: string, value: unknown) {
+  set(key: string, value: unknown, ...options: unknown[]) {
+    if (options.includes('NX') && this.store.has(key)) {
+      return Promise.resolve(null);
+    }
     this.store.set(key, String(value));
     return Promise.resolve('OK');
   }
@@ -76,8 +79,8 @@ class FakeRedis {
   expire() {
     return Promise.resolve(1);
   }
-  del(key: string) {
-    return Promise.resolve(this.store.delete(key) ? 1 : 0);
+  del(...keys: string[]) {
+    return Promise.resolve(keys.filter((key) => this.store.delete(key)).length);
   }
 }
 
@@ -833,47 +836,70 @@ describe('AuthService tokens and passwords', () => {
     expect(await visibleRow(ids.pwuser)).toMatchSnapshot();
   });
 
-  it('reset password: request and verify', async () => {
-    expect(
-      await settle(() => s.auth.resetPasswordRequest('0999999999')),
-    ).toMatchSnapshot();
-    expect(
-      await settle(() => s.auth.resetPasswordRequest('0911000009')),
-    ).toMatchSnapshot();
-    const [, body] = mockedAxiosPost.mock.calls[0] as [
-      string,
-      { to: string; message: string },
-    ];
-    expect({ ...body, message: maskOtp(body.message) }).toMatchSnapshot();
+  it('reset password: request and verify (F12: same reply for every number, codes thrown not returned)', async () => {
+    const reply = {
+      message:
+        'If this phone number is registered, a one-time password has been sent to it.',
+    };
+    expect(await s.auth.resetPasswordRequest('0999999999')).toEqual(reply);
+    expect(await s.auth.resetPasswordRequest('0911000009')).toEqual(reply);
+    expect(mockedSendSMS).toHaveBeenCalledTimes(1);
+    const [to, message] = mockedSendSMS.mock.calls[0] as [string, string];
+    expect({ to, message: maskOtp(message) }).toEqual({
+      to: '0911000009',
+      message:
+        'Your one time password is <otp>. Use this to reset your password',
+    });
     const otp = redis.store.get(
       `auth:reset-password-otp:user:${ids.resetuser}`,
     )!;
-    expect(body.message).toContain(otp);
+    expect(message).toContain(otp);
 
+    const invalid = {
+      error: 'UnauthorizedException',
+      status: 401,
+      message: 'The code is invalid or has expired.',
+    };
     expect({
-      unknown: await settle(() =>
+      unknown: await errorOf(() =>
         s.auth.VerifyResetPasswordRequest('New#2', '0999999999', otp),
       ),
-      noOtp: await settle(() =>
+      noOtp: await errorOf(() =>
         s.auth.VerifyResetPasswordRequest('New#2', '0911000008', otp),
       ),
-      wrongOtp: await settle(() =>
+      wrongOtp: await errorOf(() =>
         s.auth.VerifyResetPasswordRequest(
           'New#2',
           '0911000009',
           otp === '000000' ? '111111' : '000000',
         ),
       ),
-      reused: await settle(() =>
+    }).toEqual({ unknown: invalid, noOtp: invalid, wrongOtp: invalid });
+    expect(
+      await errorOf(() =>
         s.auth.VerifyResetPasswordRequest(PASSWORDS.old, '0911000009', otp),
       ),
-      success: await settle(() =>
-        s.auth.VerifyResetPasswordRequest('New#2', '0911000009', otp),
-      ),
-    }).toMatchSnapshot();
+    ).toEqual({
+      error: 'BadRequestException',
+      status: 400,
+      message: 'You cannot reuse an old password',
+    });
+    redis.store.set(`auth:refreshToken:user:${ids.resetuser}`, 'session');
+    expect(
+      await s.auth.VerifyResetPasswordRequest('New#2', '0911000009', otp),
+    ).toEqual({ message: 'your password is successfully changed' });
     const row = await userRow(ids.resetuser);
     expect(await bcrypt.compare('New#2', row.password!)).toBe(true);
     expect(await visibleRow(ids.resetuser)).toMatchSnapshot();
+    // The code worked once, and the user's other sessions ended.
+    expect(
+      await errorOf(() =>
+        s.auth.VerifyResetPasswordRequest('New#3', '0911000009', otp),
+      ),
+    ).toEqual(invalid);
+    expect(redis.store.has(`auth:refreshToken:user:${ids.resetuser}`)).toBe(
+      false,
+    );
   });
 
   it('logout removes the refresh token', async () => {
@@ -1293,5 +1319,115 @@ describe('F11: who may edit which user, and what', () => {
       expect(await edit(actor, ids.sales1)).toEqual(forbidden);
     }
     expect(await userRow(ids.sales1)).toEqual(before);
+  });
+});
+
+// ---------------------------------------------------------------- F12
+
+describe('F12: password reset cannot be brute-forced or used to probe numbers', () => {
+  const PHONE = '0911000009';
+  const otpKey = `auth:reset-password-otp:user:${ids.resetuser}`;
+  const tooMany = (message: string) => ({
+    error: 'HttpException',
+    status: 429,
+    message,
+  });
+  const invalid = {
+    error: 'UnauthorizedException',
+    status: 401,
+    message: 'The code is invalid or has expired.',
+  };
+  /** Forget every reset limit, as if time had passed (the fake has no expiry). */
+  const clearResetKeys = () => {
+    for (const key of [...redis.store.keys()]) {
+      if (key.startsWith('auth:reset-password')) redis.store.delete(key);
+    }
+  };
+  const newCode = async () => {
+    clearResetKeys();
+    await s.auth.resetPasswordRequest(PHONE);
+    return redis.store.get(otpKey)!;
+  };
+  const wrong = (otp: string) => (otp === '000000' ? '111111' : '000000');
+
+  beforeEach(clearResetKeys);
+
+  it('one request a minute and five an hour per number, registered or not', async () => {
+    for (const phone of [PHONE, '0999999998']) {
+      expect(await errorOf(() => s.auth.resetPasswordRequest(phone))).toBe(
+        'no error',
+      );
+      expect(await errorOf(() => s.auth.resetPasswordRequest(phone))).toEqual(
+        tooMany('Please wait a minute before asking for another code.'),
+      );
+      for (let i = 2; i <= 5; i++) {
+        redis.store.delete(`auth:reset-password:cooldown:phone:${phone}`);
+        expect(await errorOf(() => s.auth.resetPasswordRequest(phone))).toBe(
+          'no error',
+        );
+      }
+      redis.store.delete(`auth:reset-password:cooldown:phone:${phone}`);
+      expect(await errorOf(() => s.auth.resetPasswordRequest(phone))).toEqual(
+        tooMany('Too many password reset requests. Please try again later.'),
+      );
+    }
+    // Five codes were texted to the registered number, none to the other.
+    expect(mockedSendSMS).toHaveBeenCalledTimes(5);
+  });
+
+  it('five tries per code: then the code is gone, even the right one fails', async () => {
+    const otp = await newCode();
+    for (let i = 0; i < 5; i++) {
+      expect(
+        await errorOf(() =>
+          s.auth.VerifyResetPasswordRequest('Next#1', PHONE, wrong(otp)),
+        ),
+      ).toEqual(invalid);
+    }
+    expect(redis.store.has(otpKey)).toBe(false);
+    expect(
+      await errorOf(() =>
+        s.auth.VerifyResetPasswordRequest('Next#1', PHONE, otp),
+      ),
+    ).toEqual(invalid);
+  });
+
+  it('parallel guesses are counted before they are compared: at most five are tried', async () => {
+    const otp = await newCode();
+    const before = (await userRow(ids.resetuser)).password;
+    // 30 guesses at once, the right code last: it is never compared.
+    const guesses = [...Array.from({ length: 29 }, () => wrong(otp)), otp];
+    const results = await Promise.all(
+      guesses.map((guess) =>
+        errorOf(() =>
+          s.auth.VerifyResetPasswordRequest('Next#2', PHONE, guess),
+        ),
+      ),
+    );
+    expect(
+      results.every((r) => JSON.stringify(r) === JSON.stringify(invalid)),
+    ).toBe(true);
+    expect((await userRow(ids.resetuser)).password).toBe(before);
+    expect(redis.store.has(otpKey)).toBe(false);
+  });
+
+  it('a new code replaces the old one and gets fresh tries', async () => {
+    const first = await newCode();
+    await s.auth
+      .VerifyResetPasswordRequest('Next#3', PHONE, wrong(first))
+      .catch(() => undefined);
+    const second = await newCode();
+    if (first !== second) {
+      expect(
+        await errorOf(() =>
+          s.auth.VerifyResetPasswordRequest('Next#3', PHONE, first),
+        ),
+      ).toEqual(invalid);
+    }
+    expect(
+      await errorOf(() =>
+        s.auth.VerifyResetPasswordRequest('Next#3', PHONE, second),
+      ),
+    ).toBe('no error');
   });
 });
