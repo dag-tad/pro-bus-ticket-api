@@ -15,6 +15,7 @@ import { randomUUID } from 'crypto';
 import { ConflictException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { BookingService } from 'src/booking/booking.service';
+import { HoldExpiryScheduler } from 'src/booking/hold-expiry.scheduler';
 import { SeatInventoryService, Tx } from 'src/booking/seat-inventory.service';
 import { CreateBookingDTO } from 'src/dto/create-booking.dto';
 import { BookingStatus } from 'src/enums/booking-status.enum';
@@ -401,6 +402,32 @@ describe('trip-scoped seat inventory (integration)', () => {
     ).toBe(1);
     await expectCountersMatchRows(tripA);
     await expectCountersMatchRows(tripB);
+  });
+
+  it('I12: the scheduled job releases expired holds with nobody viewing the trip (F07)', async () => {
+    const tripA = await createTrip();
+    const tripB = await createTrip();
+    const expired = await book(tripA, ['10', '11']);
+    const live = await book(tripB, ['10']);
+    await expire(expired);
+
+    // No getTripDetail call: only the scheduler runs.
+    const released = await new HoldExpiryScheduler(service).run();
+
+    expect(released).toBeGreaterThanOrEqual(1);
+    expect((await bookingByOrder(expired)).status).toBe(BookingStatus.EXPIRED);
+    expect((await bookingByOrder(live)).status).toBe(BookingStatus.PENDING);
+    const seatsA = await seatsOf(tripA);
+    expect([seatsA['10'].status, seatsA['11'].status]).toEqual([
+      TripSeatStatus.AVAILABLE,
+      TripSeatStatus.AVAILABLE,
+    ]);
+    expect((await seatsOf(tripB))['10'].status).toBe(TripSeatStatus.HELD);
+    await expectCountersMatchRows(tripA);
+    await expectCountersMatchRows(tripB);
+
+    // A second run finds nothing left to release.
+    expect(await new HoldExpiryScheduler(service).run()).toBe(0);
   });
 
   it('I8: a failure after the seat update leaves no partial inventory', async () => {
