@@ -549,25 +549,6 @@ describe('Booking flow', () => {
 // ---------------------------------------------------------------- intended changes
 
 describe('Changes made during the Prisma port (step 4f)', () => {
-  const driverUserOf = (trip: unknown) =>
-    ((trip as Row).driver as Row).user as Row;
-
-  it('searchTrips and getTripDetail no longer return driver secrets (D7)', async () => {
-    const [found] = (await s.searchTrips({
-      departureCityId: ids.cityAddis,
-      arrivalCityId: ids.cityAdama,
-      departureDate: '2026-03-10',
-    } as never)) as unknown[];
-    const detail = await s.getTripDetail(ids.tripB);
-
-    for (const user of [driverUserOf(found), driverUserOf(detail)]) {
-      expect(user.id).toBe(ids.userDriver);
-      for (const key of SECRET_KEYS) {
-        expect(user).not.toHaveProperty(key);
-      }
-    }
-  });
-
   it('getCancellationPolicyByCompanyId without a company id returns null (was any policy)', async () => {
     expect(
       await s.getCancellationPolicyByCompanyId(undefined as unknown as string),
@@ -583,6 +564,67 @@ describe('Changes made during the Prisma port (step 4f)', () => {
         '0922000001',
       ),
     ).rejects.toThrow('not found');
+  });
+});
+
+// ---------------------------------------------------------------- F13
+
+describe('F13: public trip and policy reads show only public fields', () => {
+  const COMPANY_PUBLIC_KEYS = [
+    'alternativePhone',
+    'city',
+    'description',
+    'email',
+    'id',
+    'logoUrl',
+    'name',
+    'phoneNumber',
+    'region',
+    'tradeName',
+    'website',
+  ];
+
+  const expectPublicTrip = (trip: Row) => {
+    expect(trip).not.toHaveProperty('driver');
+    expect(trip).not.toHaveProperty('driverId');
+    expect(Object.keys(trip.company as Row).sort()).toEqual(
+      COMPANY_PUBLIC_KEYS,
+    );
+    const bus = trip.bus as Row;
+    expect(Object.keys(bus).sort()).toEqual([
+      'busNumber',
+      'id',
+      'model',
+      'seatLayout',
+      'status',
+    ]);
+    expect(bus.model).not.toHaveProperty('createdById');
+    expect(JSON.stringify(trip)).not.toMatch(
+      /password|licen[cs]e|commission|AA-1/i,
+    );
+  };
+
+  it('searchTrips and getTripDetail: no driver, the company profile, the bus without its plate', async () => {
+    const [found] = (await s.searchTrips({
+      departureCityId: ids.cityAddis,
+      arrivalCityId: ids.cityAdama,
+      departureDate: '2026-03-10',
+    } as never)) as Row[];
+    expectPublicTrip(found);
+    expectPublicTrip((await s.getTripDetail(ids.tripB)) as Row);
+  });
+
+  it('getCancellationPolicyByCompanyId: tiers and the company profile only', async () => {
+    const policy = (await s.getCancellationPolicyByCompanyId(
+      ids.company1,
+    )) as Row;
+    expect(Object.keys(policy.company as Row).sort()).toEqual(
+      COMPANY_PUBLIC_KEYS,
+    );
+    expect(JSON.stringify(policy.company)).not.toMatch(
+      /licen[cs]e|commission/i,
+    );
+    expect((policy.tiers as Row[]).length).toBeGreaterThan(0);
   });
 });
 

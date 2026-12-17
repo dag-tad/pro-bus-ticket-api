@@ -23,13 +23,13 @@ import {
 import { PrismaService } from 'src/prisma/prisma.service';
 import { formatDecimal } from 'src/prisma/decimal';
 import {
+  busPublicSelect,
   citySelect,
+  companyPublicSelect,
   terminalSelect,
   toCityResponse,
-  toTransportCompanyResponse,
-  userPublicSelect,
 } from 'src/prisma/selects';
-import { toPolicyResponse } from 'src/cancellation-policy/cancellation-policy.service';
+import { toTierResponse } from 'src/cancellation-policy/cancellation-policy.service';
 import { LockedSeat, SeatInventoryService, Tx } from './seat-inventory.service';
 import { drawTicketNumber, pickTicketNumbers } from './ticket-number';
 import { ServiceFee, bookingAmounts, seatAmounts } from './booking-amounts';
@@ -92,19 +92,25 @@ type LockedBooking = { id: string; status: BookingStatus; tripId: string };
 const dbBookingStatus = (status: BookingStatus) =>
   status as string as DbBookingStatus;
 
-/** Trip relations shown to passengers (search and trip page). */
+/**
+ * Trip relations shown to passengers (search and trip page). Audit F13: no
+ * driver, the company's public profile only, the bus without its plate.
+ */
 const tripPublicInclude = {
-  driver: { include: { user: { select: userPublicSelect } } },
-  company: true,
-  bus: { include: { model: true } },
+  company: { select: companyPublicSelect },
+  bus: { select: busPublicSelect },
   originCity: { select: citySelect },
   destinationCity: { select: citySelect },
   originTerminal: { select: terminalSelect },
   destinationTerminal: { select: terminalSelect },
 } satisfies Prisma.TripInclude;
 
+/** Trip columns kept out of public responses (F13). */
+const tripPublicOmit = { driverId: true } satisfies Prisma.TripOmit;
+
 type TripPublicRow = Prisma.TripGetPayload<{
   include: typeof tripPublicInclude;
+  omit: typeof tripPublicOmit;
 }>;
 
 function formatPublicTrip<T extends TripPublicRow>(trip: T) {
@@ -113,9 +119,7 @@ function formatPublicTrip<T extends TripPublicRow>(trip: T) {
     baseFare: formatDecimal(trip.baseFare),
     currentFare: formatDecimal(trip.currentFare),
     // A left join in TypeORM: a trip whose company row is missing showed null.
-    company: (trip.company as typeof trip.company | null)
-      ? toTransportCompanyResponse(trip.company)
-      : null,
+    company: (trip.company as typeof trip.company | null) ?? null,
     originCity: toCityResponse(trip.originCity),
     destinationCity: toCityResponse(trip.destinationCity),
   };
@@ -154,6 +158,7 @@ export class BookingService {
         departureTime: { gte: startOfDay, lte: endOfDay },
       },
       include: tripPublicInclude,
+      omit: tripPublicOmit,
       // TypeORM ordered by departureTime only (ties in no defined order).
       orderBy: [{ departureTime: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
     });
@@ -173,6 +178,7 @@ export class BookingService {
             ...tripPublicInclude,
             tripSeats: { select: { id: true, seatNumber: true, status: true } },
           },
+          omit: tripPublicOmit,
         })
       : null;
 
@@ -274,16 +280,21 @@ export class BookingService {
     };
   }
 
-  /** Any policy of the company, enabled or not (kept as it was). */
+  /**
+   * Any policy of the company, enabled or not (kept as it was). Public, so the
+   * company is its public profile only (F13).
+   */
   async getCancellationPolicyByCompanyId(id: string) {
     const policy = id
       ? await this.prisma.cancellationPolicy.findFirst({
           where: { companyId: id },
-          include: { company: true, tiers: true },
+          include: { company: { select: companyPublicSelect }, tiers: true },
         })
       : null;
 
-    return policy ? toPolicyResponse(policy) : null;
+    return policy
+      ? { ...policy, tiers: policy.tiers.map(toTierResponse) }
+      : null;
   }
 
   async createBooking(data: CreateBookingDTO) {
