@@ -4,6 +4,7 @@ import {
   IsNotEmpty,
   IsOptional,
   IsString,
+  IsUUID,
 } from 'class-validator';
 import { Gender } from 'src/enums/gender.enum';
 import { REALM } from 'src/enums/realm.enum';
@@ -34,7 +35,8 @@ export class CreateUserDTO {
   @IsOptional()
   fanNumber: string;
 
-  @IsString()
+  /** Only a super admin chooses it; a company admin's users join their company. */
+  @IsUUID()
   @IsOptional()
   companyId: string;
 
@@ -42,11 +44,9 @@ export class CreateUserDTO {
   @IsEnum(Gender)
   gender: Gender;
 
-  @IsOptional()
   @IsEnum(ROLE)
   role: ROLE;
 
-  @IsOptional()
   @IsEnum(REALM)
   realm: REALM;
 }

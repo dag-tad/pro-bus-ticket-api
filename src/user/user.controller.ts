@@ -10,6 +10,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { UserService } from './user.service';
+import type { UserActor } from './user.service';
 import { ApiOperation } from '@nestjs/swagger';
 import { RequireAccess } from 'src/decorators/access.decorator';
 import { CurrentUser } from 'src/decorators/current-user.decorator';
@@ -34,10 +35,12 @@ export class UserController {
     [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
   )
   @Post('create')
-  async createUser(@CurrentUser() user: User, @Body() data: CreateUserDTO) {
-    const companyId = user.companyId ? user.companyId : data.companyId;
-    const createdById = user.id;
-    return await this.userService.createUser({ createdById, data, companyId });
+  async createUser(
+    @CurrentUser() actor: UserActor,
+    @Body() data: CreateUserDTO,
+  ) {
+    // Who may create which user, and in which company: UserService (F10).
+    return await this.userService.createUser({ actor, data });
   }
 
   @ApiOperation({ summary: 'Create user' })
