@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { ScheduleModule } from '@nestjs/schedule';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { ConfigModule } from '@nestjs/config';
@@ -36,6 +37,8 @@ import { PlatformFeeModule } from './platform-fee/platform-fee.module';
       isGlobal: true,
       load: [configuration],
     }),
+    // Timed jobs (expired seat holds, F07).
+    ScheduleModule.forRoot(),
     PrismaModule,
     AuthModule,
     UserModule,

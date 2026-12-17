@@ -36,8 +36,11 @@ import { ServiceFee, bookingAmounts, seatAmounts } from './booking-amounts';
 /** How long to wait for StarPay to create an order before giving up. */
 const STARPAY_TIMEOUT_MS = 15_000;
 
-/** Maximum expired bookings released per call, so one page view stays fast. */
-const EXPIRY_BATCH_SIZE = 100;
+/**
+ * Maximum expired bookings released per call, so one page view stays fast; the
+ * scheduler (HoldExpiryScheduler) calls again while batches are full.
+ */
+export const EXPIRY_BATCH_SIZE = 100;
 
 /**
  * Interactive transaction limits. Prisma's defaults (2 s to get a connection,
@@ -143,8 +146,8 @@ export class BookingService {
   }
 
   async getTripDetail(id: string) {
-    // Expiry still runs on trip views (existing behaviour) until a scheduler
-    // exists (audit E6); a scheduler can call releaseExpiredHolds directly.
+    // HoldExpiryScheduler releases expired holds every minute (F07); this call
+    // also shows a hold that expired since the last run as free.
     await this.releaseExpiredHolds();
 
     const trip = id
