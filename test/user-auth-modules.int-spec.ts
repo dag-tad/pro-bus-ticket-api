@@ -573,8 +573,9 @@ describe('UserService writes', () => {
     expect(await prisma.user.count({ where: { phone: '0922000009' } })).toBe(0);
   });
 
-  it('updateateUser: updates the user named in the body', async () => {
+  it('updateateUser: updates the user named in the URL', async () => {
     const result = await s.users.updateateUser({
+      actor: superAdmin,
       id: ids.sales2,
       data: updateDto({
         id: ids.sales2,
@@ -588,56 +589,80 @@ describe('UserService writes', () => {
     expect(await visibleRow(ids.sales2)).toMatchSnapshot();
   });
 
-  it('updateateUser: the path id is only checked for existence; the body id is updated', async () => {
+  it('updateateUser: the URL names the user; a different body id is a 400 (F11, was: the body id was updated)', async () => {
     expect(
       await errorOf(() =>
         s.users.updateateUser({
+          actor: superAdmin,
+          id: ids.sales1,
+          data: updateDto({
+            id: ids.sales3,
+            firstName: 'Abenezer',
+            lastName: 'Moved',
+            phone: '0911000004',
+          }),
+        }),
+      ),
+    ).toEqual({
+      error: 'BadRequestException',
+      status: 400,
+      message: 'The user id in the request body does not match the URL.',
+    });
+    expect(
+      await errorOf(() =>
+        s.users.updateateUser({
+          actor: superAdmin,
           id: randomUUID(),
           data: updateDto({
-            id: ids.sales2,
             firstName: 'X',
             lastName: 'Y',
             phone: '0911000003',
           }),
         }),
       ),
-    ).toMatchSnapshot();
-    const result = await s.users.updateateUser({
-      id: ids.sales1,
-      data: updateDto({
-        id: ids.sales3,
-        firstName: 'Abenezer',
-        lastName: 'Moved',
-        phone: '0911000004',
-      }),
+    ).toEqual({
+      error: 'BadRequestException',
+      status: 400,
+      message: 'User not found.',
     });
-    expect(norm(result)).toMatchSnapshot();
     expect((await visibleRow(ids.sales1)).lastName).toBe('Tester');
-    expect((await visibleRow(ids.sales3)).lastName).toBe('Moved');
+    expect((await visibleRow(ids.sales3)).lastName).toBe('Tester');
   });
 
-  it('updateateUser: a password in the body is stored as given', async () => {
+  it('updateateUser: password, fanNumber and realm are not edited (F11, was: password stored as given)', async () => {
+    const before = await userRow(ids.sales3);
     await s.users.updateateUser({
+      actor: superAdmin,
       id: ids.sales3,
       data: updateDto({
-        id: ids.sales3,
         firstName: 'Abenezer',
         lastName: 'Moved',
         phone: '0911000004',
-        password: 'plain-text',
-        fanNumber: 'FAN-2',
+        ...({
+          password: 'plain-text',
+          fanNumber: 'FAN-2',
+          realm: 'SYSTEM',
+        } as Partial<UpdateUserDTO>),
       }),
     });
     const row = await userRow(ids.sales3);
-    expect({ password: row.password, fanNumber: row.fanNumber }).toEqual({
-      password: 'plain-text',
-      fanNumber: 'FAN-2',
+    expect({
+      password: row.password,
+      fanNumber: row.fanNumber,
+      realm: row.realm,
+      lastName: row.lastName,
+    }).toEqual({
+      password: before.password,
+      fanNumber: before.fanNumber,
+      realm: before.realm,
+      lastName: 'Moved',
     });
   });
 
   it('updateateUser: a phone already in use fails', async () => {
     await expect(
       s.users.updateateUser({
+        actor: superAdmin,
         id: ids.sales3,
         data: updateDto({
           id: ids.sales3,
@@ -980,6 +1005,7 @@ describe('Changes made during the Prisma port (step 4d)', () => {
     const update = (id: string, role: ROLE, phone: string) =>
       errorOf(() =>
         s.users.updateateUser({
+          actor: superAdmin,
           id,
           data: updateDto({
             id,
@@ -990,15 +1016,18 @@ describe('Changes made during the Prisma port (step 4d)', () => {
           }),
         }),
       );
+    // Since F11 a role only changes within its realm, which also keeps the rule.
     expect(await update(ids.sales1, ROLE.SUPER_ADMIN, '0911000002')).toEqual({
       error: 'BadRequestException',
       status: 400,
-      message: 'A super admin must not belong to a company.',
+      message:
+        'The role SALES cannot be changed to SUPER_ADMIN; a role can only change within its realm.',
     });
     expect(await update(ids.admin, ROLE.COMPANY_ADMIN, '0911000000')).toEqual({
       error: 'BadRequestException',
       status: 400,
-      message: 'A company admin must belong to a company.',
+      message:
+        'The role SUPER_ADMIN cannot be changed to COMPANY_ADMIN; a role can only change within its realm.',
     });
     expect((await visibleRow(ids.sales1)).role).toBe('SALES');
     expect((await visibleRow(ids.admin)).role).toBe('SUPER_ADMIN');
@@ -1167,5 +1196,102 @@ describe('F10: who may create which user', () => {
       );
     }
     expect(mockedSendSMS).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------- F11
+
+describe('F11: who may edit which user, and what', () => {
+  const edit = (
+    actor: Record<string, unknown>,
+    id: string,
+    over: Partial<UpdateUserDTO> = {},
+  ) =>
+    errorOf(async () => {
+      const row = await userRow(id);
+      return s.users.updateateUser({
+        actor: actor as typeof superAdmin,
+        id,
+        data: updateDto({
+          firstName: row.firstName,
+          lastName: 'Edited',
+          phone: row.phone,
+          ...over,
+        }),
+      });
+    });
+  const notFound = {
+    error: 'BadRequestException',
+    status: 400,
+    message: 'User not found.',
+  };
+  const forbidden = {
+    error: 'ForbiddenException',
+    status: 403,
+    message: 'You are not allowed to edit users.',
+  };
+
+  it('a company admin edits users of their own company, including their role within the company', async () => {
+    expect(await edit(companyAdmin, ids.sales2, { role: ROLE.DRIVER })).toBe(
+      'no error',
+    );
+    expect(await userRow(ids.sales2)).toMatchObject({
+      lastName: 'Edited',
+      role: 'DRIVER',
+      companyId: ids.company1,
+    });
+  });
+
+  it('a company admin cannot reach users of another company or a super admin: same answer as an unknown id', async () => {
+    const before = [await userRow(ids.sales3), await userRow(ids.admin)];
+    expect(await edit(companyAdmin, ids.sales3)).toEqual(notFound);
+    expect(
+      await edit(companyAdmin, ids.admin, { phone: '0911999999' }),
+    ).toEqual(notFound);
+    expect([await userRow(ids.sales3), await userRow(ids.admin)]).toEqual(
+      before,
+    );
+  });
+
+  it('a company admin cannot make anyone a super admin', async () => {
+    expect(
+      await edit(companyAdmin, ids.sales2, { role: ROLE.SUPER_ADMIN }),
+    ).toEqual({
+      error: 'BadRequestException',
+      status: 400,
+      message:
+        'The role DRIVER cannot be changed to SUPER_ADMIN; a role can only change within its realm.',
+    });
+    expect((await userRow(ids.sales2)).role).toBe('DRIVER');
+  });
+
+  it('a super admin edits users of any company and other super admins', async () => {
+    expect(await edit(superAdmin, ids.sales3, { role: ROLE.CONDUCTOR })).toBe(
+      'no error',
+    );
+    expect(await userRow(ids.sales3)).toMatchObject({
+      role: 'CONDUCTOR',
+      companyId: ids.company2,
+    });
+    expect(await edit(superAdmin, ids.admin)).toBe('no error');
+    expect((await userRow(ids.admin)).role).toBe('SUPER_ADMIN');
+  });
+
+  it('nobody else may edit users, including a SYSTEM-realm company admin', async () => {
+    const before = await userRow(ids.sales1);
+    for (const actor of [
+      { ...companyAdmin, realm: 'SYSTEM' },
+      { ...companyAdmin, companyId: null },
+      { ...superAdmin, realm: 'TRANSPORT_COMPANY' },
+      {
+        userId: ids.sales1,
+        role: 'SALES',
+        realm: 'TRANSPORT_COMPANY',
+        companyId: ids.company1,
+      },
+    ]) {
+      expect(await edit(actor, ids.sales1)).toEqual(forbidden);
+    }
+    expect(await userRow(ids.sales1)).toEqual(before);
   });
 });
