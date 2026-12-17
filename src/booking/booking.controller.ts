@@ -10,7 +10,7 @@ import {
 } from '@nestjs/common';
 import { BookingService } from './booking.service';
 import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
-import { ApiBody, ApiOperation, ApiResponse } from '@nestjs/swagger';
+import { ApiBody, ApiOperation, ApiQuery, ApiResponse } from '@nestjs/swagger';
 import { CreateBookingDTO } from 'src/dto/create-booking.dto';
 import { PaymentCallbackDTO } from 'src/dto/payment-callback.dto';
 
@@ -73,11 +73,23 @@ export class BookingController {
   }
 
   @Get('/detail/:bookingNumber')
+  @ApiOperation({
+    summary: 'Look up a ticket by its number and the passenger phone',
+  })
+  @ApiQuery({
+    name: 'phone',
+    required: true,
+    description:
+      'Phone number of the passenger who holds the ticket (numbers are unique per trip only)',
+  })
   async getBookingDetailByBookingNumber(
     @Param('bookingNumber') bookingNumber: string,
+    @Query('phone') phone: string,
   ): Promise<{ data: any }> {
-    const result =
-      await this.service.getBookingDetailByBookingNumber(bookingNumber);
+    const result = await this.service.getBookingDetailByBookingNumber(
+      bookingNumber,
+      phone,
+    );
 
     if (!result) {
       throw new NotFoundException(`Booking not found.`);
