@@ -7,12 +7,16 @@ import {
   IsUUID,
 } from 'class-validator';
 import { Gender } from 'src/enums/gender.enum';
-import { REALM } from 'src/enums/realm.enum';
 import { ROLE } from 'src/enums/role.enum';
 
+/**
+ * What a user edit may change (F11). Password, fanNumber, realm and company are
+ * not part of it: properties not declared here are stripped by validation.
+ */
 export class UpdateUserDTO {
+  /** Optional; when sent it must be the user in the URL. */
   @IsUUID()
-  @IsNotEmpty()
+  @IsOptional()
   id: string;
 
   @IsString()
@@ -31,14 +35,6 @@ export class UpdateUserDTO {
   @IsNotEmpty()
   phone: string;
 
-  @IsString()
-  @IsOptional()
-  password: string;
-
-  @IsString()
-  @IsOptional()
-  fanNumber: string;
-
   @IsOptional()
   @IsEnum(Gender)
   gender: Gender;
@@ -46,8 +42,4 @@ export class UpdateUserDTO {
   @IsOptional()
   @IsEnum(ROLE)
   role: ROLE;
-
-  @IsOptional()
-  @IsEnum(REALM)
-  realm: REALM;
 }

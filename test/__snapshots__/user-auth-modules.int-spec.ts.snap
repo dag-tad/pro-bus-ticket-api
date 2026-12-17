@@ -918,15 +918,7 @@ exports[`UserService writes updateUserStatus: toggles enabled; not found 2`] = `
 }
 `;
 
-exports[`UserService writes updateateUser: the path id is only checked for existence; the body id is updated 1`] = `
-{
-  "error": "BadRequestException",
-  "message": "User not found.",
-  "status": 400,
-}
-`;
-
-exports[`UserService writes updateateUser: the path id is only checked for existence; the body id is updated 2`] = `
+exports[`UserService writes updateateUser: updates the user named in the URL 1`] = `
 {
   "affected": 1,
   "generatedMaps": [],
@@ -934,15 +926,7 @@ exports[`UserService writes updateateUser: the path id is only checked for exist
 }
 `;
 
-exports[`UserService writes updateateUser: updates the user named in the body 1`] = `
-{
-  "affected": 1,
-  "generatedMaps": [],
-  "raw": [],
-}
-`;
-
-exports[`UserService writes updateateUser: updates the user named in the body 2`] = `
+exports[`UserService writes updateateUser: updates the user named in the URL 2`] = `
 {
   "companyId": "<company1>",
   "email": "bethelhem@selam.test",

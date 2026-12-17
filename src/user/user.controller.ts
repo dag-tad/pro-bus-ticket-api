@@ -49,10 +49,13 @@ export class UserController {
     [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
   )
   @Patch('edit/:id')
-  async updateUser(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: User, @Body() data: UpdateUserDTO) {
-    // const companyId = user.companyId ? user.companyId : data.companyId;
-    const updatedById = user.id;
-    return await this.userService.updateateUser({ id, data });
+  async updateUser(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() actor: UserActor,
+    @Body() data: UpdateUserDTO,
+  ) {
+    // Who may edit which user, and which fields: UserService (F11).
+    return await this.userService.updateateUser({ actor, id, data });
   }
 
   @ApiOperation({ summary: 'fetch users' })

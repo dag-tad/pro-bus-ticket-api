@@ -87,6 +87,23 @@ const COMPANY_ROLES: ReadonlySet<string> = new Set<string>([
   ROLE.SALES,
 ]);
 
+/** A super admin, in the SYSTEM realm. */
+function isSuperAdminActor(actor: UserActor): boolean {
+  return (
+    actor.role === (ROLE.SUPER_ADMIN as string) &&
+    actor.realm === (REALM.SYSTEM as string)
+  );
+}
+
+/** A company admin of a company, in the TRANSPORT_COMPANY realm. */
+function isCompanyAdminActor(actor: UserActor): boolean {
+  return (
+    actor.role === (ROLE.COMPANY_ADMIN as string) &&
+    actor.realm === (REALM.TRANSPORT_COMPANY as string) &&
+    !!actor.companyId
+  );
+}
+
 /**
  * Who may create which user (audit F10; user decision 2026-12-17). Returns the
  * company the new user belongs to (null for a super admin).
@@ -114,13 +131,8 @@ export function newUserCompanyId(
     );
   }
 
-  const actorIsSuperAdmin =
-    actor.role === (ROLE.SUPER_ADMIN as string) &&
-    actor.realm === (REALM.SYSTEM as string);
-  const actorIsCompanyAdmin =
-    actor.role === (ROLE.COMPANY_ADMIN as string) &&
-    actor.realm === (REALM.TRANSPORT_COMPANY as string) &&
-    !!actor.companyId;
+  const actorIsSuperAdmin = isSuperAdminActor(actor);
+  const actorIsCompanyAdmin = isCompanyAdminActor(actor);
   if (!actorIsSuperAdmin && !actorIsCompanyAdmin) {
     throw new ForbiddenException('You are not allowed to create users.');
   }
@@ -156,18 +168,55 @@ export function newUserCompanyId(
   return companyId;
 }
 
-/** The columns an update may change: UpdateUserDTO's fields (TypeORM spread the DTO). */
+/**
+ * Who may edit which user (audit F11; user decisions 2026-12-17): a super admin
+ * any user; a company admin the users of their own company; nobody else (403).
+ * A user out of reach gets the same "not found" as an unknown id.
+ */
+function assertCanEditUser(
+  actor: UserActor,
+  target: { companyId: string | null; role: string } | null,
+): asserts target is { companyId: string | null; role: string } {
+  const actorIsSuperAdmin = isSuperAdminActor(actor);
+  if (!actorIsSuperAdmin && !isCompanyAdminActor(actor)) {
+    throw new ForbiddenException('You are not allowed to edit users.');
+  }
+  const inReach =
+    !!target &&
+    (actorIsSuperAdmin ||
+      (target.companyId === actor.companyId &&
+        target.role !== (ROLE.SUPER_ADMIN as string)));
+  if (!inReach) {
+    throw new BadRequestException(`User not found.`);
+  }
+}
+
+/**
+ * A role changes only within its realm (F11): company roles among themselves;
+ * a super admin stays a super admin. Realm and company are never edited.
+ */
+function assertRoleChange(currentRole: string, newRole: string): void {
+  if (newRole === currentRole) return;
+  if (!COMPANY_ROLES.has(currentRole) || !COMPANY_ROLES.has(newRole)) {
+    throw new BadRequestException(
+      `The role ${currentRole} cannot be changed to ${newRole}; a role can only change within its realm.`,
+    );
+  }
+}
+
+/**
+ * The columns an edit may change (F11): name, email, phone, gender and role.
+ * Password, fanNumber, realm and company are not editable here; passwords
+ * change only through change-password and reset-password.
+ */
 function userUpdateData(data: UpdateUserDTO): Prisma.UserUncheckedUpdateInput {
   return {
     firstName: data.firstName,
     lastName: data.lastName,
     email: data.email,
     phone: data.phone,
-    password: data.password,
-    fanNumber: data.fanNumber,
     gender: data.gender as string as Gender | undefined,
     role: data.role as string as Role | undefined,
-    realm: data.realm as string as Realm | undefined,
   };
 }
 
@@ -244,36 +293,37 @@ export class UserService {
   }
 
   /**
-   * Kept as in TypeORM: `id` (from the URL) is only checked for existence and the
-   * update applies to `data.id` (from the body); a password in the body is stored
-   * as given. Both are reported in PRISMA_MIGRATION_PLAN.md (step 4d).
+   * Edits the user named in the URL (F11). The body `id`, which the edit form
+   * also sends, must name the same user.
    */
   async updateateUser({
+    actor,
     id,
     data,
   }: {
+    actor: UserActor;
     id: string;
     data: UpdateUserDTO;
   }): Promise<UpdateResultResponse> {
-    const existingUser = await this.prisma.user.findUnique({
-      where: { id },
-      select: { id: true },
-    });
-
-    if (!existingUser || !data.id) {
-      throw new BadRequestException(`User not found.`);
+    if (data.id && data.id !== id) {
+      throw new BadRequestException(
+        'The user id in the request body does not match the URL.',
+      );
     }
 
+    const target = await this.prisma.user.findUnique({
+      where: { id },
+      select: { companyId: true, role: true },
+    });
+    assertCanEditUser(actor, target);
+
     if (data.role) {
-      const target = await this.prisma.user.findUnique({
-        where: { id: data.id },
-        select: { companyId: true },
-      });
-      if (target) assertAdminCompanyRule(data.role, target.companyId);
+      assertRoleChange(target.role, data.role);
+      assertAdminCompanyRule(data.role, target.companyId);
     }
 
     const { count } = await this.prisma.user.updateMany({
-      where: { id: data.id },
+      where: { id },
       data: { ...userUpdateData(data), updatedAt: new Date() },
     });
 
