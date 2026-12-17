@@ -1,6 +1,6 @@
 /**
- * Characterization tests for the user and auth services and the user handler
- * (PRISMA_MIGRATION_PLAN.md step 4d). The snapshots were recorded with the TypeORM
+ * Characterization tests for the user and auth services
+ * (PRISMA_MIGRATION_PLAN.md step 4d; the unused UserHandler was removed in step 6). The snapshots were recorded with the TypeORM
  * implementation; the Prisma implementation must produce the same output.
  *
  *   npm run test:db:up
@@ -21,7 +21,6 @@ import { HttpException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import type Redis from 'ioredis';
 import { UserService } from 'src/user/user.service';
-import { UserHandler } from 'src/handlers/user.handler';
 import { AuthService } from 'src/auth/auth.service';
 import { PaginationDto } from 'src/dto/pagination.dto';
 import { CreateUserDTO } from 'src/dto/create-user.dto';
@@ -85,7 +84,6 @@ class FakeRedis {
 
 interface Services {
   users: UserService;
-  handler: UserHandler;
   auth: AuthService;
 }
 
@@ -100,7 +98,6 @@ const redis = new FakeRedis();
 function buildServices(client: PrismaService): Services {
   return {
     users: new UserService(client),
-    handler: new UserHandler(client),
     auth: new AuthService(client, jwt, redis as unknown as Redis),
   };
 }
@@ -654,22 +651,6 @@ describe('UserService writes', () => {
     expect(
       await errorOf(() => s.users.updateUserStatus(randomUUID(), ids.admin)),
     ).toMatchSnapshot();
-  });
-});
-
-// ---------------------------------------------------------------- user handler
-
-describe('UserHandler', () => {
-  it('create: duplicate phone; a new user without role/realm fails', async () => {
-    expect(
-      await errorOf(() =>
-        s.handler.create(newUser({ phone: '0911000002', fanNumber: 'F' })),
-      ),
-    ).toMatchSnapshot();
-    await expect(
-      s.handler.create(newUser({ phone: '0922000010', fanNumber: 'F' })),
-    ).rejects.toBeDefined();
-    expect(await prisma.user.count({ where: { phone: '0922000010' } })).toBe(0);
   });
 });
 

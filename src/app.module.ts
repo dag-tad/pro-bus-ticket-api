@@ -1,8 +1,7 @@
 import { Module } from '@nestjs/common';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
-import { ConfigModule, ConfigService } from '@nestjs/config';
-import { TypeOrmModule, TypeOrmModuleOptions } from '@nestjs/typeorm';
+import { ConfigModule } from '@nestjs/config';
 import { AuthModule } from './auth/auth.module';
 import { UserModule } from './user/user.module';
 import { RedisModule } from './redis/redis.module';
@@ -34,7 +33,7 @@ import { PrismaModule } from './prisma/prisma.module';
     ConfigModule.forRoot({
       envFilePath: `.env.${process.env.NODE_ENV || 'development'}`,
       isGlobal: true,
-      load: [configuration]
+      load: [configuration],
     }),
     PrismaModule,
     AuthModule,
@@ -47,28 +46,10 @@ import { PrismaModule } from './prisma/prisma.module';
     TerminalsModule,
     DriverModule,
     TripModule,
-    TypeOrmModule.forRootAsync({
-      imports: [ConfigModule],
-      inject: [ConfigService],
-      useFactory: (config: ConfigService): TypeOrmModuleOptions => ({
-        type: 'postgres',
-        url: config.get<string>('DB_URL'),
-        ssl: {
-          rejectUnauthorized: false
-        },
-        // autoLoadEntities: true,
-        // Schema changes go through Prisma migrations only
-        // (PRISMA_MIGRATION_PLAN.md step 1). Never re-enable: TypeORM would
-        // alter or drop what Prisma manages.
-        synchronize: false,
-        // logging: true,
-        entities: ['dist/**/*.entity.js']
-      }),
-    }),
     BookingModule,
     CancellationPolicyModule,
   ],
-  controllers: [AppController,],
+  controllers: [AppController],
   providers: [AppService],
 })
-export class AppModule { }
+export class AppModule {}

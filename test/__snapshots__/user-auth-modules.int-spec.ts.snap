@@ -467,14 +467,6 @@ exports[`AuthService tokens and passwords reset password: request and verify 5`]
 }
 `;
 
-exports[`UserHandler create: duplicate phone; a new user without role/realm fails 1`] = `
-{
-  "error": "BadRequestException",
-  "message": "",
-  "status": 400,
-}
-`;
-
 exports[`UserService reads countUsers: one company and all 1`] = `
 {
   "all": 10,

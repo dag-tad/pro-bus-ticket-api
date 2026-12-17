@@ -17,7 +17,7 @@ import {
 import { ApiBody, ApiOperation, ApiParam, ApiResponse } from '@nestjs/swagger';
 import { CancellationPolicyTierDTO, CreateCancellationPolicyDTO } from 'src/dto/cancellation-policy-tier.dto';
 import { CurrentUser } from 'src/decorators/current-user.decorator';
-import { User } from 'src/entity/user.entity';
+import type { User } from 'src/generated/prisma/client';
 import { RequireAccess } from 'src/decorators/access.decorator';
 import { REALM } from 'src/enums/realm.enum';
 import { ROLE } from 'src/enums/role.enum';

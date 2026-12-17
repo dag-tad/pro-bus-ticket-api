@@ -34,7 +34,7 @@ import { CreateBusDTO } from 'src/dto/create-bus.dto';
 import { CurrentUser } from 'src/decorators/current-user.decorator';
 import { PaginationDto } from 'src/dto/pagination.dto';
 import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
-import { User } from 'src/entity/user.entity';
+import type { User } from 'src/generated/prisma/client';
 import { DuplicateBusDTO } from 'src/dto/duplicate-bus.dto';
 import { UpdateBusDTO } from 'src/dto/update-bus.dto';
 import { UpdateBusStatusDto } from 'src/dto/update-bus-status.dto';
@@ -126,7 +126,7 @@ export class BusController {
   )
   @Get('paginate')
   async findAllBusses(@CurrentUser() user: User, @Query(new NormalizeQueryPipe()) options: PaginationDto) {
-    return await this.busService.findAllBusses(options, user.companyId);
+    return await this.busService.findAllBusses(options, user.companyId ?? undefined);
   }
 
   @ApiOperation({ summary: 'fetch bus models' })

@@ -28,7 +28,7 @@ import { CreateDriverDTO } from 'src/dto/create-driver.dto';
 import { CreateTransportCompanyDTO } from 'src/dto/create-transport-company.dto';
 import { DriverStatus } from 'src/enums/driver-status.enum';
 import { CompanyStatus } from 'src/enums/transport-company.enum';
-import { User } from 'src/entity/user.entity';
+import type { User } from 'src/generated/prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
 import {
   resetSchemaFromMigrations,

@@ -27,14 +27,7 @@
     "test:e2e": "jest --config ./test/jest-e2e.json",
     "test:db:up": "docker run -d --rm --name bticket-test-pg -e POSTGRES_USER=bticket_test -e POSTGRES_PASSWORD=bticket_test -e POSTGRES_DB=bticket_test -p 127.0.0.1:55442:5432 postgres:18",
     "test:db:down": "docker rm -f bticket-test-pg",
-    "test:integration": "jest --config ./test/jest-integration.json --runInBand",
-    "typeorm": "npm run build && npx typeorm -d dist/db/data-source.js",
-    "migration:generate": "npm run typeorm -- migration:generate",
-    "migration:run": "npm run typeorm -- migration:run",
-    "migration:revert": "npm run typeorm --migration:revert",
-    "typeorm:ts": "ts-node -r tsconfig-paths/register ./node_modules/typeorm/cli.js -d ./db/data-source.ts",
-    "migration:generate:ts": "npm run typeorm:ts -- migration:generate ./db/migrations/InitMigration",
-    "migration:run:ts": "npm run typeorm:ts -- migration:run"
+    "test:integration": "jest --config ./test/jest-integration.json --runInBand"
   },
   "dependencies": {
     "@faker-js/faker": "^10.2.0",
@@ -46,7 +39,6 @@
     "@nestjs/passport": "^11.0.5",
     "@nestjs/platform-express": "^11.1.21",
     "@nestjs/swagger": "^11.4.3",
-    "@nestjs/typeorm": "^11.0.0",
     "@prisma/adapter-pg": "7.10.1",
     "@prisma/client": "7.10.1",
     "@types/passport-http-bearer": "^1.0.42",
@@ -59,10 +51,10 @@
     "class-validator": "^0.14.3",
     "cloudinary": "^2.10.0",
     "cookie-parser": "^1.4.7",
+    "dayjs": "1.11.19",
     "dotenv": "17.2.3",
     "ioredis": "^5.9.2",
     "multer": "^2.1.1",
-    "nestjs-typeorm-paginate": "^4.1.0",
     "passport": "^0.7.0",
     "passport-http-bearer": "^1.0.1",
     "passport-jwt": "^4.0.1",
@@ -72,7 +64,6 @@
     "serverless-http": "^4.0.0",
     "speakeasy": "^2.0.0",
     "swagger-ui-express": "^5.0.1",
-    "typeorm": "^0.3.28",
     "uuid": "^13.0.0"
   },
   "devDependencies": {
