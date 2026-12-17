@@ -3,175 +3,266 @@ import {
   ConflictException,
   Injectable,
   InternalServerErrorException,
-  Query,
 } from '@nestjs/common';
-import { InjectRepository } from '@nestjs/typeorm';
 import { CreateTransportCompanyDTO } from 'src/dto/create-transport-company.dto';
-import { TransportCompany } from '../entity/transport-company.entity';
-import { DataSource, Repository } from 'typeorm';
 import * as fs from 'fs';
 import { ImageUploader } from './cloudinary.config';
 import { PaginationDto } from 'src/dto/pagination.dto';
 import { PaginatedResponse } from 'src/interfaces/paginatedResponse.interface';
 import { CompanyStatus } from 'src/enums/transport-company.enum';
-import { User } from 'src/entity/user.entity';
-import { ROLE } from 'src/enums/role.enum';
-import { REALM } from 'src/enums/realm.enum';
 import { generateOtp } from 'src/auth/auth.service';
 import * as bcrypt from 'bcrypt';
 import { sendSMS } from 'src/util/send-message';
 import { UpdateTransportCompanyDTO } from 'src/dto/update-transport-company.dto';
+import { PrismaService } from 'src/prisma/prisma.service';
+import { Prisma } from 'src/generated/prisma/client';
+import { CompanyStatus as DbCompanyStatus } from 'src/generated/prisma/enums';
+import { buildPaginatedResponse, toSkipTake } from 'src/common/pagination';
+import { resolveSort } from 'src/common/sorting';
+import {
+  TransportCompanyResponse,
+  toTransportCompanyResponse,
+  userPublicSelect,
+} from 'src/prisma/selects';
+
+const COMPANY_SORT_FIELDS = [
+  'id',
+  'licenseNumber',
+  'name',
+  'tradeName',
+  'email',
+  'phoneNumber',
+  'region',
+  'city',
+  'status',
+  'commissionValue',
+  'commissionType',
+  'createdAt',
+  'updatedAt',
+  'approvedAt',
+  'subscriptionStartDate',
+  'subscriptionEndDate',
+  'lastActiveAt',
+] as const;
+
+type PublicUser = Prisma.UserGetPayload<{ select: typeof userPublicSelect }>;
+export type TransportCompanyWithUsers = TransportCompanyResponse & {
+  users: PublicUser[];
+};
+
+/**
+ * Unique constraints a company registration can hit, by name. With the Prisma
+ * driver adapter a unique violation carries only the constraint name, not the
+ * PostgreSQL detail TypeORM returned, so the detail is rebuilt from the value sent.
+ */
+const UNIQUE_COLUMNS: Record<
+  string,
+  { column: string; value: (d: CreateTransportCompanyDTO) => string }
+> = {
+  UQ_a000cca60bcf04454e727699490: { column: 'phone', value: (d) => d.phone },
+  UQ_522b55447fb9b7dd07f1612172a: {
+    column: 'licenseNumber',
+    value: (d) => d.licenseNumber,
+  },
+  UQ_97f96904a43ef2868a791a3cf5a: { column: 'name', value: (d) => d.name },
+};
+
+function uniqueViolationDetail(
+  error: unknown,
+  data: CreateTransportCompanyDTO,
+): string | null {
+  if (
+    !(error instanceof Prisma.PrismaClientKnownRequestError) ||
+    error.code !== 'P2002'
+  ) {
+    return null;
+  }
+  const cause = (
+    error.meta?.driverAdapterError as
+      | { cause?: { constraint?: { index?: string } } }
+      | undefined
+  )?.cause;
+  const unique = UNIQUE_COLUMNS[cause?.constraint?.index ?? ''];
+  return unique
+    ? `Key (${unique.column})=(${unique.value(data)}) already exists.`
+    : 'Duplicate value: a unique field already exists.';
+}
+
+/** Company columns the update DTO may change (`logo` is the uploaded file field). */
+function companyUpdateData(data: UpdateTransportCompanyDTO) {
+  return {
+    licenseNumber: data.licenseNumber,
+    name: data.name,
+    tradeName: data.tradeName,
+    description: data.description,
+    website: data.website,
+    email: data.email,
+    phoneNumber: data.phoneNumber,
+    alternativePhone: data.alternativePhone,
+    region: data.region,
+    city: data.city,
+    subcity: data.subcity,
+    woreda: data.woreda,
+  };
+}
 
 @Injectable()
 export class TransportCompanyService {
   constructor(
     private readonly imageUploader: ImageUploader,
-    @InjectRepository(TransportCompany)
-    private repo: Repository<TransportCompany>,
-    private dataSource: DataSource,
+    private readonly prisma: PrismaService,
   ) {}
 
   async findAll(
-    @Query() options: PaginationDto,
-  ): Promise<PaginatedResponse<TransportCompany>> {
+    options: PaginationDto,
+  ): Promise<PaginatedResponse<TransportCompanyWithUsers>> {
     const { page = 1, limit = 10, search, sortBy, sortOrder } = options;
-    const skip = (page - 1) * limit;
+    const orderBy = resolveSort(
+      sortBy,
+      sortOrder,
+      COMPANY_SORT_FIELDS,
+      'createdAt',
+    );
 
-    const queryBuilder = this.repo.createQueryBuilder('transport_companies');
+    const where: Prisma.TransportCompanyWhereInput = search
+      ? {
+          OR: [
+            { name: { contains: search, mode: 'insensitive' } },
+            { tradeName: { contains: search, mode: 'insensitive' } },
+          ],
+        }
+      : {};
 
-    if (search) {
-      queryBuilder.where(
-        `transport_companies.name ILIKE :search OR transport_companies.tradeName ILIKE :search`,
-        { search: `%${search}%` },
-      );
-    }
+    const [rows, totalItems] = await this.prisma.$transaction([
+      this.prisma.transportCompany.findMany({
+        where,
+        // Users without password, passwordHistory, fanNumber (F13 / D7).
+        include: { users: { select: userPublicSelect } },
+        orderBy,
+        ...toSkipTake(page, limit),
+      }),
+      this.prisma.transportCompany.count({ where }),
+    ]);
 
-    queryBuilder.leftJoinAndSelect('transport_companies.users', 'users');
-
-    const [data, totalItems] = await queryBuilder
-      .orderBy(`transport_companies.${sortBy}`, sortOrder)
-      .skip(skip)
-      .take(limit)
-      .getManyAndCount();
-
-    const totalPages = Math.ceil(totalItems / limit!);
-    const hasNextPage = page! < totalPages;
-    const hasPreviousPage = page! > 1;
-
-    return {
-      data,
-      meta: {
-        limit: limit!,
-        totalItems,
-        totalPages,
-        hasNextPage,
-        hasPreviousPage,
-        page: page!,
-      },
-    };
+    return buildPaginatedResponse(
+      rows.map(({ users, ...company }) => ({
+        ...toTransportCompanyResponse(company),
+        users,
+      })),
+      totalItems,
+      page,
+      limit,
+    );
   }
 
+  /**
+   * Kept as before: rejections are returned (sent with status 201), not thrown.
+   */
   async create(
     id: string,
     data: CreateTransportCompanyDTO,
     file?: Express.Multer.File,
   ) {
     try {
-      const existingCompany = await this.repo.find({
-        where: [
-          {
-            licenseNumber: data.licenseNumber,
-          },
-          { name: data.name },
-        ],
+      const existingCompany = await this.prisma.transportCompany.findFirst({
+        where: {
+          OR: [{ licenseNumber: data.licenseNumber }, { name: data.name }],
+        },
+        select: { id: true },
       });
 
-      if (existingCompany.length > 0) {
+      if (existingCompany) {
         return new BadRequestException({
           description: 'name and licence number must be unique',
         });
       }
-      const uploadedImage:
-        | {
-            url: string;
-            publicId: string;
-          }
-        | undefined = file
+
+      const uploadedImage = file
         ? await this.imageUploader.uploadImage(file.path)
         : undefined;
 
       if (file) {
         await fs.promises.unlink(file.path);
       }
-      const result = await this.dataSource.transaction(async (mgr) => {
-        const _company = new TransportCompany();
-        const otp = generateOtp();
 
-        _company.licenseNumber = data.licenseNumber;
-        _company.name = data.name;
-        _company.tradeName = data.tradeName;
-        _company.description = data.description;
-        _company.logoUrl = uploadedImage ? uploadedImage.url : '';
-        _company.website = data.website;
-        _company.email = data.email;
-        _company.phoneNumber = data.phoneNumber;
-        _company.alternativePhone = data.alternativePhone;
-        _company.region = data.region;
-        _company.city = data.city;
-        _company.subcity = data.subcity;
-        _company.woreda = data.woreda;
-        _company.createdAt = new Date();
+      const otp = generateOtp();
+      const salt = await bcrypt.genSalt();
+      const hashedPassword = await bcrypt.hash(otp.toString(), salt);
+      const passwordHistory = [hashedPassword].slice(
+        0,
+        parseInt(process.env.MAX_PASSWORD_HISTORY || '7'),
+      );
 
-        const salt = await bcrypt.genSalt();
-        const hashedPassword = await bcrypt.hash(otp.toString(), salt);
+      const result = await this.prisma.$transaction(async (tx) => {
+        const company = await tx.transportCompany.create({
+          data: {
+            licenseNumber: data.licenseNumber,
+            name: data.name,
+            tradeName: data.tradeName,
+            description: data.description,
+            logoUrl: uploadedImage ? uploadedImage.url : '',
+            website: data.website,
+            email: data.email,
+            phoneNumber: data.phoneNumber,
+            alternativePhone: data.alternativePhone,
+            region: data.region,
+            city: data.city,
+            subcity: data.subcity,
+            woreda: data.woreda,
+            createdAt: new Date(),
+          },
+        });
 
-        const passwordHistory = [hashedPassword].slice(
-          0,
-          parseInt(process.env.MAX_PASSWORD_HISTORY || '7'),
-        );
+        // A company admin always belongs to its company (super admins never do).
+        // TypeORM read the company id before it was generated and saved NULL.
+        const user = await tx.user.create({
+          data: {
+            companyId: company.id,
+            firstName: data.firstName,
+            lastName: data.lastName,
+            phone: data.phone,
+            email: data.adminEmail,
+            role: 'COMPANY_ADMIN',
+            realm: 'TRANSPORT_COMPANY',
+            createdById: id,
+            createdAt: new Date(),
+            password: hashedPassword,
+            passwordHistory,
+            enabled: false,
+          },
+          // Without password, passwordHistory, fanNumber (F13 / D7).
+          select: userPublicSelect,
+        });
 
-        const _user = new User();
-        _user.companyId = _company.id;
-        _user.firstName = data.firstName;
-        _user.lastName = data.lastName;
-        _user.phone = data.phone;
-        _user.email = data.adminEmail;
-        _user.role = ROLE.COMPANY_ADMIN;
-        _user.realm = REALM.TRANSPORT_COMPANY;
-        _user.createdById = id;
-        _user.createdAt = new Date();
-        _user.password = hashedPassword;
-        _user.passwordHistory = passwordHistory;
-        _user.enabled = false;
-
-        const savedCompany = await mgr.save(_company);
-        const savedUser = await mgr.save(_user);
-
-        sendSMS(
-          _user.phone,
-          `Dear ${_user.firstName} ${_user.lastName}. Your password is ${otp.toString()}. Please login to our system and change your password before doing anything. `,
-        );
-
-        return { company: savedCompany, user: savedUser, status: 201 };
+        return {
+          company: toTransportCompanyResponse(company),
+          user,
+          status: 201,
+        };
       });
+
+      // Sent after the commit (TypeORM sent it before the transaction committed).
+      void sendSMS(
+        data.phone,
+        `Dear ${data.firstName} ${data.lastName}. Your password is ${otp.toString()}. Please login to our system and change your password before doing anything. `,
+      );
 
       return result;
     } catch (error) {
-      if (
-        (error as unknown as any).driverError &&
-        (error as unknown as any).driverError.code === '23505'
-      ) {
-        return new ConflictException(
-          (error as unknown as any).driverError.detail,
-        );
+      const detail = uniqueViolationDetail(error, data);
+      if (detail) {
+        return new ConflictException(detail);
       }
 
       return new InternalServerErrorException(error);
     }
   }
 
-  async getCompanyById(id: string): Promise<TransportCompany | null> {
-    return await this.repo.findOneBy({ id });
+  async getCompanyById(id: string): Promise<TransportCompanyResponse | null> {
+    const company = await this.prisma.transportCompany.findUnique({
+      where: { id },
+    });
+    return company && toTransportCompanyResponse(company);
   }
 
   async updateTransportCompany(
@@ -179,34 +270,23 @@ export class TransportCompanyService {
     data: UpdateTransportCompanyDTO,
     file?: Express.Multer.File,
   ): Promise<{ success: boolean; message: string }> {
-    const uploadedImage:
-      | {
-          url: string;
-          publicId: string;
-        }
-      | undefined = file
+    const uploadedImage = file
       ? await this.imageUploader.uploadImage(file.path)
       : undefined;
 
-    let affectedRows: number | undefined = 0;
     if (file) {
       await fs.promises.unlink(file.path);
-
-      const result = await this.repo.update(id, {
-        ...data,
-        logoUrl: uploadedImage!.url,
-      });
-
-      affectedRows = result.affected;
-    } else {
-      const result = await this.repo.update(id, {
-        ...data,
-      });
-
-      affectedRows = result.affected;
     }
 
-    if (affectedRows && affectedRows > 0) {
+    const result = await this.prisma.transportCompany.updateMany({
+      where: { id },
+      data: {
+        ...companyUpdateData(data),
+        ...(uploadedImage ? { logoUrl: uploadedImage.url } : {}),
+      },
+    });
+
+    if (result.count > 0) {
       return { success: true, message: "'Company updated successfully" };
     }
 
@@ -217,11 +297,12 @@ export class TransportCompanyService {
     id: string,
     status: CompanyStatus,
   ): Promise<{ success: boolean; message: string }> {
-    const result = await this.repo.update(id, {
-      status: status as CompanyStatus,
+    const result = await this.prisma.transportCompany.updateMany({
+      where: { id },
+      data: { status: status as string as DbCompanyStatus },
     });
 
-    if (result.affected && result.affected > 0) {
+    if (result.count > 0) {
       return { success: true, message: "'Company status updated successfully" };
     }
 

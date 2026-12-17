@@ -1,0 +1,848 @@
+// Jest Snapshot v1, https://jestjs.io/docs/snapshot-testing
+
+exports[`Driver reads getDriverById: detail (controller shape); not found 1`] = `
+{
+  "data": {
+    "assignedBus": {
+      "assignedAt": "2026-01-04T08:30:00.000Z",
+      "bus": {
+        "busNumber": "102",
+        "id": "<bus2>",
+        "plateNumber": "AA-2",
+      },
+      "id": "<assignActive>",
+      "isActive": true,
+    },
+    "createdAt": "2026-01-03T08:30:00.000Z",
+    "drivingLicensIssuedOn": "2026-01-20T08:30:00.000Z",
+    "drivingLicenseExpresOn": "2026-01-21T08:30:00.000Z",
+    "email": "dawit@selam.test",
+    "firstName": "Dawit",
+    "gender": "MALE",
+    "id": "<driver1>",
+    "lastName": "Tester",
+    "licenseClass": "C",
+    "licenseNumber": "L-1",
+    "phone": "0911000002",
+    "profilePictureUrl": "https://img/p.png",
+    "status": "ACTIVE",
+    "updatedAt": "2026-01-03T08:30:00.000Z",
+  },
+}
+`;
+
+exports[`Driver reads getDriverById: detail (controller shape); not found 2`] = `
+{
+  "data": {
+    "createdAt": "2026-01-05T08:30:00.000Z",
+    "drivingLicensIssuedOn": "2026-01-20T08:30:00.000Z",
+    "drivingLicenseExpresOn": "2026-01-21T08:30:00.000Z",
+    "email": "hana@selam.test",
+    "firstName": "Hana",
+    "gender": "MALE",
+    "id": "<driver3>",
+    "lastName": "Tester",
+    "licenseClass": "B",
+    "licenseNumber": "L-3",
+    "phone": "0911000006",
+    "profilePictureUrl": "https://img/p.png",
+    "status": "SUSPENDED",
+    "updatedAt": "2026-01-06T08:30:00.000Z",
+  },
+}
+`;
+
+exports[`Driver reads getDriverById: detail (controller shape); not found 3`] = `
+{
+  "error": "NotFoundException",
+  "message": "Driver with id = <uuid> not found.",
+  "status": 404,
+}
+`;
+
+exports[`Driver reads paginate: a user without a company 1`] = `
+{
+  "data": [],
+  "meta": {
+    "hasNextPage": false,
+    "hasPreviousPage": false,
+    "limit": 10,
+    "page": 1,
+    "totalItems": 0,
+    "totalPages": 0,
+  },
+}
+`;
+
+exports[`Driver reads paginate: a user without a company 2`] = `"no error"`;
+
+exports[`Driver reads paginate: company drivers with the active bus (controller shape) 1`] = `
+{
+  "data": [
+    {
+      "createdAt": "2026-01-05T08:30:00.000Z",
+      "drivingLicensIssuedOn": "2026-01-20T08:30:00.000Z",
+      "drivingLicenseExpresOn": "2026-01-21T08:30:00.000Z",
+      "email": "hana@selam.test",
+      "firstName": "Hana",
+      "id": "<driver3>",
+      "lastName": "Tester",
+      "licenseClass": "B",
+      "licenseNumber": "L-3",
+      "phone": "0911000006",
+      "status": "SUSPENDED",
+      "updatedAt": "2026-01-06T08:30:00.000Z",
+    },
+    {
+      "assignedBus": {
+        "assignedAt": "2026-01-04T08:30:00.000Z",
+        "busNumber": "102",
+        "id": "<bus2>",
+        "isActive": true,
+        "plateNumber": "AA-2",
+      },
+      "createdAt": "2026-01-03T08:30:00.000Z",
+      "drivingLicensIssuedOn": "2026-01-20T08:30:00.000Z",
+      "drivingLicenseExpresOn": "2026-01-21T08:30:00.000Z",
+      "email": "dawit@selam.test",
+      "firstName": "Dawit",
+      "id": "<driver1>",
+      "lastName": "Tester",
+      "licenseClass": "C",
+      "licenseNumber": "L-1",
+      "phone": "0911000002",
+      "status": "ACTIVE",
+      "updatedAt": "2026-01-03T08:30:00.000Z",
+    },
+  ],
+  "meta": {
+    "hasNextPage": false,
+    "hasPreviousPage": false,
+    "limit": 10,
+    "page": 1,
+    "totalItems": 2,
+    "totalPages": 1,
+  },
+}
+`;
+
+exports[`Driver reads paginate: firstName ASC, page 2 1`] = `
+{
+  "data": [
+    {
+      "createdAt": "2026-01-05T08:30:00.000Z",
+      "drivingLicensIssuedOn": "2026-01-20T08:30:00.000Z",
+      "drivingLicenseExpresOn": "2026-01-21T08:30:00.000Z",
+      "email": "hana@selam.test",
+      "firstName": "Hana",
+      "id": "<driver3>",
+      "lastName": "Tester",
+      "licenseClass": "B",
+      "licenseNumber": "L-3",
+      "phone": "0911000006",
+      "status": "SUSPENDED",
+      "updatedAt": "2026-01-06T08:30:00.000Z",
+    },
+  ],
+  "meta": {
+    "hasNextPage": false,
+    "hasPreviousPage": true,
+    "limit": 1,
+    "page": 2,
+    "totalItems": 2,
+    "totalPages": 2,
+  },
+}
+`;
+
+exports[`Driver reads paginate: licenseNumber DESC, other company 1`] = `
+{
+  "data": [
+    {
+      "createdAt": "2026-01-04T08:30:00.000Z",
+      "drivingLicensIssuedOn": "2026-01-20T08:30:00.000Z",
+      "drivingLicenseExpresOn": "2026-01-21T08:30:00.000Z",
+      "email": "gash@sky.test",
+      "firstName": "Gash",
+      "id": "<driver2>",
+      "lastName": "Tester",
+      "licenseClass": "D",
+      "licenseNumber": "L-2",
+      "phone": "0911000005",
+      "status": "ON_LIVE",
+      "updatedAt": "2026-01-04T08:30:00.000Z",
+    },
+  ],
+  "meta": {
+    "hasNextPage": false,
+    "hasPreviousPage": false,
+    "limit": 10,
+    "page": 1,
+    "totalItems": 1,
+    "totalPages": 1,
+  },
+}
+`;
+
+exports[`Driver reads paginate: search by bus plate, license number and name 1`] = `
+{
+  "ids": [
+    "<driver1>",
+  ],
+  "search": "aa-1",
+  "total": 1,
+}
+`;
+
+exports[`Driver reads paginate: search by bus plate, license number and name 2`] = `
+{
+  "ids": [
+    "<driver3>",
+  ],
+  "search": "l-3",
+  "total": 1,
+}
+`;
+
+exports[`Driver reads paginate: search by bus plate, license number and name 3`] = `
+{
+  "ids": [
+    "<driver1>",
+  ],
+  "search": "DAWIT",
+  "total": 1,
+}
+`;
+
+exports[`Driver reads paginate: search by bus plate, license number and name 4`] = `
+{
+  "ids": [],
+  "search": "nobody",
+  "total": 0,
+}
+`;
+
+exports[`Driver reads paginate: unknown sortBy falls back to createdAt 1`] = `
+[
+  "<driver1>",
+  "<driver3>",
+]
+`;
+
+exports[`Driver writes assignDriverToBus: ends the driver and bus assignments, creates a new one 1`] = `
+{
+  "assignedAt": "<date>",
+  "busId": "<bus2>",
+  "createdAt": "<date>",
+  "driverId": "<driver3>",
+  "id": "<uuid>",
+  "isActive": true,
+  "updatedAt": "<date>",
+}
+`;
+
+exports[`Driver writes assignDriverToBus: ends the driver and bus assignments, creates a new one 2`] = `
+[
+  {
+    "busId": "<bus1>",
+    "driverId": "<driver1>",
+    "isActive": false,
+    "unassignedAt": "2026-01-04T08:30:00.000Z",
+  },
+  {
+    "busId": "<bus2>",
+    "driverId": "<driver1>",
+    "isActive": false,
+    "unassignedAt": "<date>",
+  },
+  {
+    "busId": "<bus2>",
+    "driverId": "<driver3>",
+    "isActive": true,
+  },
+]
+`;
+
+exports[`Driver writes createDriver: a database error is a returned 500 1`] = `
+{
+  "message": "Drivers can not be created. Please try again letter.",
+  "name": "InternalServerErrorException",
+  "options": {},
+  "response": {
+    "error": "Internal Server Error",
+    "message": "Drivers can not be created. Please try again letter.",
+    "statusCode": 500,
+  },
+  "status": 500,
+}
+`;
+
+exports[`Driver writes createDriver: a database error is a returned 500 2`] = `
+{
+  "realm": "TRANSPORT_COMPANY",
+  "role": "SALES",
+}
+`;
+
+exports[`Driver writes createDriver: creates the driver and makes the user a company DRIVER 1`] = `
+{
+  "company": {
+    "city": "Addis Ababa",
+    "commissionType": "percentage",
+    "commissionValue": "7.50",
+    "createdAt": "2026-01-01T08:30:00.000Z",
+    "id": "<company1>",
+    "licenseNumber": "LIC-1",
+    "name": "Selam Bus",
+    "phoneNumber": "0911111111",
+    "region": "Addis Ababa",
+    "status": "ACTIVE",
+    "tradeName": "Selam",
+    "updatedAt": "2026-01-01T08:30:00.000Z",
+  },
+  "companyId": "<company1>",
+  "createdAt": "<date>",
+  "createdBy": {
+    "companyId": "<company1>",
+    "createdAt": "2026-01-01T08:30:00.000Z",
+    "email": "cora@selam.test",
+    "enable2FA": false,
+    "enabled": true,
+    "firstName": "Cora",
+    "gender": "MALE",
+    "id": "<companyAdmin>",
+    "lastName": "Tester",
+    "notificationMethod": "SMS",
+    "passwordSet": false,
+    "phone": "0911000001",
+    "profilePictureUrl": "https://img/p.png",
+    "realm": "TRANSPORT_COMPANY",
+    "role": "COMPANY_ADMIN",
+    "updatedAt": "2026-01-01T08:30:00.000Z",
+  },
+  "createdById": "<companyAdmin>",
+  "drivingLicensIssuedOn": "2026-01-20T08:30:00.000Z",
+  "drivingLicenseExpresOn": "2026-01-21T08:30:00.000Z",
+  "id": "<uuid>",
+  "licenseClass": "A",
+  "licenseNumber": "L-9",
+  "status": "ACTIVE",
+  "updatedAt": "<date>",
+  "userId": "<userNew>",
+}
+`;
+
+exports[`Driver writes createDriver: creates the driver and makes the user a company DRIVER 2`] = `
+{
+  "realm": "TRANSPORT_COMPANY",
+  "role": "DRIVER",
+}
+`;
+
+exports[`Driver writes createDriver: rejections are returned, not thrown 1`] = `
+{
+  "message": "This user is already a driver.",
+  "name": "BadRequestException",
+  "options": {},
+  "response": {
+    "error": "Bad Request",
+    "message": "This user is already a driver.",
+    "statusCode": 400,
+  },
+  "status": 400,
+}
+`;
+
+exports[`Driver writes createDriver: rejections are returned, not thrown 2`] = `
+{
+  "message": "Invalid user",
+  "name": "BadRequestException",
+  "options": {},
+  "response": {
+    "error": "Bad Request",
+    "message": "Invalid user",
+    "statusCode": 400,
+  },
+  "status": 400,
+}
+`;
+
+exports[`Driver writes createDriver: rejections are returned, not thrown 3`] = `
+{
+  "message": "The selected user is not found or not active.",
+  "name": "BadRequestException",
+  "options": {},
+  "response": {
+    "error": "Bad Request",
+    "message": "The selected user is not found or not active.",
+    "statusCode": 400,
+  },
+  "status": 400,
+}
+`;
+
+exports[`Driver writes createDriver: rejections are returned, not thrown 4`] = `
+{
+  "message": "The selected user is not found or not active.",
+  "name": "BadRequestException",
+  "options": {},
+  "response": {
+    "error": "Bad Request",
+    "message": "The selected user is not found or not active.",
+    "statusCode": 400,
+  },
+  "status": 400,
+}
+`;
+
+exports[`Driver writes createDriver: rejections are returned, not thrown 5`] = `
+{
+  "message": "The selected company is not found or not active.",
+  "name": "BadRequestException",
+  "options": {},
+  "response": {
+    "error": "Bad Request",
+    "message": "The selected company is not found or not active.",
+    "statusCode": 400,
+  },
+  "status": 400,
+}
+`;
+
+exports[`Driver writes createDriver: rejections are returned, not thrown 6`] = `
+{
+  "message": "The selected user is not found or not active.",
+  "name": "BadRequestException",
+  "options": {},
+  "response": {
+    "error": "Bad Request",
+    "message": "The selected user is not found or not active.",
+    "statusCode": 400,
+  },
+  "status": 400,
+}
+`;
+
+exports[`Driver writes updateStatus: company scope; returns the driver 1`] = `
+{
+  "companyId": "<company1>",
+  "createdAt": "2026-01-03T08:30:00.000Z",
+  "createdById": "<companyAdmin>",
+  "drivingLicensIssuedOn": "2026-01-20T08:30:00.000Z",
+  "drivingLicenseExpresOn": "2026-01-21T08:30:00.000Z",
+  "id": "<driver1>",
+  "licenseClass": "C",
+  "licenseNumber": "L-1",
+  "status": "INACTIVE",
+  "updatedAt": "<date>",
+  "userId": "<userDriver1>",
+}
+`;
+
+exports[`Driver writes updateStatus: company scope; returns the driver 2`] = `
+{
+  "message": "Driver not found.",
+  "name": "BadRequestException",
+  "options": {},
+  "response": {
+    "error": "Bad Request",
+    "message": "Driver not found.",
+    "statusCode": 400,
+  },
+  "status": 400,
+}
+`;
+
+exports[`Driver writes updateStatus: company scope; returns the driver 3`] = `
+{
+  "companyId": "<company2>",
+  "createdAt": "2026-01-04T08:30:00.000Z",
+  "createdById": "<admin>",
+  "drivingLicensIssuedOn": "2026-01-20T08:30:00.000Z",
+  "drivingLicenseExpresOn": "2026-01-21T08:30:00.000Z",
+  "id": "<driver2>",
+  "licenseClass": "D",
+  "licenseNumber": "L-2",
+  "status": "SUSPENDED",
+  "updatedAt": "<date>",
+  "userId": "<userOther>",
+}
+`;
+
+exports[`TransportCompany reads findAll: defaults, with users 1`] = `
+{
+  "data": [
+    {
+      "city": "Addis Ababa",
+      "commissionType": "percentage",
+      "commissionValue": "7.50",
+      "createdAt": "2026-01-02T08:30:00.000Z",
+      "id": "<company2>",
+      "licenseNumber": "LIC-2",
+      "name": "Sky Bus",
+      "phoneNumber": "0911111111",
+      "region": "Addis Ababa",
+      "status": "PENDING",
+      "tradeName": "Skyline",
+      "updatedAt": "2026-01-02T08:30:00.000Z",
+      "users": [
+        {
+          "companyId": "<company2>",
+          "createdAt": "2026-01-05T08:30:00.000Z",
+          "email": "gash@sky.test",
+          "enable2FA": false,
+          "enabled": true,
+          "firstName": "Gash",
+          "gender": "MALE",
+          "id": "<userOther>",
+          "lastName": "Tester",
+          "notificationMethod": "SMS",
+          "passwordSet": false,
+          "phone": "0911000005",
+          "profilePictureUrl": "https://img/p.png",
+          "realm": "TRANSPORT_COMPANY",
+          "role": "SALES",
+          "updatedAt": "2026-01-05T08:30:00.000Z",
+        },
+        {
+          "companyId": "<company2>",
+          "createdAt": "2026-01-07T08:30:00.000Z",
+          "email": "iman@sky.test",
+          "enable2FA": false,
+          "enabled": true,
+          "firstName": "Iman",
+          "gender": "MALE",
+          "id": "<userPending>",
+          "lastName": "Tester",
+          "notificationMethod": "SMS",
+          "passwordSet": false,
+          "phone": "0911000007",
+          "profilePictureUrl": "https://img/p.png",
+          "realm": "TRANSPORT_COMPANY",
+          "role": "SALES",
+          "updatedAt": "2026-01-07T08:30:00.000Z",
+        },
+      ],
+    },
+    {
+      "city": "Addis Ababa",
+      "commissionType": "percentage",
+      "commissionValue": "7.50",
+      "createdAt": "2026-01-01T08:30:00.000Z",
+      "id": "<company1>",
+      "licenseNumber": "LIC-1",
+      "name": "Selam Bus",
+      "phoneNumber": "0911111111",
+      "region": "Addis Ababa",
+      "status": "ACTIVE",
+      "tradeName": "Selam",
+      "updatedAt": "2026-01-01T08:30:00.000Z",
+      "users": [
+        {
+          "companyId": "<company1>",
+          "createdAt": "2026-01-01T08:30:00.000Z",
+          "email": "cora@selam.test",
+          "enable2FA": false,
+          "enabled": true,
+          "firstName": "Cora",
+          "gender": "MALE",
+          "id": "<companyAdmin>",
+          "lastName": "Tester",
+          "notificationMethod": "SMS",
+          "passwordSet": false,
+          "phone": "0911000001",
+          "profilePictureUrl": "https://img/p.png",
+          "realm": "TRANSPORT_COMPANY",
+          "role": "COMPANY_ADMIN",
+          "updatedAt": "2026-01-01T08:30:00.000Z",
+        },
+        {
+          "companyId": "<company1>",
+          "createdAt": "2026-01-02T08:30:00.000Z",
+          "email": "dawit@selam.test",
+          "enable2FA": false,
+          "enabled": true,
+          "firstName": "Dawit",
+          "gender": "MALE",
+          "id": "<userDriver1>",
+          "lastName": "Tester",
+          "notificationMethod": "SMS",
+          "passwordSet": false,
+          "phone": "0911000002",
+          "profilePictureUrl": "https://img/p.png",
+          "realm": "TRANSPORT_COMPANY",
+          "role": "SALES",
+          "updatedAt": "2026-01-02T08:30:00.000Z",
+        },
+        {
+          "companyId": "<company1>",
+          "createdAt": "2026-01-03T08:30:00.000Z",
+          "email": "eden@selam.test",
+          "enable2FA": false,
+          "enabled": true,
+          "firstName": "Eden",
+          "gender": "MALE",
+          "id": "<userNew>",
+          "lastName": "Tester",
+          "notificationMethod": "SMS",
+          "passwordSet": false,
+          "phone": "0911000003",
+          "profilePictureUrl": "https://img/p.png",
+          "realm": "TRANSPORT_COMPANY",
+          "role": "DRIVER",
+          "updatedAt": "2026-01-03T08:30:00.000Z",
+        },
+        {
+          "companyId": "<company1>",
+          "createdAt": "2026-01-04T08:30:00.000Z",
+          "email": "fikir@selam.test",
+          "enable2FA": false,
+          "enabled": true,
+          "firstName": "Fikir",
+          "gender": "MALE",
+          "id": "<userDisabled>",
+          "lastName": "Tester",
+          "notificationMethod": "SMS",
+          "passwordSet": false,
+          "phone": "0911000004",
+          "profilePictureUrl": "https://img/p.png",
+          "realm": "TRANSPORT_COMPANY",
+          "role": "SALES",
+          "updatedAt": "2026-01-04T08:30:00.000Z",
+        },
+        {
+          "companyId": "<company1>",
+          "createdAt": "2026-01-06T08:30:00.000Z",
+          "email": "hana@selam.test",
+          "enable2FA": false,
+          "enabled": true,
+          "firstName": "Hana",
+          "gender": "MALE",
+          "id": "<userDriver3>",
+          "lastName": "Tester",
+          "notificationMethod": "SMS",
+          "passwordSet": false,
+          "phone": "0911000006",
+          "profilePictureUrl": "https://img/p.png",
+          "realm": "TRANSPORT_COMPANY",
+          "role": "SALES",
+          "updatedAt": "2026-01-06T08:30:00.000Z",
+        },
+      ],
+    },
+  ],
+  "meta": {
+    "hasNextPage": false,
+    "hasPreviousPage": false,
+    "limit": 10,
+    "page": 1,
+    "totalItems": 2,
+    "totalPages": 1,
+  },
+}
+`;
+
+exports[`TransportCompany reads findAll: search name or trade name; name ASC 1`] = `
+{
+  "names": [
+    "Sky Bus",
+  ],
+  "search": "SKY",
+  "total": 1,
+}
+`;
+
+exports[`TransportCompany reads findAll: search name or trade name; name ASC 2`] = `
+{
+  "names": [
+    "Selam Bus",
+  ],
+  "search": "selam",
+  "total": 1,
+}
+`;
+
+exports[`TransportCompany reads findAll: search name or trade name; name ASC 3`] = `
+{
+  "names": [],
+  "search": "none",
+  "total": 0,
+}
+`;
+
+exports[`TransportCompany reads findAll: search name or trade name; name ASC 4`] = `
+{
+  "meta": {
+    "hasNextPage": true,
+    "hasPreviousPage": false,
+    "limit": 1,
+    "page": 1,
+    "totalItems": 2,
+    "totalPages": 2,
+  },
+  "names": [
+    "Selam Bus",
+  ],
+}
+`;
+
+exports[`TransportCompany reads getCompanyById: found and not found 1`] = `
+{
+  "city": "Addis Ababa",
+  "commissionType": "percentage",
+  "commissionValue": "7.50",
+  "createdAt": "2026-01-02T08:30:00.000Z",
+  "id": "<company2>",
+  "licenseNumber": "LIC-2",
+  "name": "Sky Bus",
+  "phoneNumber": "0911111111",
+  "region": "Addis Ababa",
+  "status": "PENDING",
+  "tradeName": "Skyline",
+  "updatedAt": "2026-01-02T08:30:00.000Z",
+}
+`;
+
+exports[`TransportCompany writes create: company and its admin user; SMS with the password 1`] = `
+{
+  "company": {
+    "alternativePhone": "0922000001",
+    "city": "Bahir Dar",
+    "commissionType": "percentage",
+    "commissionValue": "5.00",
+    "createdAt": "<date>",
+    "description": "Lake routes",
+    "email": "info@abay.test",
+    "id": "<uuid>",
+    "licenseNumber": "LIC-3",
+    "logoUrl": "",
+    "name": "Abay Bus",
+    "phoneNumber": "0922000000",
+    "region": "Amhara",
+    "status": "PENDING",
+    "subcity": "Belay Zeleke",
+    "tradeName": "Abay",
+    "updatedAt": "<date>",
+    "website": "https://abay.test",
+    "woreda": "05",
+  },
+  "status": 201,
+  "user": {
+    "companyId": "<uuid>",
+    "createdAt": "<date>",
+    "createdById": "<admin>",
+    "email": "jemal@abay.test",
+    "enable2FA": false,
+    "enabled": false,
+    "firstName": "Jemal",
+    "id": "<uuid>",
+    "lastName": "Ali",
+    "notificationMethod": "SMS",
+    "passwordSet": false,
+    "phone": "0922000002",
+    "realm": "TRANSPORT_COMPANY",
+    "role": "COMPANY_ADMIN",
+    "updatedAt": "<date>",
+  },
+}
+`;
+
+exports[`TransportCompany writes create: company and its admin user; SMS with the password 2`] = `
+[
+  [
+    "0922000002",
+    "Dear Jemal Ali. Your password is <otp>. Please login to our system and change your password before doing anything. ",
+  ],
+]
+`;
+
+exports[`TransportCompany writes create: duplicates are returned, not thrown, and leave nothing behind 1`] = `
+{
+  "message": "Bad Request Exception",
+  "name": "BadRequestException",
+  "options": {},
+  "response": {
+    "description": "name and licence number must be unique",
+  },
+  "status": 400,
+}
+`;
+
+exports[`TransportCompany writes create: duplicates are returned, not thrown, and leave nothing behind 2`] = `
+{
+  "message": "Bad Request Exception",
+  "name": "BadRequestException",
+  "options": {},
+  "response": {
+    "description": "name and licence number must be unique",
+  },
+  "status": 400,
+}
+`;
+
+exports[`TransportCompany writes create: duplicates are returned, not thrown, and leave nothing behind 3`] = `
+{
+  "message": "Key (phone)=(0922000002) already exists.",
+  "name": "ConflictException",
+  "options": {},
+  "response": {
+    "error": "Conflict",
+    "message": "Key (phone)=(0922000002) already exists.",
+    "statusCode": 409,
+  },
+  "status": 409,
+}
+`;
+
+exports[`TransportCompany writes updateStatus: known and unknown id 1`] = `
+{
+  "message": "'Company status updated successfully",
+  "success": true,
+}
+`;
+
+exports[`TransportCompany writes updateStatus: known and unknown id 2`] = `
+{
+  "message": "Company status update failed",
+  "success": false,
+}
+`;
+
+exports[`TransportCompany writes updateTransportCompany: partial update; unknown id; with a logo 1`] = `
+{
+  "message": "'Company updated successfully",
+  "success": true,
+}
+`;
+
+exports[`TransportCompany writes updateTransportCompany: partial update; unknown id; with a logo 2`] = `
+{
+  "city": "Addis Ababa",
+  "commissionType": "percentage",
+  "commissionValue": "7.50",
+  "createdAt": "2026-01-02T08:30:00.000Z",
+  "id": "<company2>",
+  "licenseNumber": "LIC-2",
+  "name": "Sky Bus",
+  "phoneNumber": "0911111111",
+  "region": "Addis Ababa",
+  "status": "PENDING",
+  "tradeName": "Sky Line",
+  "updatedAt": "<date>",
+  "website": "https://sky.test",
+}
+`;
+
+exports[`TransportCompany writes updateTransportCompany: partial update; unknown id; with a logo 3`] = `
+{
+  "message": "Company update failed",
+  "success": false,
+}
+`;
+
+exports[`TransportCompany writes updateTransportCompany: partial update; unknown id; with a logo 4`] = `
+{
+  "message": "'Company updated successfully",
+  "success": true,
+}
+`;
