@@ -74,21 +74,44 @@ function formatRoute<T extends { price: Prisma.Decimal }>(
 
 export type TripListItem = ReturnType<typeof formatTripRelations<TripListRow>>;
 
-/** The numbered seats of a bus seat layout (rows of cells). */
+/**
+ * The numbered seats of a bus seat layout (rows of cells). A trip's seat rows
+ * and its seat counters both come from this list (audit F06), so it must be
+ * usable: at least one seat and no seat number twice (400 otherwise).
+ */
 function seatNumbersOf(seatLayout: Prisma.JsonValue): string[] {
-  const rows = seatLayout as unknown as {
-    type: string;
-    seatNumber: string | null | undefined;
-  }[][];
+  const rows: unknown[] = Array.isArray(seatLayout) ? seatLayout : [];
   const seatNumbers: string[] = [];
-  // A layout that is not a list of rows fails here, as it did under TypeORM.
-  rows.forEach((row) => {
-    row.forEach((cell) => {
-      if (cell.seatNumber) {
-        seatNumbers.push(cell.seatNumber);
+  for (const row of rows) {
+    if (!Array.isArray(row)) continue;
+    for (const cell of row as { seatNumber?: unknown }[]) {
+      // Only text or number seat numbers count; empty, null or other values
+      // mark cells that are not seats (aisle, door, ...).
+      const seatNumber = cell?.seatNumber;
+      if (typeof seatNumber === 'string' && seatNumber !== '') {
+        seatNumbers.push(seatNumber);
+      } else if (typeof seatNumber === 'number') {
+        seatNumbers.push(String(seatNumber));
       }
-    });
-  });
+    }
+  }
+
+  if (seatNumbers.length === 0) {
+    throw new BadRequestException(
+      'The bus seat layout has no numbered seats. Fix the bus layout first.',
+    );
+  }
+  const seen = new Set<string>();
+  const repeated = new Set<string>();
+  for (const seatNumber of seatNumbers) {
+    if (seen.has(seatNumber)) repeated.add(seatNumber);
+    seen.add(seatNumber);
+  }
+  if (repeated.size > 0) {
+    throw new BadRequestException(
+      `Seat number ${[...repeated].join(', ')} appears more than once in the bus seat layout. Fix the bus layout first.`,
+    );
+  }
   return seatNumbers;
 }
 
@@ -306,6 +329,10 @@ export class TripService {
       );
     }
 
+    // The counters are the number of seat rows created, not the model's
+    // `totalSeats`, which is entered separately and can differ (audit F06).
+    const seatNumbers = seatNumbersOf(existingBus.seatLayout);
+
     const trip = await this.prisma.$transaction(async (tx) => {
       const created = await tx.trip.create({
         data: {
@@ -320,8 +347,8 @@ export class TripService {
           baseFare: _trip.fare,
           currentFare: _trip.fare,
 
-          totalSeats: existingBus.model.totalSeats,
-          availableSeats: existingBus.model.totalSeats,
+          totalSeats: seatNumbers.length,
+          availableSeats: seatNumbers.length,
           bookedSeats: 0,
 
           status: TripStatus.SCHEDULED as string as DbTripStatus,
@@ -334,7 +361,7 @@ export class TripService {
       });
 
       await tx.tripSeat.createMany({
-        data: seatNumbersOf(existingBus.seatLayout).map((seatNumber) => ({
+        data: seatNumbers.map((seatNumber) => ({
           tripId: created.id,
           seatNumber,
         })),

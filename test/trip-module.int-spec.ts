@@ -609,7 +609,7 @@ describe('Trip create', () => {
     expect(await prisma.trip.count()).toBe(7);
   });
 
-  it('a seat layout entry without seats is skipped; a failed seat insert rolls back the trip', async () => {
+  it('a layout with a seat number twice is rejected (400 since F06) and no trip is created', async () => {
     await prisma.$executeRaw`
       UPDATE buses SET "seatLayout" = ${JSON.stringify([
         [
@@ -618,13 +618,20 @@ describe('Trip create', () => {
         ],
       ])}::json
       WHERE id = ${ids.bus3}::uuid`;
-    await expect(
-      s.create({
-        userId: ids.companyAdmin,
-        trip: newTrip({ busId: ids.bus3 }),
-        companyId: ids.company1,
-      }),
-    ).rejects.toBeDefined();
+    expect(
+      await errorOf(() =>
+        s.create({
+          userId: ids.companyAdmin,
+          trip: newTrip({ busId: ids.bus3 }),
+          companyId: ids.company1,
+        }),
+      ),
+    ).toEqual({
+      error: 'BadRequestException',
+      status: 400,
+      message:
+        'Seat number 1 appears more than once in the bus seat layout. Fix the bus layout first.',
+    });
     expect(await prisma.trip.count({ where: { busId: ids.bus3 } })).toBe(0);
   });
 });
@@ -678,5 +685,126 @@ describe('Changes made during the Prisma port (step 4e)', () => {
         }),
       ),
     ).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------- F06
+
+describe('F06: a new trip counts the seats it actually has', () => {
+  // Bus 3 uses model 1, whose totalSeats is 4; each test gives it its own layout.
+  const setLayout = (seatLayout: unknown) =>
+    prisma.$executeRaw`
+      UPDATE buses SET "seatLayout" = ${seatLayout === null ? null : JSON.stringify(seatLayout)}::json
+      WHERE id = ${ids.bus3}::uuid`;
+  const createOnBus3 = (departure: string) =>
+    s.create({
+      userId: ids.companyAdmin,
+      trip: newTrip({
+        busId: ids.bus3,
+        departureDateTime: `${departure}T08:00`,
+        arrivalDateTime: `${departure}T12:00`,
+      }),
+      companyId: ids.company1,
+    });
+
+  it('counters come from the layout, not the model (model says 4, layout has 3)', async () => {
+    await setLayout([
+      [
+        { type: 'seat', seatNumber: '1' },
+        { type: 'aisle', seatNumber: null },
+        { type: 'seat', seatNumber: '2' },
+      ],
+      [{ type: 'seat', seatNumber: '3' }, { type: 'door' }],
+    ]);
+    const trip = (await createOnBus3('2026-06-01')) as { id: string };
+    expect(
+      await prisma.trip.findUniqueOrThrow({
+        where: { id: trip.id },
+        select: { totalSeats: true, availableSeats: true, bookedSeats: true },
+      }),
+    ).toEqual({ totalSeats: 3, availableSeats: 3, bookedSeats: 0 });
+    expect(await prisma.tripSeat.count({ where: { tripId: trip.id } })).toBe(3);
+  });
+
+  it('a layout with more seats than the model counts all of them; numeric seat numbers are stored as text', async () => {
+    await setLayout([
+      [1, 2, 3].map((n) => ({ type: 'seat', seatNumber: n })),
+      [4, 5, 6].map((n) => ({ type: 'seat', seatNumber: n })),
+    ]);
+    const trip = (await createOnBus3('2026-06-02')) as { id: string };
+    expect(
+      await prisma.trip.findUniqueOrThrow({
+        where: { id: trip.id },
+        select: { totalSeats: true, availableSeats: true },
+      }),
+    ).toEqual({ totalSeats: 6, availableSeats: 6 });
+    expect(
+      (
+        await prisma.tripSeat.findMany({
+          where: { tripId: trip.id },
+          orderBy: { seatNumber: 'asc' },
+          select: { seatNumber: true },
+        })
+      ).map((seat) => seat.seatNumber),
+    ).toEqual(['1', '2', '3', '4', '5', '6']);
+  });
+
+  it('a layout with no numbered seats, or no layout, is rejected with 400 and no trip is created', async () => {
+    const before = await prisma.trip.count();
+    const noSeats = {
+      error: 'BadRequestException',
+      status: 400,
+      message:
+        'The bus seat layout has no numbered seats. Fix the bus layout first.',
+    };
+    for (const layout of [
+      [],
+      [
+        [
+          { type: 'aisle', seatNumber: null },
+          { type: 'door', seatNumber: '' },
+        ],
+      ],
+      null,
+      { not: 'rows' },
+    ]) {
+      await setLayout(layout);
+      expect(await errorOf(() => createOnBus3('2026-06-03'))).toEqual(noSeats);
+    }
+    expect(await prisma.trip.count()).toBe(before);
+  });
+
+  it('the database rejects negative counters and more counted seats than seats', async () => {
+    const failure = (sql: Promise<unknown>) =>
+      sql.then(
+        () => 'accepted',
+        (e: Error) =>
+          e.message.includes('CHK_trips_seat_counters')
+            ? 'rejected'
+            : e.message,
+      );
+    // Seeded trip 1: 4 seats, 3 available, 1 booked.
+    expect(
+      await failure(
+        prisma.$executeRaw`UPDATE trips SET "availableSeats" = -1 WHERE id = ${ids.trip1}::uuid`,
+      ),
+    ).toBe('rejected');
+    expect(
+      await failure(
+        prisma.$executeRaw`UPDATE trips SET "bookedSeats" = -1 WHERE id = ${ids.trip1}::uuid`,
+      ),
+    ).toBe('rejected');
+    expect(
+      await failure(
+        prisma.$executeRaw`UPDATE trips SET "availableSeats" = 4 WHERE id = ${ids.trip1}::uuid`,
+      ),
+    ).toBe('rejected');
+    // Held seats are in neither counter: a sum below totalSeats is fine.
+    expect(
+      await failure(
+        prisma.$executeRaw`UPDATE trips SET "availableSeats" = 1 WHERE id = ${ids.trip1}::uuid`,
+      ),
+    ).toBe('accepted');
+    await prisma.$executeRaw`UPDATE trips SET "availableSeats" = 3 WHERE id = ${ids.trip1}::uuid`;
   });
 });
