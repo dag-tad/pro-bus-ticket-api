@@ -23,7 +23,7 @@ import { AccessGuard } from 'src/auth/guard/access.guard';
 import { RequireAccess } from 'src/decorators/access.decorator';
 import { CurrentUser } from 'src/decorators/current-user.decorator';
 import { CreateRouteDto } from 'src/dto/create-route.dto';
-import { User } from 'src/entity/user.entity';
+import type { User } from 'src/generated/prisma/client';
 import { REALM } from 'src/enums/realm.enum';
 import { ROLE } from 'src/enums/role.enum';
 import { RouteRecord, RouteService } from './route.service';

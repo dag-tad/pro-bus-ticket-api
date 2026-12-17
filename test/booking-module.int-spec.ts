@@ -1,0 +1,567 @@
+/**
+ * Characterization tests for the booking service's reads, amounts and outgoing
+ * messages (PRISMA_MIGRATION_PLAN.md step 4f). Seat-inventory safety (locks,
+ * holds, callbacks, expiry, concurrency) is covered by
+ * booking-seat-inventory.int-spec.ts. The snapshots were recorded with the TypeORM
+ * implementation; the Prisma implementation must produce the same output.
+ *
+ *   npm run test:db:up
+ *   TEST_DB_URL=postgres://bticket_test:bticket_test@127.0.0.1:55442/bticket_test npm run test:integration
+ *   npm run test:db:down
+ *
+ * Normalization is the one used by catalog-modules.int-spec.ts: JSON round trip,
+ * seeded ids become labels, other uuids `<uuid>`, dates not seeded here `<date>`,
+ * keys with null values dropped, user secrets dropped.
+ */
+// Time zone: test/support/global-setup.ts sets TZ=UTC (production runs in UTC).
+import { randomUUID } from 'crypto';
+import { ConfigService } from '@nestjs/config';
+import { BookingService } from 'src/booking/booking.service';
+import { SeatInventoryService } from 'src/booking/seat-inventory.service';
+import { CreateBookingDTO } from 'src/dto/create-booking.dto';
+import { PrismaService } from 'src/prisma/prisma.service';
+import {
+  resetSchemaFromMigrations,
+  testDatabaseUrl,
+  withoutTls,
+} from './support/test-db';
+
+const mockedPost = jest.fn((...args: unknown[]) => {
+  void args;
+  return Promise.resolve({ data: { data: { order_id: 'ORD-1' } } });
+});
+const mockedSendSMS = jest.fn((...args: unknown[]) => {
+  void args;
+  return Promise.resolve();
+});
+jest.mock('axios', () => ({
+  __esModule: true,
+  default: { post: (...args: unknown[]) => mockedPost(...args) },
+}));
+jest.mock('src/util/send-message', () => ({
+  sendSMS: (...args: unknown[]) => mockedSendSMS(...args),
+}));
+
+process.env.STARPAY_PAYMENT_URL = 'https://starpay.test/orders';
+process.env.STARPAY_CALLBACK = 'https://api.test';
+process.env.STARPAY_API_KEY = 'test-starpay-key';
+
+// ---------------------------------------------------------------- service under test
+
+// The snapshots were recorded with the TypeORM service (same scenarios, same
+// normalization); since step 4f the service runs on Prisma.
+function buildService(client: PrismaService): BookingService {
+  return new BookingService(client, new SeatInventoryService());
+}
+
+// ---------------------------------------------------------------- seed + normalization
+
+const ids = {
+  admin: randomUUID(),
+  userDriver: randomUUID(),
+  company1: randomUUID(),
+  company2: randomUUID(),
+  policy1: randomUUID(),
+  policyOff: randomUUID(),
+  tier1: randomUUID(),
+  tier2: randomUUID(),
+  cityAddis: randomUUID(),
+  cityAdama: randomUUID(),
+  terminalAddis: randomUUID(),
+  terminalAdama: randomUUID(),
+  model1: randomUUID(),
+  bus1: randomUUID(),
+  driver1: randomUUID(),
+  route1: randomUUID(),
+  tripA: randomUUID(),
+  tripB: randomUUID(),
+  tripC: randomUUID(),
+  tripD: randomUUID(),
+};
+const labelById = new Map<string, string>(
+  Object.entries(ids).map(([k, v]) => [v, `<${k}>`]),
+);
+
+const day = (n: number) => new Date(Date.UTC(2026, 0, n, 8, 30, 0));
+const at = (iso: string) => new Date(`${iso}Z`);
+const TRIP_TIMES = [
+  '2026-03-10T08:00:00',
+  '2026-03-10T14:00:00',
+  '2026-03-11T08:00:00',
+  '2026-03-11T14:00:00',
+  '2026-03-10T23:00:00',
+  '2026-03-11T05:00:00',
+];
+const seededDates = new Set([
+  ...[1, 2, 3, 4, 5, 20, 21].map((n) => day(n).toISOString()),
+  ...TRIP_TIMES.map((iso) => at(iso).toISOString()),
+]);
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
+const SECRET_KEYS = new Set(['password', 'passwordHistory', 'fanNumber']);
+
+function normalizeValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(normalizeValue);
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v === null || SECRET_KEYS.has(k)) continue;
+      out[k] = normalizeValue(v);
+    }
+    return out;
+  }
+  if (typeof value === 'string') {
+    if (labelById.has(value)) return labelById.get(value);
+    if (UUID_RE.test(value)) return '<uuid>';
+    if (ISO_RE.test(value)) return seededDates.has(value) ? value : '<date>';
+  }
+  return value;
+}
+
+/** JSON round trip (what the HTTP layer sends), then normalize. */
+function norm(value: unknown): unknown {
+  return normalizeValue(JSON.parse(JSON.stringify(value ?? null)));
+}
+
+type Row = { [key: string]: unknown };
+
+async function errorOf(fn: () => Promise<unknown>): Promise<unknown> {
+  try {
+    await fn();
+    return 'no error';
+  } catch (e) {
+    const err = e as {
+      constructor: { name: string };
+      message: string;
+      getStatus?: () => number;
+    };
+    return {
+      error: err.constructor.name,
+      status: err.getStatus?.(),
+      message: err.message,
+    };
+  }
+}
+
+const layout = [
+  [
+    { type: 'seat', seatNumber: '1' },
+    { type: 'seat', seatNumber: '2' },
+  ],
+  [
+    { type: 'seat', seatNumber: '3' },
+    { type: 'seat', seatNumber: '4' },
+  ],
+];
+
+async function seed(prisma: PrismaService): Promise<void> {
+  for (const [id, name, lic, n] of [
+    [ids.company1, 'Selam Bus', 'LIC-1', 1],
+    [ids.company2, 'Sky Bus', 'LIC-2', 2],
+  ] as const) {
+    await prisma.$executeRaw`
+      INSERT INTO transport_companies (id, "licenseNumber", name, "phoneNumber", region, city,
+                                       status, "commissionValue", "createdAt", "updatedAt")
+      VALUES (${id}::uuid, ${lic}, ${name}, '0911111111', 'Addis Ababa', 'Addis Ababa',
+              'ACTIVE', 7.5, ${day(n)}, ${day(n)})`;
+  }
+  for (const [id, first, phone, companyId, role, realm] of [
+    [ids.admin, 'Ada', '0911000000', null, 'SUPER_ADMIN', 'SYSTEM'],
+    [
+      ids.userDriver,
+      'Dawit',
+      '0911000002',
+      ids.company1,
+      'DRIVER',
+      'TRANSPORT_COMPANY',
+    ],
+  ] as const) {
+    await prisma.$executeRaw`
+      INSERT INTO users (id, "firstName", "lastName", email, phone, password, "passwordHistory",
+                         "fanNumber", realm, role, gender, "createdAt", "updatedAt", "companyId")
+      VALUES (${id}::uuid, ${first}, 'Tester', ${`${first.toLowerCase()}@x.test`}, ${phone}, 'hash',
+              ARRAY['old-hash'], 'FAN', ${realm}::users_realm_enum, ${role}::users_role_enum,
+              'MALE', ${day(1)}, ${day(1)}, ${companyId}::uuid)`;
+  }
+  await prisma.$executeRaw`
+    INSERT INTO cancellation_policies (id, "companyId", description, enabled, "createdAt", "updatedAt") VALUES
+      (${ids.policyOff}::uuid, ${ids.company2}::uuid, 'Old policy', false, ${day(1)}, ${day(1)}),
+      (${ids.policy1}::uuid, ${ids.company1}::uuid, 'Standard', true, ${day(2)}, ${day(2)})`;
+  await prisma.$executeRaw`
+    INSERT INTO cancellation_policy_tiers (id, policy_tier_id, "hoursBeforeDeparture",
+                                           "refundPercentage", "timeWindowLabel") VALUES
+      (${ids.tier1}::uuid, ${ids.policy1}::uuid, 24, 80, '>= 24h'),
+      (${ids.tier2}::uuid, ${ids.policy1}::uuid, 2.5, 50, NULL)`;
+  await prisma.$executeRaw`
+    INSERT INTO cities (id, region, "cityName", "createdAt", "updatedAt") VALUES
+      (${ids.cityAddis}::uuid, 'Addis Ababa', 'Addis Ababa', ${day(1)}, ${day(1)}),
+      (${ids.cityAdama}::uuid, 'Oromia', 'Adama', ${day(2)}, ${day(2)})`;
+  await prisma.$executeRaw`
+    INSERT INTO terminals (id, name, coordinates, "isActive", "cityId", "createdAt", "updatedAt") VALUES
+      (${ids.terminalAddis}::uuid, 'Lamberet', '{"lat":9.03,"lng":38.79}'::json, true,
+       ${ids.cityAddis}::uuid, ${day(1)}, ${day(1)}),
+      (${ids.terminalAdama}::uuid, 'Adama Main', NULL, true, ${ids.cityAdama}::uuid, ${day(2)}, ${day(2)})`;
+  await prisma.$executeRaw`
+    INSERT INTO bus_models (id, model, manufacturer, "yearOfManufacture", "totalSeats", class,
+                            "seatLayout", enabled, "createdById", "createdAt", "updatedAt") VALUES
+      (${ids.model1}::uuid, 'Coaster', 'Toyota', 2019, 4, 'standard',
+       ${JSON.stringify(layout)}::json, true, ${ids.admin}::uuid, ${day(1)}, ${day(1)})`;
+  await prisma.$executeRaw`
+    INSERT INTO buses (id, "companyId", "busModelId", "plateNumber", "busNumber", status,
+                       "seatLayout", "createdById", "createdAt", "updatedAt")
+    VALUES (${ids.bus1}::uuid, ${ids.company1}::uuid, ${ids.model1}::uuid, 'AA-1', '101',
+            'active', ${JSON.stringify(layout)}::json, ${ids.admin}::uuid, ${day(1)}, ${day(1)})`;
+  await prisma.$executeRaw`
+    INSERT INTO drivers (id, "companyId", "userId", "licenseNumber", "licenseClass", status,
+                         "createdById", "drivingLicensIssuedOn", "drivingLicenseExpresOn",
+                         "createdAt", "updatedAt") VALUES
+      (${ids.driver1}::uuid, ${ids.company1}::uuid, ${ids.userDriver}::uuid, 'L-1', 'C', 'ACTIVE',
+       ${ids.admin}::uuid, ${day(20)}, ${day(21)}, ${day(3)}, ${day(3)})`;
+  await prisma.$executeRaw`
+    INSERT INTO routes (id, "companyId", "originCityId", "originTerminalId", "destinationCityId",
+                        "destinationTerminalId", description, distance, price, stops, "isActive",
+                        "estimatedDurationMinutes", "createdById", "createdAt", "updatedAt") VALUES
+      (${ids.route1}::uuid, ${ids.company1}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
+       ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid, 'Express', 100, 350.5, '[]'::json, true,
+       360, ${ids.admin}::uuid, ${day(5)}, ${day(5)})`;
+  for (const [id, dep, arr, base, current, status, n] of [
+    [ids.tripA, TRIP_TIMES[0], TRIP_TIMES[1], 350.5, 333.33, 'scheduled', 1],
+    [ids.tripB, TRIP_TIMES[2], TRIP_TIMES[3], 300, 300, 'scheduled', 2],
+    [ids.tripC, TRIP_TIMES[0], TRIP_TIMES[1], 280, 280, 'cancelled', 3],
+    [ids.tripD, TRIP_TIMES[4], TRIP_TIMES[5], 250, 250, 'scheduled', 4],
+  ] as const) {
+    await prisma.$executeRaw`
+      INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
+                         "originTerminalId", "destinationCityId", "destinationTerminalId",
+                         "estimatedDuration", "baseFare", "currentFare", "totalSeats",
+                         "availableSeats", "bookedSeats", status, "departureTime", "arrivalTime",
+                         "createdAt", "updatedAt")
+      VALUES (${id}::uuid, ${ids.company1}::uuid, ${ids.route1}::uuid, ${ids.bus1}::uuid,
+              ${ids.driver1}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
+              ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid, 360, ${base}, ${current}, 4, 4, 0,
+              ${status}::trips_status_enum, ${at(dep)}::timestamp, ${at(arr)}::timestamp,
+              ${day(n)}::timestamp, ${day(n)}::timestamp)`;
+    for (const seatNumber of ['1', '2', '3', '4']) {
+      await prisma.$executeRaw`
+        INSERT INTO trip_seats ("tripId", "seatNumber", "createdAt", "updatedAt")
+        VALUES (${id}::uuid, ${seatNumber}, ${day(n)}, ${day(n)})`;
+    }
+  }
+}
+
+let prisma: PrismaService;
+let s: BookingService;
+
+beforeAll(async () => {
+  if (new Date(2026, 0, 1).getTimezoneOffset() !== 0) {
+    throw new Error(
+      'Tests must run with TZ=UTC (see test/support/global-setup.ts)',
+    );
+  }
+  const url = testDatabaseUrl();
+  await resetSchemaFromMigrations(url);
+  prisma = new PrismaService({
+    get: () => withoutTls(url),
+  } as unknown as ConfigService);
+  await prisma.$connect();
+  await seed(prisma);
+  s = buildService(prisma);
+}, 120000);
+
+afterAll(async () => {
+  await prisma?.$disconnect();
+});
+
+beforeEach(() => {
+  mockedPost.mockClear();
+  mockedSendSMS.mockClear();
+});
+
+const booking = (
+  tripId: string,
+  passengers: {
+    fullName: string;
+    phone: string;
+    seatNumber: string;
+    idNumber?: string;
+  }[],
+): CreateBookingDTO =>
+  ({
+    tripId,
+    contactPersonName: 'Contact Person',
+    contactPersonPhone: '0900000000',
+    passengers,
+  }) as CreateBookingDTO;
+
+const sortSeats = (trip: Row) => ({
+  ...trip,
+  tripSeats: [...(trip.tripSeats as Row[])].sort((a, b) =>
+    String(a.seatNumber).localeCompare(String(b.seatNumber)),
+  ),
+});
+
+// ---------------------------------------------------------------- reads
+
+describe('Booking reads', () => {
+  it('searchTrips: trips between two cities on a date, any status', async () => {
+    const result = norm(
+      await s.searchTrips({
+        departureCityId: ids.cityAddis,
+        arrivalCityId: ids.cityAdama,
+        departureDate: '2026-03-10',
+      } as never),
+    ) as Row[];
+    expect(result.map((t) => t.id)).toMatchSnapshot();
+    expect(result[0]).toMatchSnapshot();
+  });
+
+  it('getTripDetail: trip with relations and seat states; not found', async () => {
+    expect(
+      sortSeats(norm(await s.getTripDetail(ids.tripB)) as Row),
+    ).toMatchSnapshot();
+    expect(
+      await errorOf(() => s.getTripDetail(randomUUID())),
+    ).toMatchSnapshot();
+  });
+
+  it('getCancellationPolicyByCompanyId: a policy with tiers; none', async () => {
+    const policy = norm(
+      await s.getCancellationPolicyByCompanyId(ids.company1),
+    ) as Row;
+    expect({
+      ...policy,
+      tiers: [...(policy.tiers as Row[])].sort((a, b) =>
+        String(a.id).localeCompare(String(b.id)),
+      ),
+    }).toMatchSnapshot();
+    // No enabled filter: a disabled policy is returned too.
+    expect(
+      norm(await s.getCancellationPolicyByCompanyId(ids.company2)),
+    ).toMatchSnapshot();
+    expect(
+      norm(await s.getCancellationPolicyByCompanyId(randomUUID())),
+    ).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------- booking flow
+
+describe('Booking flow', () => {
+  it('createBooking: stored amounts, passengers, seats and the StarPay order', async () => {
+    const result = await s.createBooking(
+      booking(ids.tripA, [
+        { fullName: 'Second Seat', phone: '0922000002', seatNumber: '2' },
+        {
+          fullName: 'First Seat',
+          phone: '0922000001',
+          seatNumber: '1',
+          idNumber: 'ID-1',
+        },
+      ]),
+    );
+    expect(norm(result)).toMatchSnapshot();
+
+    expect(mockedPost).toHaveBeenCalledTimes(1);
+    expect(norm(mockedPost.mock.calls[0])).toMatchSnapshot();
+
+    const bookingRow = await prisma.booking.findFirstOrThrow({
+      where: { tripId: ids.tripA },
+      include: {
+        passengers: {
+          include: { passenger: true },
+          orderBy: { seatNumber: 'asc' },
+        },
+      },
+    });
+    expect(
+      norm({
+        ...bookingRow,
+        fare: bookingRow.fare.toFixed(2),
+        platformFee: bookingRow.platformFee.toFixed(2),
+        totalAmount: bookingRow.totalAmount.toFixed(2),
+        passengers: bookingRow.passengers.map((p) => ({
+          ...p,
+          platformFee: p.platformFee.toFixed(2),
+          totalAmount: p.totalAmount.toFixed(2),
+        })),
+      }),
+    ).toMatchSnapshot();
+    expect(
+      norm(
+        await prisma.tripSeat.findMany({
+          where: { tripId: ids.tripA },
+          orderBy: { seatNumber: 'asc' },
+          select: { seatNumber: true, status: true, bookingId: true },
+        }),
+      ),
+    ).toMatchSnapshot();
+    expect(
+      await prisma.trip.findUniqueOrThrow({
+        where: { id: ids.tripA },
+        select: { availableSeats: true, bookedSeats: true },
+      }),
+    ).toMatchSnapshot();
+  });
+
+  it('PAID callback: confirmation SMS and the ticket lookup', async () => {
+    const res = await s.starpayCallback({ billRefNo: 'ORD-1', status: 'paid' });
+    expect(res).toMatchSnapshot();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(
+      mockedSendSMS.mock.calls
+        .map(([to, message]) => ({
+          to,
+          message: String(message).replace(
+            /Ticket no\. = \d{6}/,
+            'Ticket no. = <ticket>',
+          ),
+        }))
+        .sort((a, b) => String(a.to).localeCompare(String(b.to))),
+    ).toMatchSnapshot();
+
+    const withTicket = await prisma.bookingPassenger.findMany({
+      where: { ticketNumber: { not: null } },
+      select: { seatNumber: true, ticketNumber: true },
+    });
+    expect(withTicket).toHaveLength(1);
+    // F04: the one ticket number goes to the first passenger by id (random).
+    const detail = norm(
+      await s.getBookingDetailByBookingNumber(withTicket[0].ticketNumber!),
+    ) as Row;
+    expect(detail.seat).toBe(withTicket[0].seatNumber);
+    expect(detail.passengerName).toBe(
+      withTicket[0].seatNumber === '1' ? 'First Seat' : 'Second Seat',
+    );
+    expect({
+      ...detail,
+      passengerName: '<holder>',
+      seat: '<holder>',
+    }).toMatchSnapshot();
+    expect(
+      await errorOf(() => s.getBookingDetailByBookingNumber('nope')),
+    ).toMatchSnapshot();
+    expect(
+      norm(
+        await prisma.booking.findFirstOrThrow({
+          where: { tripId: ids.tripA },
+          select: {
+            status: true,
+            paymentTime: true,
+            orderNumber: true,
+            reviewRequired: true,
+          },
+        }),
+      ),
+    ).toMatchSnapshot();
+    expect(
+      sortSeats(norm(await s.getTripDetail(ids.tripA)) as Row).tripSeats,
+    ).toMatchSnapshot();
+  });
+
+  it('createBooking: rejected requests change nothing', async () => {
+    const before = await prisma.booking.count();
+    expect({
+      noPassengers: await errorOf(() =>
+        s.createBooking(booking(ids.tripB, [])),
+      ),
+      sameSeatTwice: await errorOf(() =>
+        s.createBooking(
+          booking(ids.tripB, [
+            { fullName: 'A', phone: '1', seatNumber: '3' },
+            { fullName: 'B', phone: '2', seatNumber: '3' },
+          ]),
+        ),
+      ),
+      unknownTrip: await errorOf(() =>
+        s.createBooking(
+          booking(randomUUID(), [
+            { fullName: 'A', phone: '1', seatNumber: '1' },
+          ]),
+        ),
+      ),
+      cancelledTrip: await errorOf(() =>
+        s.createBooking(
+          booking(ids.tripC, [{ fullName: 'A', phone: '1', seatNumber: '1' }]),
+        ),
+      ),
+      seatNotOnTrip: await errorOf(() =>
+        s.createBooking(
+          booking(ids.tripB, [{ fullName: 'A', phone: '1', seatNumber: '9' }]),
+        ),
+      ),
+      seatTaken: await errorOf(() =>
+        s.createBooking(
+          booking(ids.tripA, [{ fullName: 'A', phone: '1', seatNumber: '1' }]),
+        ),
+      ),
+    }).toMatchSnapshot();
+    expect(await prisma.booking.count()).toBe(before);
+    expect(mockedPost).not.toHaveBeenCalled();
+  });
+
+  it('StarPay without an order id: the hold is cancelled', async () => {
+    mockedPost.mockImplementationOnce(() =>
+      Promise.resolve({ data: {} } as never),
+    );
+    expect(
+      await errorOf(() =>
+        s.createBooking(
+          booking(ids.tripB, [{ fullName: 'A', phone: '1', seatNumber: '4' }]),
+        ),
+      ),
+    ).toMatchSnapshot();
+    expect(
+      norm(
+        await prisma.booking.findFirstOrThrow({
+          where: { tripId: ids.tripB },
+          select: { status: true, cancellationReason: true, orderNumber: true },
+        }),
+      ),
+    ).toMatchSnapshot();
+    expect(
+      await prisma.tripSeat.findFirstOrThrow({
+        where: { tripId: ids.tripB, seatNumber: '4' },
+        select: { status: true, bookingId: true },
+      }),
+    ).toEqual({ status: 'AVAILABLE', bookingId: null });
+  });
+});
+
+// ---------------------------------------------------------------- intended changes
+
+describe('Changes made during the Prisma port (step 4f)', () => {
+  const driverUserOf = (trip: unknown) =>
+    ((trip as Row).driver as Row).user as Row;
+
+  it('searchTrips and getTripDetail no longer return driver secrets (D7)', async () => {
+    const [found] = (await s.searchTrips({
+      departureCityId: ids.cityAddis,
+      arrivalCityId: ids.cityAdama,
+      departureDate: '2026-03-10',
+    } as never)) as unknown[];
+    const detail = await s.getTripDetail(ids.tripB);
+
+    for (const user of [driverUserOf(found), driverUserOf(detail)]) {
+      expect(user.id).toBe(ids.userDriver);
+      for (const key of SECRET_KEYS) {
+        expect(user).not.toHaveProperty(key);
+      }
+    }
+  });
+
+  it('getCancellationPolicyByCompanyId without a company id returns null (was any policy)', async () => {
+    expect(
+      await s.getCancellationPolicyByCompanyId(undefined as unknown as string),
+    ).toBeNull();
+    expect(await s.getCancellationPolicyByCompanyId('')).toBeNull();
+  });
+
+  it('getBookingDetailByBookingNumber without a number is still not found', async () => {
+    // Prisma would ignore an undefined filter and return any ticket.
+    await expect(
+      s.getBookingDetailByBookingNumber(undefined as unknown as string),
+    ).rejects.toThrow('not found');
+  });
+});

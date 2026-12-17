@@ -3,19 +3,36 @@ import {
   ConflictException,
   Injectable,
 } from '@nestjs/common';
-import { Trip } from 'src/entity/trip.entity';
-import { TripSeat } from 'src/entity/trip-seat.entity';
+import { Prisma } from 'src/generated/prisma/client';
+import { TripSeatStatus as DbTripSeatStatus } from 'src/generated/prisma/enums';
 import { TripSeatStatus } from 'src/enums/trip-seat-status.enum';
-import { EntityManager } from 'typeorm';
+
+/** The caller's transaction (from `prisma.$transaction(async (tx) => …)`). */
+export type Tx = Prisma.TransactionClient;
+
+/** A trip seat as read under a row lock. */
+export interface LockedSeat {
+  id: string;
+  tripId: string;
+  seatNumber: string;
+  status: TripSeatStatus;
+  bookingId: string | null;
+  expiresAt: Date | null;
+}
+
+const dbStatus = (status: TripSeatStatus) =>
+  status as string as DbTripSeatStatus;
 
 /**
  * The only component allowed to change `trip_seats.status` and the trip seat
  * counters (TRIP_SEAT_INVENTORY_REMEDIATION_PLAN.md §4–§5).
  *
  * Rules every method follows:
- * - Runs inside the caller's transaction (takes its EntityManager, never opens one).
+ * - Runs inside the caller's transaction (takes its client, never opens one).
  * - Every seat write is filtered by seat ids AND tripId AND owning booking AND
- *   expected current status. Never by seat number alone.
+ *   expected current status. Never by seat number alone. Each write is a single
+ *   conditional UPDATE (Prisma `updateMany`), so the filters are re-checked
+ *   against the latest row version under concurrency.
  * - The number of changed rows must equal the number requested, otherwise it
  *   throws so the caller's whole transaction rolls back.
  * - Counters change on the given trip only, by the number of rows changed.
@@ -28,22 +45,21 @@ export class SeatInventoryService {
    * and 409 for a seat that is not AVAILABLE.
    */
   async lockAvailableSeats(
-    manager: EntityManager,
+    tx: Tx,
     tripId: string,
     seatNumbers: string[],
-  ): Promise<TripSeat[]> {
+  ): Promise<LockedSeat[]> {
     if (seatNumbers.length === 0) {
       throw new BadRequestException('At least one seat is required');
     }
 
-    const seats = await manager
-      .getRepository(TripSeat)
-      .createQueryBuilder('seat')
-      .where('seat.tripId = :tripId', { tripId })
-      .andWhere('seat.seatNumber IN (:...seatNumbers)', { seatNumbers })
-      .orderBy('seat.id', 'ASC')
-      .setLock('pessimistic_write')
-      .getMany();
+    const seats = await tx.$queryRaw<LockedSeat[]>`
+      SELECT id, "tripId", "seatNumber", status::text AS status, "bookingId", "expiresAt"
+      FROM trip_seats
+      WHERE "tripId" = ${tripId}::uuid
+        AND "seatNumber" IN (${Prisma.join(seatNumbers)})
+      ORDER BY id ASC
+      FOR UPDATE`;
 
     const found = new Set(seats.map((seat) => seat.seatNumber));
     const missing = seatNumbers.filter((number) => !found.has(number));
@@ -70,44 +86,43 @@ export class SeatInventoryService {
    * booking's trip. Rows on any other trip are never returned.
    */
   async lockBookingSeats(
-    manager: EntityManager,
+    tx: Tx,
     tripId: string,
     seatIds: string[],
-  ): Promise<TripSeat[]> {
+  ): Promise<LockedSeat[]> {
     if (seatIds.length === 0) {
       return [];
     }
 
-    return manager
-      .getRepository(TripSeat)
-      .createQueryBuilder('seat')
-      .where('seat.tripId = :tripId', { tripId })
-      .andWhere('seat.id IN (:...seatIds)', { seatIds })
-      .orderBy('seat.id', 'ASC')
-      .setLock('pessimistic_write')
-      .getMany();
+    return tx.$queryRaw<LockedSeat[]>`
+      SELECT id, "tripId", "seatNumber", status::text AS status, "bookingId", "expiresAt"
+      FROM trip_seats
+      WHERE "tripId" = ${tripId}::uuid
+        AND id IN (${Prisma.join(seatIds.map((id) => Prisma.sql`${id}::uuid`))})
+      ORDER BY id ASC
+      FOR UPDATE`;
   }
 
   /** AVAILABLE → HELD, owned by the booking. */
   async holdSeats(
-    manager: EntityManager,
+    tx: Tx,
     tripId: string,
     seatIds: string[],
     bookingId: string,
     expiresAt: Date,
   ): Promise<void> {
-    const result = await manager
-      .createQueryBuilder()
-      .update(TripSeat)
-      .set({ status: TripSeatStatus.HELD, bookingId, expiresAt })
-      .where('id IN (:...seatIds)', { seatIds })
-      .andWhere('"tripId" = :tripId', { tripId })
-      .andWhere('status = :from', { from: TripSeatStatus.AVAILABLE })
-      .andWhere('"bookingId" IS NULL')
-      .execute();
+    const result = await tx.tripSeat.updateMany({
+      where: {
+        id: { in: seatIds },
+        tripId,
+        status: dbStatus(TripSeatStatus.AVAILABLE),
+        bookingId: null,
+      },
+      data: { status: dbStatus(TripSeatStatus.HELD), bookingId, expiresAt },
+    });
 
-    this.assertAffected(result.affected, seatIds.length);
-    await this.adjustCounters(manager, tripId, { available: -seatIds.length });
+    this.assertAffected(result.count, seatIds.length);
+    await this.adjustCounters(tx, tripId, { available: -seatIds.length });
   }
 
   /**
@@ -116,7 +131,7 @@ export class SeatInventoryService {
    * caller passes ids taken from this booking's own booking_passengers rows.
    */
   async confirmSeats(
-    manager: EntityManager,
+    tx: Tx,
     tripId: string,
     seatIds: string[],
     bookingId: string,
@@ -125,20 +140,22 @@ export class SeatInventoryService {
       throw new ConflictException('Booking has no seats to confirm');
     }
 
-    const result = await manager
-      .createQueryBuilder()
-      .update(TripSeat)
-      .set({ status: TripSeatStatus.BOOKED, bookingId, expiresAt: null })
-      .where('id IN (:...seatIds)', { seatIds })
-      .andWhere('"tripId" = :tripId', { tripId })
-      .andWhere('status = :from', { from: TripSeatStatus.HELD })
-      .andWhere('("bookingId" = :bookingId OR "bookingId" IS NULL)', {
+    const result = await tx.tripSeat.updateMany({
+      where: {
+        id: { in: seatIds },
+        tripId,
+        status: dbStatus(TripSeatStatus.HELD),
+        OR: [{ bookingId }, { bookingId: null }],
+      },
+      data: {
+        status: dbStatus(TripSeatStatus.BOOKED),
         bookingId,
-      })
-      .execute();
+        expiresAt: null,
+      },
+    });
 
-    this.assertAffected(result.affected, seatIds.length);
-    await this.adjustCounters(manager, tripId, { booked: seatIds.length });
+    this.assertAffected(result.count, seatIds.length);
+    await this.adjustCounters(tx, tripId, { booked: seatIds.length });
   }
 
   /**
@@ -148,7 +165,7 @@ export class SeatInventoryService {
    * shortfall is returned so the caller can log it and still make progress.
    */
   async releaseSeats(
-    manager: EntityManager,
+    tx: Tx,
     tripId: string,
     seatIds: string[],
     bookingId: string,
@@ -159,29 +176,27 @@ export class SeatInventoryService {
       return 0;
     }
 
-    const result = await manager
-      .createQueryBuilder()
-      .update(TripSeat)
-      .set({
-        status: TripSeatStatus.AVAILABLE,
+    const result = await tx.tripSeat.updateMany({
+      where: {
+        id: { in: seatIds },
+        tripId,
+        status: dbStatus(from),
+        OR: [{ bookingId }, { bookingId: null }],
+      },
+      data: {
+        status: dbStatus(TripSeatStatus.AVAILABLE),
         bookingId: null,
         expiresAt: null,
-      })
-      .where('id IN (:...seatIds)', { seatIds })
-      .andWhere('"tripId" = :tripId', { tripId })
-      .andWhere('status = :from', { from })
-      .andWhere('("bookingId" = :bookingId OR "bookingId" IS NULL)', {
-        bookingId,
-      })
-      .execute();
+      },
+    });
 
-    const released = result.affected ?? 0;
+    const released = result.count;
     if (strict) {
       this.assertAffected(released, seatIds.length);
     }
 
     if (released > 0) {
-      await this.adjustCounters(manager, tripId, {
+      await this.adjustCounters(tx, tripId, {
         available: released,
         booked: from === TripSeatStatus.BOOKED ? -released : 0,
       });
@@ -196,7 +211,7 @@ export class SeatInventoryService {
    * counters, are authoritative. Phase B recomputes the counters from the rows.
    */
   private async adjustCounters(
-    manager: EntityManager,
+    tx: Tx,
     tripId: string,
     delta: { available?: number; booked?: number },
   ): Promise<void> {
@@ -206,24 +221,18 @@ export class SeatInventoryService {
       return;
     }
 
-    const result = await manager
-      .createQueryBuilder()
-      .update(Trip)
-      .set({
-        availableSeats: () =>
-          'LEAST(GREATEST("availableSeats" + :available, 0), "totalSeats")',
-        bookedSeats: () =>
-          'LEAST(GREATEST("bookedSeats" + :booked, 0), "totalSeats")',
-      })
-      .where('id = :tripId', { tripId })
-      .setParameters({ available, booked })
-      .execute();
+    const affected = await tx.$executeRaw`
+      UPDATE trips
+      SET "availableSeats" = LEAST(GREATEST("availableSeats" + ${available}::int, 0), "totalSeats"),
+          "bookedSeats" = LEAST(GREATEST("bookedSeats" + ${booked}::int, 0), "totalSeats"),
+          "updatedAt" = CURRENT_TIMESTAMP
+      WHERE id = ${tripId}::uuid`;
 
-    this.assertAffected(result.affected, 1);
+    this.assertAffected(affected, 1);
   }
 
-  private assertAffected(affected: number | undefined, expected: number) {
-    if ((affected ?? 0) !== expected) {
+  private assertAffected(affected: number, expected: number) {
+    if (affected !== expected) {
       throw new ConflictException(
         'Seat inventory changed during the operation. Nothing was saved; please try again.',
       );

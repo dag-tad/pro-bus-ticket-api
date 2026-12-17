@@ -6,29 +6,42 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { InjectRepository } from '@nestjs/typeorm';
 import axios from 'axios';
 import { CreateBookingDTO } from 'src/dto/create-booking.dto';
 import { PaginationDto } from 'src/dto/pagination.dto';
-import { BookingPassenger } from 'src/entity/booking-passenger.entity';
-import { Booking } from 'src/entity/booking.entity';
-import { CancellationPolicy } from 'src/entity/cancellation-policy.entity';
-import { Passenger } from 'src/entity/passenger.entity';
-import { TripSeat } from 'src/entity/trip-seat.entity';
-import { Trip } from 'src/entity/trip.entity';
 import { BookingStatus } from 'src/enums/booking-status.enum';
 import { BookingType } from 'src/enums/booking-type.enum';
 import { TripSeatStatus } from 'src/enums/trip-seat-status.enum';
 import { TripStatus } from 'src/enums/trip-status.enum';
 import { sendSMS } from 'src/util/send-message';
-import { DataSource, EntityManager, Repository } from 'typeorm';
-import { SeatInventoryService } from './seat-inventory.service';
+import { Prisma } from 'src/generated/prisma/client';
+import {
+  BookingStatus as DbBookingStatus,
+  BookingType as DbBookingType,
+} from 'src/generated/prisma/enums';
+import { PrismaService } from 'src/prisma/prisma.service';
+import { formatDecimal } from 'src/prisma/decimal';
+import {
+  citySelect,
+  terminalSelect,
+  toCityResponse,
+  toTransportCompanyResponse,
+  userPublicSelect,
+} from 'src/prisma/selects';
+import { toPolicyResponse } from 'src/cancellation-policy/cancellation-policy.service';
+import { LockedSeat, SeatInventoryService, Tx } from './seat-inventory.service';
 
 /** How long to wait for StarPay to create an order before giving up. */
 const STARPAY_TIMEOUT_MS = 15_000;
 
 /** Maximum expired bookings released per call, so one page view stays fast. */
 const EXPIRY_BATCH_SIZE = 100;
+
+/**
+ * Interactive transaction limits. Prisma's defaults (2 s to get a connection,
+ * 5 s in total) are shorter than a row-lock wait under load; TypeORM had none.
+ */
+const TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 } as const;
 
 export type PaymentCallbackOutcome =
   | 'confirmed'
@@ -52,17 +65,47 @@ type BookingTransitionFields = {
   cancellationReason?: string;
 };
 
+/** A booking as read under a row lock. */
+type LockedBooking = { id: string; status: BookingStatus; tripId: string };
+
+const dbBookingStatus = (status: BookingStatus) =>
+  status as string as DbBookingStatus;
+
+/** Trip relations shown to passengers (search and trip page). */
+const tripPublicInclude = {
+  driver: { include: { user: { select: userPublicSelect } } },
+  company: true,
+  bus: { include: { model: true } },
+  originCity: { select: citySelect },
+  destinationCity: { select: citySelect },
+  originTerminal: { select: terminalSelect },
+  destinationTerminal: { select: terminalSelect },
+} satisfies Prisma.TripInclude;
+
+type TripPublicRow = Prisma.TripGetPayload<{
+  include: typeof tripPublicInclude;
+}>;
+
+function formatPublicTrip<T extends TripPublicRow>(trip: T) {
+  return {
+    ...trip,
+    baseFare: formatDecimal(trip.baseFare),
+    currentFare: formatDecimal(trip.currentFare),
+    // A left join in TypeORM: a trip whose company row is missing showed null.
+    company: (trip.company as typeof trip.company | null)
+      ? toTransportCompanyResponse(trip.company)
+      : null,
+    originCity: toCityResponse(trip.originCity),
+    destinationCity: toCityResponse(trip.destinationCity),
+  };
+}
+
 @Injectable()
 export class BookingService {
   private readonly logger = new Logger(BookingService.name);
 
   constructor(
-    @InjectRepository(Trip) private repo: Repository<Trip>,
-    @InjectRepository(BookingPassenger) private passengerRepo: Repository<BookingPassenger>,
-    @InjectRepository(Booking) private bookingRepo: Repository<Booking>,
-    @InjectRepository(CancellationPolicy)
-    private policyRepo: Repository<CancellationPolicy>,
-    private readonly dataSource: DataSource,
+    private readonly prisma: PrismaService,
     private readonly seatInventory: SeatInventoryService,
   ) {}
 
@@ -72,81 +115,51 @@ export class BookingService {
       arrivalCityId: string;
       departureDate: string;
     },
-  ): Promise<any> {
-    const {
-      page = 1,
-      limit = 10,
-      search,
-      sortBy,
-      sortOrder,
-      departureCityId,
-      arrivalCityId,
-      departureDate,
-    } = options;
-    const skip = (page - 1) * limit;
+  ) {
+    const { departureCityId, arrivalCityId, departureDate } = options;
     const _departureDate = new Date(departureDate).toISOString();
     const date = _departureDate.split('T')[0];
 
     const startOfDay = new Date(`${date}T00:00:00`);
     const endOfDay = new Date(`${date}T23:59:59.999`);
 
-    const trips = await this.repo
-      .createQueryBuilder('trip')
-      .leftJoinAndSelect('trip.driver', 'driver')
-      .leftJoinAndSelect('trip.company', 'company')
-      .leftJoinAndSelect('driver.user', 'user')
-      .leftJoinAndSelect('trip.bus', 'bus')
-      .leftJoinAndSelect('bus.model', 'model')
-      .leftJoinAndSelect('trip.originCity', 'originCity')
-      .leftJoinAndSelect('trip.destinationCity', 'destinationCity')
-      .leftJoinAndSelect('trip.originTerminal', 'originTerminal')
-      .leftJoinAndSelect('trip.destinationTerminal', 'destinationTerminal')
-      .where('originCity.id = :departureCityId', { departureCityId })
-      .andWhere('destinationCity.id = :arrivalCityId', { arrivalCityId })
-      .andWhere('trip.departureTime BETWEEN :startOfDay AND :endOfDay', {
-        startOfDay,
-        endOfDay,
-      })
-      .orderBy('trip.departureTime', 'ASC')
-      .getMany();
+    // TypeORM compared `id = NULL` for a missing city: no trips.
+    if (!departureCityId || !arrivalCityId) return [];
 
-    return trips;
+    const trips = await this.prisma.trip.findMany({
+      where: {
+        originCityId: departureCityId,
+        destinationCityId: arrivalCityId,
+        departureTime: { gte: startOfDay, lte: endOfDay },
+      },
+      include: tripPublicInclude,
+      // TypeORM ordered by departureTime only (ties in no defined order).
+      orderBy: [{ departureTime: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
+    });
+
+    return trips.map((trip) => formatPublicTrip(trip));
   }
 
-  async getTripDetail(id: string): Promise<any> {
+  async getTripDetail(id: string) {
     // Expiry still runs on trip views (existing behaviour) until a scheduler
     // exists (audit E6); a scheduler can call releaseExpiredHolds directly.
     await this.releaseExpiredHolds();
 
-    const trip = await this.repo
-      .createQueryBuilder('trip')
-      .leftJoinAndSelect('trip.driver', 'driver')
-      .leftJoinAndSelect('trip.company', 'company')
-      .leftJoinAndSelect('driver.user', 'user')
-      .leftJoinAndSelect('trip.bus', 'bus')
-      .leftJoinAndSelect('bus.model', 'model')
-      .leftJoinAndSelect('trip.originCity', 'originCity')
-      .leftJoinAndSelect('trip.destinationCity', 'destinationCity')
-      .leftJoinAndSelect('trip.originTerminal', 'originTerminal')
-      .leftJoinAndSelect('trip.tripSeats', 'tripSeats')
-      .leftJoinAndSelect('trip.destinationTerminal', 'destinationTerminal')
-      .where('trip.id = :id', { id })
-      .getOne();
+    const trip = id
+      ? await this.prisma.trip.findUnique({
+          where: { id },
+          include: {
+            ...tripPublicInclude,
+            tripSeats: { select: { id: true, seatNumber: true, status: true } },
+          },
+        })
+      : null;
 
     if (!trip) {
       throw new NotFoundException('Invalid trip selected.');
     }
 
-    const _trip = { ...trip } as unknown as any;
-    _trip.tripSeats = trip.tripSeats.map((seat: TripSeat) => {
-      return {
-        id: seat.id,
-        seatNumber: seat.seatNumber,
-        status: seat.status,
-      };
-    });
-
-    return _trip;
+    return formatPublicTrip(trip);
   }
 
   /**
@@ -156,21 +169,19 @@ export class BookingService {
    * Passenger rows are kept for history.
    */
   async releaseExpiredHolds(): Promise<number> {
-    return this.dataSource.transaction(async (manager) => {
-      const expiredBookings = await manager
-        .getRepository(Booking)
-        .createQueryBuilder('booking')
-        .where('booking.status = :status', { status: BookingStatus.PENDING })
-        .andWhere('booking.expiresAt <= NOW()')
-        .orderBy('booking.id', 'ASC')
-        .limit(EXPIRY_BATCH_SIZE)
-        .setLock('pessimistic_write')
-        .setOnLocked('skip_locked')
-        .getMany();
+    return this.prisma.$transaction(async (tx) => {
+      const expiredBookings = await tx.$queryRaw<LockedBooking[]>`
+        SELECT id, status::text AS status, "tripId"
+        FROM bookings
+        WHERE status = ${BookingStatus.PENDING}::bookings_status_enum
+          AND "expiresAt" <= NOW()
+        ORDER BY id ASC
+        LIMIT ${EXPIRY_BATCH_SIZE}
+        FOR UPDATE SKIP LOCKED`;
 
       for (const booking of expiredBookings) {
         await this.releaseBookingHold(
-          manager,
+          tx,
           booking,
           BookingStatus.EXPIRED,
           'Payment timeout',
@@ -178,60 +189,66 @@ export class BookingService {
       }
 
       return expiredBookings.length;
-    });
+    }, TX_OPTIONS);
   }
 
-  async getBookingDetailByBookingNumber(bookingNumber: string): Promise<any> {
-    const data  = await this.passengerRepo.createQueryBuilder('bookingPassenger')
-      .leftJoinAndSelect('bookingPassenger.booking', 'booking')
-      .leftJoinAndSelect('bookingPassenger.passenger', 'passenger')
-      .leftJoinAndSelect('bookingPassenger.tripSeat', 'tripSeat')
-      .leftJoinAndSelect('booking.trip', 'trip')
-      .leftJoinAndSelect('trip.originCity', 'originCity')
-      .leftJoinAndSelect('trip.destinationCity', 'destinationCity')
-      .leftJoinAndSelect('trip.originTerminal', 'originTerminal')
-      .leftJoinAndSelect('trip.destinationTerminal', 'destinationTerminal')
-      .leftJoinAndSelect('trip.bus', 'bus')
-      .leftJoinAndSelect('trip.company', 'company')
-      .leftJoinAndSelect('trip.driver', 'driver')
-      .leftJoinAndSelect('trip.route', 'route')
-      .leftJoinAndSelect('booking.booker', 'booker')
-      .leftJoinAndSelect('booking.payments', 'payments')
-      .where('bookingPassenger.ticketNumber = :ticketNumber', { ticketNumber: bookingNumber })
-      .getOne();
+  async getBookingDetailByBookingNumber(bookingNumber: string) {
+    // TypeORM compared `ticketNumber = NULL` for a missing number: not found.
+    const data = !bookingNumber
+      ? null
+      : await this.prisma.bookingPassenger.findFirst({
+          where: { ticketNumber: bookingNumber },
+          include: {
+            passenger: true,
+            booking: {
+              include: {
+                trip: {
+                  include: {
+                    company: true,
+                    bus: true,
+                    originCity: true,
+                    destinationCity: true,
+                  },
+                },
+              },
+            },
+          },
+        });
 
-      if (!data) {
-        throw new NotFoundException(`Ticket number: ${bookingNumber} not found`)
-      }
+    if (!data) {
+      throw new NotFoundException(`Ticket number: ${bookingNumber} not found`);
+    }
 
-      const result = {
-        id: data.id,
-        passengerName: data.passenger.fullName,
-        company: data.booking.trip.company.name,
-        plateNumber: data.booking.trip.bus.plateNumber,
-        busNumber: data.booking.trip.bus.busNumber,
-        tripStatus: data.booking.trip.status,
-        BookingStatus: data.booking.status,
-        departure: data.booking.trip.originCity.cityName,
-        destination: data.booking.trip.destinationCity.cityName,
-        tripDuration: data.booking.trip.estimatedDuration,
-        departureAt: data.booking.trip.departureTime,
-        arrivalAt: data.booking.trip.arrivalTime,
-        fare: data.booking.trip.baseFare,
-        esitmatedDurateion: data.booking.trip.estimatedDuration,
-        seat: data.seatNumber
-      }
-
-    return { ...result }
+    const trip = data.booking.trip;
+    return {
+      id: data.id,
+      passengerName: data.passenger.fullName,
+      company: trip.company.name,
+      plateNumber: trip.bus.plateNumber,
+      busNumber: trip.bus.busNumber,
+      tripStatus: trip.status,
+      BookingStatus: data.booking.status,
+      departure: trip.originCity.cityName,
+      destination: trip.destinationCity.cityName,
+      tripDuration: trip.estimatedDuration,
+      departureAt: trip.departureTime,
+      arrivalAt: trip.arrivalTime,
+      fare: formatDecimal(trip.baseFare),
+      esitmatedDurateion: trip.estimatedDuration,
+      seat: data.seatNumber,
+    };
   }
 
-  async getCancellationPolicyByCompanyId(id: string): Promise<any> {
-    return await this.policyRepo.findOne({
-      where: {
-        companyId: id,
-      },
-      relations: ['company', 'tiers'],
-    });
+  /** Any policy of the company, enabled or not (kept as it was). */
+  async getCancellationPolicyByCompanyId(id: string) {
+    const policy = id
+      ? await this.prisma.cancellationPolicy.findFirst({
+          where: { companyId: id },
+          include: { company: true, tiers: true },
+        })
+      : null;
+
+    return policy ? toPolicyResponse(policy) : null;
   }
 
   async createBooking(data: CreateBookingDTO) {
@@ -251,27 +268,22 @@ export class BookingService {
       );
     }
 
-    const trip = await this.repo
-      .createQueryBuilder('trip')
-      .leftJoinAndSelect('trip.company', 'company')
-      .leftJoinAndSelect('trip.originCity', 'originCity')
-      .leftJoinAndSelect('trip.destinationCity', 'destinationCity')
-      .leftJoinAndSelect('trip.originTerminal', 'originTerminal')
-      .leftJoinAndSelect('trip.destinationTerminal', 'destinationTerminal')
-      .where('trip.id = :id', { id: data.tripId })
-      .getOne();
+    const trip = data.tripId
+      ? await this.prisma.trip.findUnique({
+          where: { id: data.tripId },
+          include: { originCity: true, destinationCity: true },
+        })
+      : null;
 
     if (!trip) {
       throw new NotFoundException(`Invalid trip`);
     }
 
-    this.assertTripBookable(trip.status);
+    this.assertTripBookable(trip.status as string as TripStatus);
 
-    const policy = await this.policyRepo.findOne({
-      where: {
-        companyId: trip.companyId,
-        enabled: true,
-      },
+    const policy = await this.prisma.cancellationPolicy.findFirst({
+      where: { companyId: trip.companyId, enabled: true },
+      select: { id: true },
     });
 
     const policyId = policy ? policy.id : undefined;
@@ -281,7 +293,7 @@ export class BookingService {
         productId: data.tripId,
         quantity: 1,
         item_name: `${p.fullName} = Trip from ${trip.originCity.cityName} -> ${trip.destinationCity.cityName}`,
-        unit_price: Number(trip.baseFare),
+        unit_price: trip.baseFare.toNumber(),
       };
     });
 
@@ -291,10 +303,10 @@ export class BookingService {
     // ---------------------------------------------------
     // Transaction 1: hold the seats. Short; no external calls inside.
     // ---------------------------------------------------
-    const bookingId = await this.dataSource.transaction(async (manager) => {
+    const bookingId = await this.prisma.$transaction(async (tx) => {
       // The trip loaded above is only used for display values; re-check the
-      // status inside the transaction and never write that stale entity back.
-      const currentTrip = await manager.findOne(Trip, {
+      // status inside the transaction and never write that stale row back.
+      const currentTrip = await tx.trip.findUnique({
         where: { id: trip.id },
         select: { id: true, status: true },
       });
@@ -303,7 +315,7 @@ export class BookingService {
         throw new NotFoundException(`Invalid trip`);
       }
 
-      this.assertTripBookable(currentTrip.status);
+      this.assertTripBookable(currentTrip.status as string as TripStatus);
 
       const requestedPassengers = [...data.passengers].sort((a, b) =>
         a.seatNumber.localeCompare(b.seatNumber),
@@ -311,7 +323,7 @@ export class BookingService {
 
       // Locks every requested seat of THIS trip (400 if missing, 409 if taken).
       const lockedSeats = await this.seatInventory.lockAvailableSeats(
-        manager,
+        tx,
         trip.id,
         requestedPassengers.map((passenger) => passenger.seatNumber),
       );
@@ -321,7 +333,7 @@ export class BookingService {
       );
 
       // fee calculation can be changed based on the discussion I will have with the team
-      const farePerPassenger = Number(trip.currentFare ?? trip.baseFare);
+      const farePerPassenger = trip.currentFare.toNumber();
       const platformFeePerPassenger = 7.5;
 
       const fare = farePerPassenger * requestedPassengers.length;
@@ -331,49 +343,49 @@ export class BookingService {
       const totalAmount = fare + platformFee;
 
       // create booking
-      const newBooking = manager.create(Booking, {
-        bookingType: BookingType.SELF,
-        status: BookingStatus.PENDING,
-        fare,
-        platformFee,
-        totalAmount,
-        bookingTime: now,
-        expiresAt,
-        tripId: trip.id,
-        cancellationPolicyId: policyId
+      const savedBooking = await tx.booking.create({
+        data: {
+          bookingType: BookingType.SELF as string as DbBookingType,
+          status: dbBookingStatus(BookingStatus.PENDING),
+          fare,
+          platformFee,
+          totalAmount,
+          expiresAt,
+          tripId: trip.id,
+          cancellationPolicyId: policyId,
+        },
+        select: { id: true },
       });
-
-      const savedBooking = await manager.save(Booking, newBooking);
 
       for (const passengerData of requestedPassengers) {
         const tripSeat = seatByNumber.get(passengerData.seatNumber)!;
 
-        const _passenger = manager.create(Passenger, {
-          phoneNumber: passengerData.phone,
-          fullName: passengerData.fullName,
-          idNumber: passengerData.idNumber,
+        const passenger = await tx.passenger.create({
+          data: {
+            phoneNumber: passengerData.phone,
+            fullName: passengerData.fullName,
+            idNumber: passengerData.idNumber,
+          },
+          select: { id: true },
         });
 
-        const passenger = await manager.save(Passenger, _passenger);
-
-        const bookingPassenger = manager.create(BookingPassenger, {
-          bookingId: savedBooking.id,
-          passengerId: passenger.id,
-          tripSeatId: tripSeat.id,
-          seatNumber: passengerData.seatNumber,
-          fare: farePerPassenger,
-          platformFee: platformFeePerPassenger,
-          totalAmount: farePerPassenger + platformFeePerPassenger,
-          isBoarded: false,
+        await tx.bookingPassenger.create({
+          data: {
+            bookingId: savedBooking.id,
+            passengerId: passenger.id,
+            tripSeatId: tripSeat.id,
+            seatNumber: passengerData.seatNumber,
+            platformFee: platformFeePerPassenger,
+            totalAmount: farePerPassenger + platformFeePerPassenger,
+            isBoarded: false,
+          },
         });
-
-        await manager.save(BookingPassenger, bookingPassenger);
       }
 
       // AVAILABLE → HELD for exactly these seats of this trip, owned by this
       // booking; decrements this trip's counter once.
       await this.seatInventory.holdSeats(
-        manager,
+        tx,
         trip.id,
         lockedSeats.map((seat) => seat.id),
         savedBooking.id,
@@ -381,7 +393,7 @@ export class BookingService {
       );
 
       return savedBooking.id;
-    });
+    }, TX_OPTIONS);
 
     // ---------------------------------------------------
     // Create the StarPay order after the seats are committed as held.
@@ -391,7 +403,7 @@ export class BookingService {
       result = await axios.post<StarPayCreateOrderResponse>(
         process.env.STARPAY_PAYMENT_URL!,
         {
-          amount: trip.baseFare * data.passengers.length,
+          amount: trip.baseFare.toNumber() * data.passengers.length,
           description: `${trip.originCity.cityName} -> ${trip.destinationCity.cityName}`,
           currency: 'ETB',
           customerName: data.contactPersonName,
@@ -433,30 +445,28 @@ export class BookingService {
       );
     }
 
-    const saved = await this.bookingRepo
-      .createQueryBuilder()
-      .update(Booking)
-      .set({ orderNumber: String(orderId) })
-      .where('id = :bookingId', { bookingId })
-      .andWhere('status = :status', { status: BookingStatus.PENDING })
-      .andWhere('"orderNumber" IS NULL')
-      .execute();
+    const saved = await this.prisma.booking.updateMany({
+      where: {
+        id: bookingId,
+        status: dbBookingStatus(BookingStatus.PENDING),
+        orderNumber: null,
+      },
+      data: { orderNumber: String(orderId) },
+    });
 
-    if (saved.affected !== 1) {
+    if (saved.count !== 1) {
       // The booking left PENDING in the moments since the hold committed. The
       // StarPay order exists, so a payment may still arrive: flag it.
       this.logger.error(
         `StarPay order ${String(orderId)} created but booking ${bookingId} is no longer pending`,
       );
-      await this.bookingRepo
-        .createQueryBuilder()
-        .update(Booking)
-        .set({
+      await this.prisma.booking.updateMany({
+        where: { id: bookingId },
+        data: {
           reviewRequired: true,
           reviewReason: `StarPay order ${String(orderId)} created after the booking left pending`,
-        })
-        .where('id = :bookingId', { bookingId })
-        .execute();
+        },
+      });
     }
 
     return result.data;
@@ -490,14 +500,13 @@ export class BookingService {
 
     let outcome: PaymentCallbackOutcome;
     try {
-      outcome = await this.dataSource.transaction(async (manager) => {
-        const bookings = await manager
-          .getRepository(Booking)
-          .createQueryBuilder('booking')
-          .where('booking.orderNumber = :billRefNo', { billRefNo })
-          .orderBy('booking.id', 'ASC')
-          .setLock('pessimistic_write')
-          .getMany();
+      outcome = await this.prisma.$transaction(async (tx) => {
+        const bookings = await tx.$queryRaw<LockedBooking[]>`
+          SELECT id, status::text AS status, "tripId"
+          FROM bookings
+          WHERE "orderNumber" = ${billRefNo}
+          ORDER BY id ASC
+          FOR UPDATE`;
 
         if (bookings.length === 0) {
           return 'unmatched';
@@ -506,7 +515,7 @@ export class BookingService {
         if (bookings.length > 1) {
           for (const duplicate of bookings) {
             await this.flagForReview(
-              manager,
+              tx,
               duplicate.id,
               `Payment callback (${status}) matched ${bookings.length} bookings with the same order number`,
             );
@@ -517,20 +526,20 @@ export class BookingService {
         const booking = bookings[0];
 
         if (status === 'PAID') {
-          return this.applyPaidCallback(manager, booking, notifications);
+          return this.applyPaidCallback(tx, booking, notifications);
         }
 
         if (status === 'FAILED') {
-          return this.applyFailedCallback(manager, booking);
+          return this.applyFailedCallback(tx, booking);
         }
 
         await this.flagForReview(
-          manager,
+          tx,
           booking.id,
           `Unrecognised payment status "${status}"`,
         );
         return 'review_required';
-      });
+      }, TX_OPTIONS);
     } catch (error) {
       this.logger.error(
         `Payment callback for order ${billRefNo} failed: ${(error as Error)?.message}`,
@@ -566,8 +575,8 @@ export class BookingService {
   // ---------------------------------------------------------
 
   private async applyPaidCallback(
-    manager: EntityManager,
-    booking: Booking,
+    tx: Tx,
+    booking: LockedBooking,
     notifications: PendingNotification[],
   ): Promise<PaymentCallbackOutcome> {
     // Idempotent: a repeated PAID callback changes nothing and sends nothing.
@@ -583,42 +592,43 @@ export class BookingService {
       // Expired or cancelled: its seats may have been resold. Never revive it
       // (decision Q4: manual review).
       await this.flagForReview(
-        manager,
+        tx,
         booking.id,
         `Payment received for ${booking.status} booking`,
       );
       return 'review_required';
     }
 
-    const trip = await manager.findOne(Trip, {
+    const trip = await tx.trip.findUnique({
       where: { id: booking.tripId },
       select: { id: true, status: true },
     });
+    const tripStatus = trip?.status as string as TripStatus | undefined;
 
     if (
       !trip ||
-      trip.status === TripStatus.CANCELLED ||
-      trip.status === TripStatus.COMPLETED
+      tripStatus === TripStatus.CANCELLED ||
+      tripStatus === TripStatus.COMPLETED
     ) {
       await this.flagForReview(
-        manager,
+        tx,
         booking.id,
-        `Payment received but the trip is ${trip ? trip.status : 'missing'}`,
+        `Payment received but the trip is ${trip ? tripStatus : 'missing'}`,
       );
       return 'review_required';
     }
 
-    const bookingPassengers = await manager.find(BookingPassenger, {
+    const bookingPassengers = await tx.bookingPassenger.findMany({
       where: { bookingId: booking.id },
-      relations: ['passenger'],
-      order: { id: 'ASC' },
+      include: { passenger: true },
+      orderBy: { id: 'asc' },
     });
 
     const seatIds = bookingPassengers.map((item) => item.tripSeatId);
 
     // Locks only seats that are on the booking's own trip.
     const seats = await this.seatInventory.lockBookingSeats(
-      manager,
+      tx,
       booking.tripId,
       seatIds,
     );
@@ -630,20 +640,20 @@ export class BookingService {
     );
 
     if (problem) {
-      await this.flagForReview(manager, booking.id, problem);
+      await this.flagForReview(tx, booking.id, problem);
       return 'review_required';
     }
 
     // HELD → BOOKED for exactly these seats of this trip owned by this booking.
     await this.seatInventory.confirmSeats(
-      manager,
+      tx,
       booking.tripId,
       seatIds,
       booking.id,
     );
 
     await this.transitionBooking(
-      manager,
+      tx,
       booking.id,
       [BookingStatus.PENDING],
       BookingStatus.CONFIRMED,
@@ -659,14 +669,13 @@ export class BookingService {
         '0',
       );
 
-      await manager.update(
-        BookingPassenger,
-        { id: bookingPassengers[0].id },
-        { ticketNumber },
-      );
+      await tx.bookingPassenger.update({
+        where: { id: bookingPassengers[0].id },
+        data: { ticketNumber },
+      });
 
       notifications.push({
-        phone: bookingPassengers[i].passenger.phoneNumber,
+        phone: bookingPassengers[i].passenger.phoneNumber as string,
         message: `Dear ${bookingPassengers[i].passenger.fullName}. Ticket no. = ${ticketNumber} and seat no. = ${bookingPassengers[i].seatNumber}`,
       });
     }
@@ -675,8 +684,8 @@ export class BookingService {
   }
 
   private async applyFailedCallback(
-    manager: EntityManager,
-    booking: Booking,
+    tx: Tx,
+    booking: LockedBooking,
   ): Promise<PaymentCallbackOutcome> {
     if (booking.status !== BookingStatus.PENDING) {
       return 'ignored';
@@ -684,7 +693,7 @@ export class BookingService {
 
     // Decision Q2: release the seats immediately.
     await this.releaseBookingHold(
-      manager,
+      tx,
       booking,
       BookingStatus.CANCELLED,
       'Payment failed',
@@ -698,9 +707,9 @@ export class BookingService {
    * Never "repairs" a mismatch by confirming only some seats.
    */
   private findConfirmationProblem(
-    booking: Booking,
-    bookingPassengers: BookingPassenger[],
-    lockedSeats: TripSeat[],
+    booking: LockedBooking,
+    bookingPassengers: { tripSeatId: string; seatNumber: string }[],
+    lockedSeats: LockedSeat[],
   ): string | null {
     if (bookingPassengers.length === 0) {
       return 'Payment received for a booking with no passengers';
@@ -746,12 +755,12 @@ export class BookingService {
    * no longer held by the booking are left untouched and logged.
    */
   private async releaseBookingHold(
-    manager: EntityManager,
-    booking: Booking,
+    tx: Tx,
+    booking: LockedBooking,
     to: BookingStatus.EXPIRED | BookingStatus.CANCELLED,
     reason: string,
   ): Promise<void> {
-    const bookingPassengers = await manager.find(BookingPassenger, {
+    const bookingPassengers = await tx.bookingPassenger.findMany({
       where: { bookingId: booking.id },
       select: { id: true, tripSeatId: true },
     });
@@ -759,7 +768,7 @@ export class BookingService {
     const seatIds = bookingPassengers.map((item) => item.tripSeatId);
 
     const released = await this.seatInventory.releaseSeats(
-      manager,
+      tx,
       booking.tripId,
       seatIds,
       booking.id,
@@ -773,16 +782,10 @@ export class BookingService {
       );
     }
 
-    await this.transitionBooking(
-      manager,
-      booking.id,
-      [BookingStatus.PENDING],
-      to,
-      {
-        cancellationTime: new Date(),
-        cancellationReason: reason,
-      },
-    );
+    await this.transitionBooking(tx, booking.id, [BookingStatus.PENDING], to, {
+      cancellationTime: new Date(),
+      cancellationReason: reason,
+    });
   }
 
   /**
@@ -795,25 +798,24 @@ export class BookingService {
     reason: string,
   ): Promise<void> {
     try {
-      await this.dataSource.transaction(async (manager) => {
-        const booking = await manager
-          .getRepository(Booking)
-          .createQueryBuilder('booking')
-          .where('booking.id = :bookingId', { bookingId })
-          .setLock('pessimistic_write')
-          .getOne();
+      await this.prisma.$transaction(async (tx) => {
+        const [booking] = await tx.$queryRaw<LockedBooking[]>`
+          SELECT id, status::text AS status, "tripId"
+          FROM bookings
+          WHERE id = ${bookingId}::uuid
+          FOR UPDATE`;
 
         if (!booking || booking.status !== BookingStatus.PENDING) {
           return;
         }
 
         await this.releaseBookingHold(
-          manager,
+          tx,
           booking,
           BookingStatus.CANCELLED,
           reason,
         );
-      });
+      }, TX_OPTIONS);
     } catch (error) {
       this.logger.error(
         `Could not release the hold of booking ${bookingId}: ${(error as Error)?.message}`,
@@ -823,21 +825,18 @@ export class BookingService {
 
   /** Conditional state change; throws (rolling back) if the state moved. */
   private async transitionBooking(
-    manager: EntityManager,
+    tx: Tx,
     bookingId: string,
     from: BookingStatus[],
     to: BookingStatus,
     fields: BookingTransitionFields = {},
   ): Promise<void> {
-    const result = await manager
-      .createQueryBuilder()
-      .update(Booking)
-      .set({ status: to, ...fields })
-      .where('id = :bookingId', { bookingId })
-      .andWhere('status IN (:...from)', { from })
-      .execute();
+    const result = await tx.booking.updateMany({
+      where: { id: bookingId, status: { in: from.map(dbBookingStatus) } },
+      data: { status: dbBookingStatus(to), ...fields },
+    });
 
-    if (result.affected !== 1) {
+    if (result.count !== 1) {
       throw new ConflictException(
         'Booking state changed during the operation. Nothing was saved.',
       );
@@ -845,16 +844,14 @@ export class BookingService {
   }
 
   private async flagForReview(
-    manager: EntityManager,
+    tx: Tx,
     bookingId: string,
     reason: string,
   ): Promise<void> {
-    await manager
-      .createQueryBuilder()
-      .update(Booking)
-      .set({ reviewRequired: true, reviewReason: reason.slice(0, 500) })
-      .where('id = :bookingId', { bookingId })
-      .execute();
+    await tx.booking.updateMany({
+      where: { id: bookingId },
+      data: { reviewRequired: true, reviewReason: reason.slice(0, 500) },
+    });
   }
 
   private assertTripBookable(status: TripStatus) {

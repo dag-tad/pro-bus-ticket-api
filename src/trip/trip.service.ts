@@ -4,175 +4,198 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { InjectRepository } from '@nestjs/typeorm';
 import { CreateTripDTO } from 'src/dto/create-trip.dto';
 import { PaginationDto } from 'src/dto/pagination.dto';
-import { BusModel, SeatLayout } from 'src/entity/bus-model.entity';
-import { Bus } from 'src/entity/bus.entity';
-import { DriverBus } from 'src/entity/driver-bus.entity';
-import { Driver } from 'src/entity/driver.entity';
-import { Route } from 'src/entity/route.entity';
-import { TransportCompany } from 'src/entity/transport-company.entity';
-import { TripSeat } from 'src/entity/trip-seat.entity';
-import { Trip } from 'src/entity/trip.entity';
-import { User } from 'src/entity/user.entity';
-import { BusStatus } from 'src/enums/bus-status.enum';
 import { TripStatus } from 'src/enums/trip-status.enum';
 import { PaginatedResponse } from 'src/interfaces/paginatedResponse.interface';
-import { DataSource, Repository } from 'typeorm';
+import { PrismaService } from 'src/prisma/prisma.service';
+import { Prisma } from 'src/generated/prisma/client';
+import {
+  BusStatus as DbBusStatus,
+  TripStatus as DbTripStatus,
+} from 'src/generated/prisma/enums';
+import {
+  citySelect,
+  terminalSelect,
+  toCityResponse,
+  toTransportCompanyResponse,
+  userPublicSelect,
+} from 'src/prisma/selects';
+import { formatDecimal } from 'src/prisma/decimal';
+import { buildPaginatedResponse, toSkipTake } from 'src/common/pagination';
+
+/** Relations returned by the trip list (TypeORM's leftJoinAndSelect set). */
+const tripListInclude = {
+  driver: { include: { user: { select: userPublicSelect } } },
+  bus: true,
+  originCity: { select: citySelect },
+  destinationCity: { select: citySelect },
+  originTerminal: { select: terminalSelect },
+  destinationTerminal: { select: terminalSelect },
+} satisfies Prisma.TripInclude;
+
+const tripSearchInclude = {
+  ...tripListInclude,
+  company: true,
+} satisfies Prisma.TripInclude;
+
+const tripDetailInclude = {
+  ...tripListInclude,
+  bus: { include: { model: true } },
+  route: true,
+} satisfies Prisma.TripInclude;
+
+type TripRow = Prisma.TripGetPayload<object>;
+type TripListRow = Prisma.TripGetPayload<{ include: typeof tripListInclude }>;
+
+type Money<T, K extends keyof T> = Omit<T, K> & { [P in K]: string };
+
+function formatTrip<T extends TripRow>(trip: T) {
+  return {
+    ...trip,
+    baseFare: formatDecimal(trip.baseFare),
+    currentFare: formatDecimal(trip.currentFare),
+  };
+}
+
+function formatTripRelations<T extends TripListRow>(trip: T) {
+  return {
+    ...formatTrip(trip),
+    originCity: toCityResponse(trip.originCity),
+    destinationCity: toCityResponse(trip.destinationCity),
+  };
+}
+
+function formatRoute<T extends { price: Prisma.Decimal }>(
+  route: T,
+): Money<T, 'price'> {
+  return { ...route, price: formatDecimal(route.price) };
+}
+
+export type TripListItem = ReturnType<typeof formatTripRelations<TripListRow>>;
+
+/** The numbered seats of a bus seat layout (rows of cells). */
+function seatNumbersOf(seatLayout: Prisma.JsonValue): string[] {
+  const rows = seatLayout as unknown as {
+    type: string;
+    seatNumber: string | null | undefined;
+  }[][];
+  const seatNumbers: string[] = [];
+  // A layout that is not a list of rows fails here, as it did under TypeORM.
+  rows.forEach((row) => {
+    row.forEach((cell) => {
+      if (cell.seatNumber) {
+        seatNumbers.push(cell.seatNumber);
+      }
+    });
+  });
+  return seatNumbers;
+}
 
 @Injectable()
 export class TripService {
-  constructor(
-    @InjectRepository(Trip) private repo: Repository<Trip>,
-    @InjectRepository(Bus) private busRepo: Repository<Bus>,
-    @InjectRepository(DriverBus)
-    private driverBusRepository: Repository<DriverBus>,
-    @InjectRepository(Driver) private driverRepo: Repository<Driver>,
-    @InjectRepository(BusModel) private modelRepo: Repository<BusModel>,
-    @InjectRepository(User) private userRepo: Repository<User>,
-    @InjectRepository(TransportCompany)
-    private companyRepo: Repository<TransportCompany>,
-    @InjectRepository(Route) private routeRepo: Repository<Route>,
-    private readonly dataSource: DataSource,
-  ) {}
+  constructor(private readonly prisma: PrismaService) {}
 
-  async findAllTrips(options: PaginationDto, companyId?: string): Promise<any> {
-    const { page = 1, limit = 10, search, sortBy, sortOrder } = options;
-    const skip = (page - 1) * limit;
+  async findAllTrips(
+    options: PaginationDto,
+    companyId?: string,
+  ): Promise<TripListItem[]> {
+    void options;
+    // TypeORM compared `companyId = NULL` without a company: no trips.
+    if (!companyId) return [];
 
-    const trips = await this.repo
-      .createQueryBuilder('trip')
-      .leftJoinAndSelect('trip.driver', 'driver')
-      .leftJoinAndSelect('driver.user', 'user')
-      .leftJoinAndSelect('trip.bus', 'bus')
-      .leftJoinAndSelect('trip.originCity', 'originCity')
-      .leftJoinAndSelect('trip.destinationCity', 'destinationCity')
-      .leftJoinAndSelect('trip.originTerminal', 'originTerminal')
-      .leftJoinAndSelect('trip.destinationTerminal', 'destinationTerminal')
-      .where('trip.companyId = :companyId', { companyId })
-      .orderBy('trip.departureTime', 'ASC')
-      .getMany();
+    const trips = await this.prisma.trip.findMany({
+      where: { companyId },
+      include: tripListInclude,
+      orderBy: [{ departureTime: 'asc' }, { id: 'asc' }],
+    });
 
-    return trips;
+    return trips.map((trip) => formatTripRelations(trip));
   }
 
+  /** Not routed by TripController. */
   async searchTrips(
     options: PaginationDto & {
       departureCityId: string;
       arrivalCityId: string;
       departureDate: string;
     },
-  ): Promise<any> {
-    console.log('----------------------------');
-    const {
-      page = 1,
-      limit = 10,
-      search,
-      sortBy,
-      sortOrder,
-      departureCityId,
-      arrivalCityId,
-      departureDate,
-    } = options;
-    const skip = (page - 1) * limit;
+  ) {
+    const { departureCityId, arrivalCityId } = options;
+    if (!departureCityId || !arrivalCityId) return [];
 
-    const trips = await this.repo
-      .createQueryBuilder('trip')
-      .leftJoinAndSelect('trip.driver', 'driver')
-      .leftJoinAndSelect('trip.company', 'company')
-      .leftJoinAndSelect('driver.user', 'user')
-      .leftJoinAndSelect('trip.bus', 'bus')
-      .leftJoinAndSelect('trip.originCity', 'originCity')
-      .leftJoinAndSelect('trip.destinationCity', 'destinationCity')
-      .leftJoinAndSelect('trip.originTerminal', 'originTerminal')
-      .leftJoinAndSelect('trip.destinationTerminal', 'destinationTerminal')
-      .where('originCity.id = :departureCityId', { departureCityId })
-      .andWhere('destinationCity.id = :arrivalCityId', { arrivalCityId })
-      .orderBy('trip.departureTime', 'ASC')
-      .getMany();
+    const trips = await this.prisma.trip.findMany({
+      where: {
+        originCityId: departureCityId,
+        destinationCityId: arrivalCityId,
+      },
+      include: tripSearchInclude,
+      orderBy: [{ departureTime: 'asc' }, { id: 'asc' }],
+    });
 
-    console.log(JSON.stringify(trips[0].bus.seatLayout, null, 2));
-    return trips;
+    return trips.map((trip) => ({
+      ...formatTripRelations(trip),
+      company: toTransportCompanyResponse(trip.company),
+    }));
   }
 
-  async getDetail(id: string, companyId: string): Promise<any> {
-    const trips = await this.repo
-      .createQueryBuilder('trip')
-      .leftJoinAndSelect('trip.driver', 'driver')
-      .leftJoinAndSelect('driver.user', 'user')
-      .leftJoinAndSelect('trip.bus', 'bus')
-      .leftJoinAndSelect('bus.model', 'model')
-      .leftJoinAndSelect('trip.originCity', 'originCity')
-      .leftJoinAndSelect('trip.route', 'route')
-      .leftJoinAndSelect('trip.destinationCity', 'destinationCity')
-      .leftJoinAndSelect('trip.originTerminal', 'originTerminal')
-      .leftJoinAndSelect('trip.destinationTerminal', 'destinationTerminal')
-      .where('trip.companyId = :companyId', { companyId })
-      .andWhere('trip.id = :id', { id })
-      .orderBy('trip.departureTime', 'ASC')
-      .getOne();
+  async getDetail(id: string, companyId: string) {
+    if (!companyId) return null;
 
-    return trips;
+    const trip = await this.prisma.trip.findFirst({
+      where: { id, companyId },
+      include: tripDetailInclude,
+    });
+
+    if (!trip) return null;
+
+    return {
+      ...formatTripRelations(trip),
+      route: formatRoute(trip.route),
+    };
   }
 
   async findAllBusses(
     options: PaginationDto & { departureDate: string },
     companyId: string,
-  ): Promise<any> {
-    const { page = 1, limit = 100, search, sortBy, sortOrder } = options;
-    const skip = (page - 1) * limit;
+  ): Promise<PaginatedResponse<unknown>> {
+    const { page = 1, limit = 100 } = options;
 
     const date = options.departureDate.split('T')[0];
     const startOfDay = new Date(`${date}T00:00:00`);
     const endOfDay = new Date(`${date}T23:59:59.999`);
 
-    // Find buses already scheduled on the requested date
-    const scheduledTrips = await this.repo
-      .createQueryBuilder('trip')
-      .select('trip.busId', 'busId')
-      .where('trip.status = :status', {
-        status: TripStatus.SCHEDULED,
-      })
-      .andWhere('trip.companyId = :companyId', {
+    // TypeORM compared `companyId = NULL` without a company: no buses.
+    if (!companyId) return buildPaginatedResponse([], 0, page, limit);
+
+    // Buses already scheduled on the requested date
+    const scheduledTrips = await this.prisma.trip.findMany({
+      where: {
+        status: TripStatus.SCHEDULED as string as DbTripStatus,
         companyId,
-      })
-      .andWhere('trip.departureTime BETWEEN :startOfDay AND :endOfDay', {
-        startOfDay,
-        endOfDay,
-      })
-      .getRawMany();
+        departureTime: { gte: startOfDay, lte: endOfDay },
+      },
+      select: { busId: true },
+    });
 
-    const scheduledBusIds = scheduledTrips.map((t) => t.busId);
+    const where: Prisma.BusWhereInput = {
+      companyId,
+      status: DbBusStatus.active,
+      id: { notIn: scheduledTrips.map((t) => t.busId) },
+    };
 
-    const query = this.busRepo
-      .createQueryBuilder('bus')
-      .leftJoinAndSelect('bus.model', 'model')
-      .leftJoinAndSelect('bus.driverBuses', 'driverBus')
-      .leftJoinAndSelect('driverBus.driver', 'driver')
-      .leftJoinAndSelect('driver.user', 'user')
-      .where('bus.companyId = :companyId', {
-        companyId,
-      })
-      .andWhere('bus.status = :status', {
-        status: BusStatus.ACTIVE,
-      });
-
-    if (scheduledBusIds.length) {
-      query.andWhere('bus.id NOT IN (:...scheduledBusIds)', {
-        scheduledBusIds,
-      });
-    }
-
-    const [data, totalItems] = await query
-      // .orderBy(`bus.${sortBy}`, sortOrder)
-      .skip(skip)
-      .take(limit)
-      .getManyAndCount();
-
-    const totalPages = Math.ceil(totalItems / limit!);
-    const hasNextPage = page! < totalPages;
-    const hasPreviousPage = page! > 1;
+    const [data, totalItems] = await Promise.all([
+      this.prisma.bus.findMany({
+        where,
+        include: {
+          model: true,
+          driverBuses: { include: { driver: { include: { user: true } } } },
+        },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        ...toSkipTake(page, limit),
+      }),
+      this.prisma.bus.count({ where }),
+    ]);
 
     const busses = data.map((bus) => {
       const activeAssignment = bus.driverBuses.find((d) => d.isActive);
@@ -200,17 +223,7 @@ export class TripService {
       };
     });
 
-    return {
-      data: busses,
-      meta: {
-        limit: limit!,
-        totalItems,
-        totalPages,
-        hasNextPage,
-        hasPreviousPage,
-        page: page!,
-      },
-    };
+    return buildPaginatedResponse(busses, totalItems, page, limit);
   }
 
   async getStats(
@@ -221,21 +234,14 @@ export class TripService {
     // Count for each status individually
     const counts = await Promise.all(
       statuses.map(async (status) => {
-        const count = await this.repo.count({
-          where: {
-            companyId: companyId,
-            status: status,
-          },
+        const count = await this.prisma.trip.count({
+          where: { companyId, status: status as string as DbTripStatus },
         });
         return { status, count };
       }),
     );
 
-    const totalTrips = await this.repo.count({
-      where: {
-        companyId,
-      },
-    });
+    const totalTrips = await this.prisma.trip.count({ where: { companyId } });
 
     return [{ status: 'total_trips', count: totalTrips }, ...counts];
   }
@@ -247,61 +253,62 @@ export class TripService {
   }) {
     const { userId, trip: _trip, companyId } = data;
 
-    let user: User | null = null;
-    if (userId) {
-      user = await this.userRepo.findOne({
-        where: { id: userId },
-      });
+    if (!userId) return undefined;
 
-      if (!user) {
-        throw new ForbiddenException(`Forbbiden or session timeout`);
-      }
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true },
+    });
 
-      const existingCompany = await this.companyRepo.findOne({
-        where: { id: companyId },
-      });
+    if (!user) {
+      throw new ForbiddenException(`Forbbiden or session timeout`);
+    }
 
-      if (!existingCompany) {
-        return new NotFoundException(`Company not found.`);
-      }
+    const existingCompany = companyId
+      ? await this.prisma.transportCompany.findUnique({
+          where: { id: companyId },
+        })
+      : null;
 
-      const existingBus = await this.busRepo.findOne({
-        where: { id: _trip.busId },
-        relations: {
-          model: true,
-        },
-      });
+    if (!existingCompany) {
+      return new NotFoundException(`Company not found.`);
+    }
 
-      if (!existingBus) {
-        return new BadRequestException(
-          `Bus with id = ${_trip.busId} not found`,
-        );
-      }
+    const existingBus = _trip.busId
+      ? await this.prisma.bus.findUnique({
+          where: { id: _trip.busId },
+          include: { model: true },
+        })
+      : null;
 
-      const existingDriver = await this.driverRepo.findOne({
-        where: {
-          id: _trip.driverId,
-        },
-      });
+    if (!existingBus) {
+      return new BadRequestException(`Bus with id = ${_trip.busId} not found`);
+    }
 
-      if (!existingDriver) {
-        throw new BadRequestException(
-          `Driver with id = ${_trip.driverId} not found`,
-        );
-      }
+    const existingDriver = _trip.driverId
+      ? await this.prisma.driver.findUnique({ where: { id: _trip.driverId } })
+      : null;
 
-      const existingRoute = await this.routeRepo.findOne({
-        where: { id: _trip.routeId },
-      });
+    if (!existingDriver) {
+      throw new BadRequestException(
+        `Driver with id = ${_trip.driverId} not found`,
+      );
+    }
 
-      if (!existingRoute) {
-        return new BadRequestException(
-          `Route with id = ${_trip.busId} not found`,
-        );
-      }
+    const existingRoute = _trip.routeId
+      ? await this.prisma.route.findUnique({ where: { id: _trip.routeId } })
+      : null;
 
-      const result = await this.dataSource.transaction(async (tx) => {
-        const trip = await tx.save(Trip, {
+    if (!existingRoute) {
+      // The message names the bus id, as before.
+      return new BadRequestException(
+        `Route with id = ${_trip.busId} not found`,
+      );
+    }
+
+    const trip = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.trip.create({
+        data: {
           originCityId: _trip.originCityId,
           destinationCityId: _trip.destinationCityId,
           originTerminalId: _trip.originTerminalId,
@@ -317,56 +324,31 @@ export class TripService {
           availableSeats: existingBus.model.totalSeats,
           bookedSeats: 0,
 
-          status: TripStatus.SCHEDULED,
+          status: TripStatus.SCHEDULED as string as DbTripStatus,
 
-          driver: existingDriver,
-          bus: existingBus,
-          company: existingCompany,
-          route: existingRoute,
-
-          // createdById: userId,
-        });
-
-        const seatNumbers: string[] = [];
-        const data = trip.bus.seatLayout as unknown as {
-          type: string;
-          seatNumber: string | null | undefined;
-        }[][];
-        
-        data.forEach(
-          (
-            item: {
-              type: string;
-              seatNumber: string | null | undefined;
-            }[],
-          ) => {
-            item.forEach(
-              (i: { type: string; seatNumber: string | null | undefined }) => {
-                if (i.seatNumber) {
-                  seatNumbers.push(i.seatNumber);
-                }
-              },
-            );
-          },
-        );
-        
-        const tripSeats = seatNumbers.map(seatNumber => {
-          return {
-            tripId: trip.id,
-            seatNumber: seatNumber,
-          }
-        })
-
-        await tx.save(TripSeat, tripSeats)
-        return trip;
+          driverId: existingDriver.id,
+          busId: existingBus.id,
+          companyId: existingCompany.id,
+          routeId: existingRoute.id,
+        },
       });
 
-      return result;
-      // const savedTrip = await this.repo.save(newTrip);
+      await tx.tripSeat.createMany({
+        data: seatNumbersOf(existingBus.seatLayout).map((seatNumber) => ({
+          tripId: created.id,
+          seatNumber,
+        })),
+      });
 
-      // return await this.repo.findOne({
-      //   where: { id: savedTrip.id },
-      // });
-    }
+      return created;
+    });
+
+    return {
+      ...formatTrip(trip),
+      driver: existingDriver,
+      bus: existingBus,
+      company: toTransportCompanyResponse(existingCompany),
+      route: formatRoute(existingRoute),
+    };
   }
 }

@@ -14,7 +14,7 @@ import { ApiOperation } from '@nestjs/swagger';
 import { RequireAccess } from 'src/decorators/access.decorator';
 import { CurrentUser } from 'src/decorators/current-user.decorator';
 import { PaginationDto } from 'src/dto/pagination.dto';
-import { User } from 'src/entity/user.entity';
+import type { User } from 'src/generated/prisma/client';
 import { REALM } from 'src/enums/realm.enum';
 import { ROLE } from 'src/enums/role.enum';
 import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';

@@ -15,7 +15,7 @@ import { REALM } from 'src/enums/realm.enum';
 import { ROLE } from 'src/enums/role.enum';
 import { ApiBody, ApiOperation, ApiParam, ApiResponse } from '@nestjs/swagger';
 import { CurrentUser } from 'src/decorators/current-user.decorator';
-import { User } from 'src/entity/user.entity';
+import type { User } from 'src/generated/prisma/client';
 import { CreateTerminalDTO } from 'src/dto/create-terminal.dto';
 import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
 import { PaginationDto } from 'src/dto/pagination.dto';

@@ -2,6 +2,7 @@ import { Prisma } from '../generated/prisma/client';
 import { formatDecimal } from './decimal';
 import { regionFromPrisma } from './region';
 import { REGION } from '../enums/region.enum';
+import { Gender, Realm, Role } from '../generated/prisma/enums';
 
 /**
  * Field selections that reproduce what the TypeORM entities returned. TypeORM only
@@ -51,6 +52,69 @@ export const userPublicSelect = {
   createdById: true,
   companyId: true,
 } satisfies Prisma.UserSelect;
+
+export type UserPublicRow = Prisma.UserGetPayload<{
+  select: typeof userPublicSelect;
+}>;
+
+/** The user's own fields plus a summary of their company (users without one get none). */
+export interface UserCompanyDetail {
+  id: string;
+  firstName: string;
+  lastName: string;
+  realm: Realm;
+  role: Role;
+  email: string | null;
+  phone: string;
+  gender: Gender | null;
+  enable2FA: boolean;
+  createdAt: Date;
+  enabled: boolean;
+  profilePictureUrl?: string | null;
+  companyId: string | null;
+  companyName?: string;
+  companyPhone?: string;
+  companyRegion?: string;
+  companyCity?: string;
+}
+
+export const userCompanySelect = {
+  ...userPublicSelect,
+  company: {
+    select: { name: true, phoneNumber: true, city: true, region: true },
+  },
+} satisfies Prisma.UserSelect;
+
+type UserCompanyRow = Prisma.UserGetPayload<{
+  select: typeof userCompanySelect;
+}>;
+
+export function toUserCompanyDetail(
+  user: UserCompanyRow,
+  withProfilePicture: boolean,
+): UserCompanyDetail {
+  return {
+    id: user.id,
+    firstName: user.firstName,
+    lastName: user.lastName,
+    realm: user.realm,
+    role: user.role,
+    email: user.email,
+    phone: user.phone,
+    gender: user.gender,
+    enable2FA: user.enable2FA,
+    createdAt: user.createdAt,
+    enabled: user.enabled,
+    ...(withProfilePicture
+      ? { profilePictureUrl: user.profilePictureUrl }
+      : {}),
+    companyId: user.companyId,
+    companyName: user.company?.name,
+    companyPhone: user.company?.phoneNumber,
+    companyCity: user.company?.city,
+    companyRegion: user.company?.region,
+  };
+}
 
 /** Terminal entity columns (no cityId). */
 export const terminalSelect = {

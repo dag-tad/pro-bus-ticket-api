@@ -48,7 +48,7 @@ function toTierResponse(tier: TierRow): CancellationPolicyTierResponse {
   };
 }
 
-function toPolicyResponse(
+export function toPolicyResponse(
   policy: PolicyWithRelationsRow,
 ): CancellationPolicyResponse {
   return {

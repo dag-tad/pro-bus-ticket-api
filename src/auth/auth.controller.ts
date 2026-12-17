@@ -24,7 +24,7 @@ import { ApiBody, ApiOperation, ApiResponse } from '@nestjs/swagger';
 import type { Response } from 'express';
 import { RequireAccess } from 'src/decorators/access.decorator';
 import { CurrentUser } from 'src/decorators/current-user.decorator';
-import { User } from 'src/entity/user.entity';
+import type { User } from 'src/generated/prisma/client';
 @Controller('auth')
 export class AuthController {
   constructor(

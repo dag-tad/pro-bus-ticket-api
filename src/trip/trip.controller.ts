@@ -10,7 +10,7 @@ import { AccessTokenJWTGuard } from 'src/auth/guard/access-token-jwt.guard';
 import { AccessGuard } from 'src/auth/guard/access.guard';
 import { TripService } from './trip.service';
 import { CurrentUser } from 'src/decorators/current-user.decorator';
-import { User } from 'src/entity/user.entity';
+import type { User } from 'src/generated/prisma/client';
 import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
 import { PaginationDto } from 'src/dto/pagination.dto';
 import { RequireAccess } from 'src/decorators/access.decorator';
@@ -35,7 +35,7 @@ export class TripController {
     @CurrentUser() user: User,
     @Query(new NormalizeQueryPipe()) options: PaginationDto,
   ) {
-    return await this.service.findAllTrips(options, user.companyId);
+    return await this.service.findAllTrips(options, user.companyId ?? undefined);
   }
 
   @ApiOperation({ summary: 'fetch busses' })
