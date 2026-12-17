@@ -30,6 +30,12 @@ import { DriverStatus } from 'src/enums/driver-status.enum';
 import { CompanyStatus } from 'src/enums/transport-company.enum';
 import type { User } from 'src/generated/prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { Reflector } from '@nestjs/core';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
+import { ACCESS_KEY } from 'src/decorators/access.decorator';
+import { TransportCompanyController } from 'src/transport-company/transport-company.controller';
+import { UpdateTransportCompanyStatusDTO } from 'src/dto/update-transport-company-status.dto';
 import {
   resetSchemaFromMigrations,
   testDatabaseUrl,
@@ -723,10 +729,18 @@ describe('TransportCompany writes', () => {
 
   it('updateStatus: known and unknown id', async () => {
     expect(
-      await s.companies.updateStatus(ids.company2, CompanyStatus.ACTIVE),
+      await s.companies.updateStatus(
+        ids.company2,
+        CompanyStatus.ACTIVE,
+        ids.admin,
+      ),
     ).toMatchSnapshot();
     expect(
-      await s.companies.updateStatus(randomUUID(), CompanyStatus.ACTIVE),
+      await s.companies.updateStatus(
+        randomUUID(),
+        CompanyStatus.ACTIVE,
+        ids.admin,
+      ),
     ).toMatchSnapshot();
     expect(
       (
@@ -857,5 +871,148 @@ describe('Changes made during the Prisma port (step 4c)', () => {
         select: { tradeName: true, status: true },
       }),
     ).toEqual({ tradeName: 'Selam Express', status: 'ACTIVE' });
+  });
+});
+
+// ---------------------------------------------------------------- F14
+
+describe('F14: only a super admin creates companies and changes their status', () => {
+  const companyRow = (id: string) =>
+    prisma.transportCompany.findUniqueOrThrow({
+      where: { id },
+      select: {
+        status: true,
+        approvedById: true,
+        approvedAt: true,
+        rejectionReason: true,
+        updatedById: true,
+      },
+    });
+
+  it('the routes require the SYSTEM realm and the SUPER_ADMIN role', () => {
+    const reflector = new Reflector();
+    for (const name of ['updateStatus', 'create']) {
+      const handler = Object.getOwnPropertyDescriptor(
+        TransportCompanyController.prototype,
+        name,
+      )?.value as (...args: never[]) => unknown;
+      expect(reflector.get(ACCESS_KEY, handler)).toEqual({
+        realms: ['SYSTEM'],
+        roles: ['SUPER_ADMIN'],
+        mode: 'AND',
+      });
+    }
+  });
+
+  it('rejecting stores the reason; approving records who and when and clears it', async () => {
+    expect(
+      await s.companies.updateStatus(
+        ids.company2,
+        CompanyStatus.REJECTED,
+        ids.admin,
+        '  Licence could not be verified.  ',
+      ),
+    ).toMatchObject({ success: true });
+    expect(await companyRow(ids.company2)).toMatchObject({
+      status: 'REJECTED',
+      rejectionReason: 'Licence could not be verified.',
+      updatedById: ids.admin,
+    });
+
+    const before = Date.now();
+    await s.companies.updateStatus(
+      ids.company2,
+      CompanyStatus.ACTIVE,
+      ids.admin,
+    );
+    const approved = await companyRow(ids.company2);
+    expect(approved).toMatchObject({
+      status: 'ACTIVE',
+      approvedById: ids.admin,
+      rejectionReason: null,
+    });
+    expect(approved.approvedAt!.getTime()).toBeGreaterThanOrEqual(
+      before - 1000,
+    );
+
+    // Suspending keeps the approval record.
+    await s.companies.updateStatus(
+      ids.company2,
+      CompanyStatus.SUSPENDED,
+      ids.admin,
+    );
+    expect(await companyRow(ids.company2)).toMatchObject({
+      status: 'SUSPENDED',
+      approvedById: ids.admin,
+      approvedAt: approved.approvedAt,
+    });
+
+    // Rejecting without a reason is allowed.
+    await s.companies.updateStatus(
+      ids.company2,
+      CompanyStatus.REJECTED,
+      ids.admin,
+    );
+    expect(await companyRow(ids.company2)).toMatchObject({
+      status: 'REJECTED',
+      rejectionReason: null,
+    });
+  });
+
+  it('a rejection reason with another status is 400 and changes nothing', async () => {
+    const before = await companyRow(ids.company2);
+    expect(
+      await errorOf(() =>
+        s.companies.updateStatus(
+          ids.company2,
+          CompanyStatus.ACTIVE,
+          ids.admin,
+          'not a rejection',
+        ),
+      ),
+    ).toMatchObject({
+      error: 'BadRequestException',
+      status: 400,
+      message: 'A rejection reason is only accepted with the REJECTED status.',
+    });
+    expect(await companyRow(ids.company2)).toEqual(before);
+  });
+
+  it('the status must be a known company status', async () => {
+    const errorsOf = async (body: object) =>
+      (await validate(plainToInstance(UpdateTransportCompanyStatusDTO, body)))
+        .map((e) => e.property)
+        .sort();
+    expect(await errorsOf({ status: 'APPROVED' })).toEqual(['status']);
+    expect(await errorsOf({ status: 'REJECTED', rejectionReason: '' })).toEqual(
+      ['rejectionReason'],
+    );
+    expect(
+      await errorsOf({ status: 'REJECTED', rejectionReason: 'Fake licence' }),
+    ).toEqual([]);
+  });
+
+  it('create records the super admin on the company and its first admin', async () => {
+    const result = (await s.companies.create(
+      ids.admin,
+      newCompany({
+        licenseNumber: 'LIC-14',
+        name: 'Axum Bus',
+        phone: '0966000014',
+        adminEmail: 'admin@axum.test',
+      }),
+    )) as { company: { id: string }; user: { id: string } };
+    expect(
+      await prisma.transportCompany.findUniqueOrThrow({
+        where: { id: result.company.id },
+        select: { createdById: true, status: true },
+      }),
+    ).toEqual({ createdById: ids.admin, status: 'PENDING' });
+    expect(
+      await prisma.user.findUniqueOrThrow({
+        where: { id: result.user.id },
+        select: { createdById: true },
+      }),
+    ).toEqual({ createdById: ids.admin });
   });
 });

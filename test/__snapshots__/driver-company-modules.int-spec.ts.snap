@@ -711,6 +711,7 @@ exports[`TransportCompany writes create: company and its admin user; SMS with th
     "commissionType": "percentage",
     "commissionValue": "5.00",
     "createdAt": "<date>",
+    "createdById": "<admin>",
     "description": "Lake routes",
     "email": "info@abay.test",
     "id": "<uuid>",

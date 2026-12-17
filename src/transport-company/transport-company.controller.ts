@@ -39,6 +39,7 @@ import { CurrentUser } from 'src/decorators/current-user.decorator';
 import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
 import { UpdateTransportCompanyDTO } from 'src/dto/update-transport-company.dto';
 import { TransportCompanyResponse } from 'src/prisma/selects';
+import type { UserActor } from 'src/user/user.service';
 
 @ApiTags('transport-company')
 @Controller('transport-company')
@@ -149,24 +150,26 @@ export class TransportCompanyController {
     return await this.service.updateTransportCompany(id, data, file);
   }
 
+  // Approving, rejecting and suspending companies is a platform decision (F14).
   @Patch('status/:id')
-  @RequireAccess(
-    [REALM.SYSTEM, REALM.TRANSPORT_COMPANY],
-    [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
-  )
+  @RequireAccess([REALM.SYSTEM], [ROLE.SUPER_ADMIN])
   async updateStatus(
     @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() actor: UserActor,
     @Body() statusDto: UpdateTransportCompanyStatusDTO,
   ): Promise<{ success: boolean; message: string }> {
-    const { status } = statusDto;
-    return await this.service.updateStatus(id, status);
+    const { status, rejectionReason } = statusDto;
+    return await this.service.updateStatus(
+      id,
+      status,
+      actor.userId,
+      rejectionReason,
+    );
   }
 
+  // Only a super admin creates companies (F14).
   @Post()
-  @RequireAccess(
-    [REALM.SYSTEM, REALM.TRANSPORT_COMPANY],
-    [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
-  )
+  @RequireAccess([REALM.SYSTEM], [ROLE.SUPER_ADMIN])
   @ApiOperation({ summary: 'Create transport company' })
   @ApiConsumes('multipart/form-data')
   @ApiBody({
@@ -201,11 +204,12 @@ export class TransportCompanyController {
     }),
   )
   async create(
-    @CurrentUser('sub') id: any,
+    @CurrentUser() actor: UserActor,
     @UploadedFile() file: Express.Multer.File | undefined,
     @Body() body: CreateTransportCompanyDTO,
   ) {
-    const result = await this.service.create(id, body, file);
+    // The JWT user has `userId`; `sub` did not exist, so nothing was recorded.
+    const result = await this.service.create(actor.userId, body, file);
 
     return result;
   }

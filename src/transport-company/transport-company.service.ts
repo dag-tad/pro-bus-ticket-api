@@ -156,6 +156,8 @@ export class TransportCompanyService {
   }
 
   /**
+   * Super admins only (audit F14, enforced by the controller); `id` is the
+   * creating super admin, recorded on the company and its first admin.
    * Kept as before: rejections are returned (sent with status 201), not thrown.
    */
   async create(
@@ -209,6 +211,7 @@ export class TransportCompanyService {
             city: data.city,
             subcity: data.subcity,
             woreda: data.woreda,
+            createdById: id,
             createdAt: new Date(),
           },
         });
@@ -293,13 +296,42 @@ export class TransportCompanyService {
     return { success: false, message: 'Company update failed' };
   }
 
+  /**
+   * Super admins only (audit F14, enforced by the controller). Records who
+   * changed the status; approval (ACTIVE) records who approved and when and
+   * clears an earlier rejection reason; REJECTED stores the optional reason.
+   */
   async updateStatus(
     id: string,
     status: CompanyStatus,
+    actorId: string,
+    rejectionReason?: string,
   ): Promise<{ success: boolean; message: string }> {
+    const reason = rejectionReason?.trim();
+    if (reason && status !== CompanyStatus.REJECTED) {
+      throw new BadRequestException(
+        'A rejection reason is only accepted with the REJECTED status.',
+      );
+    }
+
+    const approval =
+      status === CompanyStatus.ACTIVE
+        ? {
+            approvedById: actorId,
+            approvedAt: new Date(),
+            rejectionReason: null,
+          }
+        : status === CompanyStatus.REJECTED
+          ? { rejectionReason: reason || null }
+          : {};
+
     const result = await this.prisma.transportCompany.updateMany({
       where: { id },
-      data: { status: status as string as DbCompanyStatus },
+      data: {
+        status: status as string as DbCompanyStatus,
+        updatedById: actorId,
+        ...approval,
+      },
     });
 
     if (result.count > 0) {
