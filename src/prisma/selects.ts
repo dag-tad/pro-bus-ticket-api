@@ -130,6 +130,49 @@ export const terminalSelect = {
   updatedAt: true,
 } satisfies Prisma.TerminalSelect;
 
+/**
+ * Company fields anyone may see (audit F13): the public profile. Licence,
+ * commission, settings, status, subscription and audit ids stay internal.
+ */
+export const companyPublicSelect = {
+  id: true,
+  name: true,
+  tradeName: true,
+  description: true,
+  logoUrl: true,
+  website: true,
+  email: true,
+  phoneNumber: true,
+  alternativePhone: true,
+  region: true,
+  city: true,
+} satisfies Prisma.TransportCompanySelect;
+
+/**
+ * Bus fields shown to passengers before booking (F13): no plate number (shown
+ * only to the ticket holder), no company or audit ids.
+ */
+export const busPublicSelect = {
+  id: true,
+  busNumber: true,
+  status: true,
+  seatLayout: true,
+  model: {
+    select: {
+      id: true,
+      model: true,
+      manufacturer: true,
+      yearOfManufacture: true,
+      totalSeats: true,
+      class: true,
+      fuelType: true,
+      seatLayout: true,
+      amenities: true,
+      description: true,
+    },
+  },
+} satisfies Prisma.BusSelect;
+
 /** TransportCompany: the entity declares every column. */
 export type TransportCompanyRow = Prisma.TransportCompanyGetPayload<object>;
 export type TransportCompanyResponse = Omit<

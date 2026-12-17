@@ -40,7 +40,7 @@ export type CancellationPolicyResponse = PolicyRow & {
   tiers: CancellationPolicyTierResponse[];
 };
 
-function toTierResponse(tier: TierRow): CancellationPolicyTierResponse {
+export function toTierResponse(tier: TierRow): CancellationPolicyTierResponse {
   return {
     ...tier,
     hoursBeforeDeparture: formatDecimal(tier.hoursBeforeDeparture),
