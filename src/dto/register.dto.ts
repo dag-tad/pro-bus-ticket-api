@@ -1,0 +1,52 @@
+import { ApiProperty } from '@nestjs/swagger';
+import {
+  IsNotEmpty,
+  IsString,
+  Matches,
+  MaxLength,
+  MinLength,
+} from 'class-validator';
+import {
+  ETHIOPIAN_MOBILE,
+  ETHIOPIAN_MOBILE_MESSAGE,
+} from 'src/common/ethiopian-phone';
+import { Match } from '../util/match.decorator';
+
+/** Passenger sign-up, step 1: a code by SMS (audit F28). */
+export class RegisterRequestDto {
+  @ApiProperty({ description: 'Mobile number', example: '0911687411' })
+  @IsString()
+  @Matches(ETHIOPIAN_MOBILE, { message: `phone ${ETHIOPIAN_MOBILE_MESSAGE}` })
+  phone: string;
+}
+
+/** Passenger sign-up, step 2: the code, the name and a password (audit F28). */
+export class RegisterConfirmDto extends RegisterRequestDto {
+  @ApiProperty({ description: 'Code received by SMS', example: '123456' })
+  @IsString()
+  @IsNotEmpty()
+  otp: string;
+
+  @ApiProperty({ example: 'Abebe' })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(100)
+  firstName: string;
+
+  @ApiProperty({ example: 'Kebede' })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(100)
+  lastName: string;
+
+  @ApiProperty({ example: 'password' })
+  @IsString()
+  @MinLength(4)
+  @MaxLength(32)
+  password: string;
+
+  @ApiProperty({ example: 'password' })
+  @IsString()
+  @Match('password', { message: 'Confirm password must match password' })
+  confirmPassword: string;
+}

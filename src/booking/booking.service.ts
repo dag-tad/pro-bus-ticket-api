@@ -6,7 +6,10 @@ import {
   Logger,
   NotFoundException,
   ServiceUnavailableException,
+  UnauthorizedException,
 } from '@nestjs/common';
+import { REALM } from 'src/enums/realm.enum';
+import { buildPaginatedResponse, toSkipTake } from 'src/common/pagination';
 import axios from 'axios';
 import {
   CreateBookingDTO,
@@ -98,6 +101,14 @@ export type PaymentCallbackOutcome =
   | 'unmatched';
 
 type PendingNotification = { phone: string; message: string };
+
+/** The signed-in user making a booking, from the access token (F28). */
+export type BookingActor = { userId?: string; realm?: string };
+
+/** Realms that book as a signed-in passenger; anyone else books as a guest. */
+const PASSENGER_REALMS: string[] = [REALM.PASSANGER, REALM.PROXY_BOOKER];
+
+const SESSION_INVALID = 'Your session is no longer valid. Please log in again.';
 
 /** The part of StarPay's create-order response this service reads. */
 type StarPayCreateOrderResponse = {
@@ -432,7 +443,15 @@ export class BookingService {
       : null;
   }
 
-  async createBooking(data: CreateBookingDTO) {
+  /**
+   * F28 (user decisions): a signed-in passenger is the booker and payer, with
+   * the account's name and phone as the contact; the booking is `self` when its
+   * only passenger is that user (their phone, or none), otherwise `proxy`. A
+   * guest (or staff, until F31) books with the contact details given; every
+   * passenger must have the contact phone or none, since only registered users
+   * may book for other people (BR08, PB01).
+   */
+  async createBooking(data: CreateBookingDTO, actor?: BookingActor | null) {
     if (!data.passengers || data.passengers.length === 0) {
       throw new BadRequestException('At least one passenger is required');
     }
@@ -444,15 +463,58 @@ export class BookingService {
       );
     }
 
+    const account =
+      actor?.userId && actor.realm && PASSENGER_REALMS.includes(actor.realm)
+        ? await this.prisma.user.findUnique({
+            where: { id: actor.userId },
+            select: {
+              id: true,
+              firstName: true,
+              lastName: true,
+              phone: true,
+              enabled: true,
+            },
+          })
+        : null;
+    if (
+      actor?.userId &&
+      actor.realm &&
+      PASSENGER_REALMS.includes(actor.realm)
+    ) {
+      if (!account || !account.enabled) {
+        throw new UnauthorizedException(SESSION_INVALID);
+      }
+    }
+
     // F26: the contact person books and pays. Numbers are stored as 09…
     // whichever way they were typed.
-    const contactName = data.contactPersonName?.trim() ?? '';
-    const contactPhone = normalizeEthiopianPhone(data.contactPersonPhone ?? '');
+    const contactName = account
+      ? `${account.firstName} ${account.lastName}`.trim()
+      : (data.contactPersonName?.trim() ?? '');
+    const contactPhone = normalizeEthiopianPhone(
+      account ? account.phone : (data.contactPersonPhone ?? ''),
+    );
     if (!contactName || !contactPhone) {
       throw new BadRequestException(
         'The contact name and phone number are required.',
       );
     }
+
+    const passengerPhones = data.passengers.map((passenger) =>
+      passenger.phone?.trim() ? normalizeEthiopianPhone(passenger.phone) : null,
+    );
+    const forOthers = passengerPhones.some(
+      (phone) => phone !== null && phone !== contactPhone,
+    );
+    if (!account && forOthers) {
+      throw new BadRequestException(
+        "Sign in to book for other people. Without an account, each passenger's phone must be the contact phone or left empty.",
+      );
+    }
+    const bookingType =
+      account && (data.passengers.length > 1 || forOthers)
+        ? BookingType.PROXY
+        : BookingType.SELF;
 
     const seatNumbers = data.passengers.map(
       (passenger) => passenger.seatNumber,
@@ -515,9 +577,11 @@ export class BookingService {
       };
     });
 
-    // The contact person is recorded as a user (F26, user decision) before
+    // A guest contact person is recorded as a user (F26, user decision) before
     // the hold, so a race on a new phone number never aborts the hold.
-    const booker = await this.findOrCreateBooker(contactName, contactPhone);
+    const booker = account
+      ? { id: account.id }
+      : await this.findOrCreateBooker(contactName, contactPhone);
 
     const now = new Date();
     const expiresAt = new Date(now.getTime() + 10 * 60 * 1000); // 10 minutes from now
@@ -563,7 +627,7 @@ export class BookingService {
             bookerId: booker.id,
             contactName,
             contactPhone,
-            bookingType: BookingType.SELF as string as DbBookingType,
+            bookingType: bookingType as string as DbBookingType,
             status: dbBookingStatus(BookingStatus.PENDING),
             fare: amounts.fare,
             platformFee: amounts.platformFee,
@@ -647,7 +711,7 @@ export class BookingService {
           amount: amounts.total.toNumber(),
           description: `${trip.originCity.cityName} -> ${trip.destinationCity.cityName}`,
           currency: 'ETB',
-          customerName: data.contactPersonName,
+          customerName: contactName,
           customerPhoneNumber: contactPhone,
           items: _items,
           callbackURL: `${process.env.STARPAY_CALLBACK}/booking/payment-callback`,
@@ -730,6 +794,81 @@ export class BookingService {
         totalAmount: formatDecimal(amounts.total),
       },
     };
+  }
+
+  /**
+   * The signed-in passenger's bookings, made for themselves or for others
+   * (F28, PB10), newest first, with each passenger's seat and ticket number.
+   */
+  async getMyBookings(userId: string, options: PaginationDto) {
+    const page = options.page ?? 1;
+    const limit = options.limit ?? 10;
+    const where = { bookerId: userId };
+
+    const [rows, totalItems] = await Promise.all([
+      this.prisma.booking.findMany({
+        where,
+        select: {
+          id: true,
+          bookingReference: true,
+          bookingType: true,
+          status: true,
+          totalAmount: true,
+          expiresAt: true,
+          createdAt: true,
+          trip: {
+            select: {
+              departureTime: true,
+              arrivalTime: true,
+              status: true,
+              company: { select: { name: true } },
+              originCity: { select: { cityName: true } },
+              destinationCity: { select: { cityName: true } },
+            },
+          },
+          passengers: {
+            select: {
+              seatNumber: true,
+              ticketNumber: true,
+              passenger: { select: { fullName: true, phoneNumber: true } },
+            },
+          },
+        },
+        orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
+        ...toSkipTake(page, limit),
+      }),
+      this.prisma.booking.count({ where }),
+    ]);
+
+    const data = rows.map((row) => ({
+      id: row.id,
+      bookingReference: row.bookingReference,
+      bookingType: row.bookingType,
+      status: row.status,
+      totalAmount: formatDecimal(row.totalAmount),
+      expiresAt: row.expiresAt,
+      createdAt: row.createdAt,
+      trip: {
+        company: row.trip.company.name,
+        origin: row.trip.originCity.cityName,
+        destination: row.trip.destinationCity.cityName,
+        departureTime: row.trip.departureTime,
+        arrivalTime: row.trip.arrivalTime,
+        status: row.trip.status,
+      },
+      passengers: row.passengers
+        .map((p) => ({
+          passengerName: p.passenger.fullName,
+          phone: p.passenger.phoneNumber,
+          seat: p.seatNumber,
+          ticketNumber: p.ticketNumber,
+        }))
+        .sort((a, b) =>
+          a.seat.localeCompare(b.seat, undefined, { numeric: true }),
+        ),
+    }));
+
+    return buildPaginatedResponse(data, totalItems, page, limit);
   }
 
   /**
@@ -975,11 +1114,32 @@ export class BookingService {
       paymentCompletedAt: new Date(),
     });
 
-    const { bookingReference, contactPhone } =
-      await tx.booking.findUniqueOrThrow({
-        where: { id: booking.id },
-        select: { bookingReference: true, contactPhone: true },
-      });
+    const {
+      bookingReference,
+      contactPhone,
+      contactName,
+      bookingType,
+      trip: confirmedTrip,
+    } = await tx.booking.findUniqueOrThrow({
+      where: { id: booking.id },
+      select: {
+        bookingReference: true,
+        contactPhone: true,
+        contactName: true,
+        bookingType: true,
+        trip: {
+          select: {
+            company: { select: { name: true } },
+            originCity: { select: { cityName: true } },
+            destinationCity: { select: { cityName: true } },
+          },
+        },
+      },
+    });
+    // F28 (PB07): a proxy passenger is told who booked for them.
+    const isProxy = bookingType === DbBookingType.proxy;
+    const bookedBy =
+      isProxy && contactName ? `. Booked by ${contactName}.` : '';
 
     // F04 / Q9: every passenger gets their own six-digit number from a
     // cryptographic source, unique within the trip. The trip row lock (already
@@ -1019,7 +1179,20 @@ export class BookingService {
 
       notifications.push({
         phone,
-        message: `Dear ${bookingPassenger.passenger.fullName}. Booking ref. = ${bookingReference}. Ticket no. = ${ticketNumber} and seat no. = ${bookingPassenger.seatNumber}`,
+        message: `Dear ${bookingPassenger.passenger.fullName}. Booking ref. = ${bookingReference}. Ticket no. = ${ticketNumber} and seat no. = ${bookingPassenger.seatNumber}${bookedBy}`,
+      });
+    }
+
+    // F28 (PB08): the proxy booker gets one confirmation, without the
+    // passengers' ticket numbers.
+    if (isProxy && contactPhone) {
+      const seatList = bookingPassengers
+        .map((p) => p.seatNumber)
+        .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+        .join(', ');
+      notifications.push({
+        phone: contactPhone,
+        message: `Your booking ${bookingReference} is confirmed: ${bookingPassengers.length} seat(s) (${seatList}) with ${confirmedTrip.company.name}, ${confirmedTrip.originCity.cityName} -> ${confirmedTrip.destinationCity.cityName}. Each passenger gets their ticket by SMS.`,
       });
     }
 

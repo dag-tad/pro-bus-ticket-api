@@ -70,24 +70,26 @@ export class CreateBookingDTO {
 
   @ApiProperty({
     description:
-      'The person who books and pays; recorded as the booker and payer (F26)',
+      'The person who books and pays; recorded as the booker and payer (F26). Required for guests; ignored when signed in as a passenger (the account is used, F28).',
+    required: false,
     example: 'Abebe Kebede',
   })
+  @IsOptional()
   @IsString()
-  @IsNotEmpty()
-  contactPersonName: string;
+  contactPersonName?: string;
 
   @ApiProperty({
     description:
-      "The contact person's mobile number. Required: it identifies the booker and receives the SMS of passengers without a phone (F26).",
+      "The contact person's mobile number: identifies the booker and receives the SMS of passengers without a phone (F26). Required for guests; ignored when signed in as a passenger (F28).",
     example: '0911687411',
+    required: false,
   })
+  @IsOptional()
   @IsString()
-  @IsNotEmpty()
   @Matches(ETHIOPIAN_MOBILE, {
     message: `contactPersonPhone ${ETHIOPIAN_MOBILE_MESSAGE}`,
   })
-  contactPersonPhone: string;
+  contactPersonPhone?: string;
 
   @ApiProperty({
     description: 'List of passengers and their seat number',

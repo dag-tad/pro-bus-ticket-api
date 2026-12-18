@@ -43,6 +43,7 @@ import {
   withoutTls,
 } from './support/test-db';
 import { FakeRedis } from './support/fake-redis';
+import { RegisterConfirmDto } from 'src/dto/register.dto';
 
 // sendSMS never throws and resolves to whether the provider accepted it.
 const mockedSendSMS = jest.fn((...args: unknown[]) => {
@@ -1893,5 +1894,203 @@ describe('refresh token rotation and session revocation (F18)', () => {
     expect(() =>
       strategy.validate(req as never, { sub: 'u1', purpose: 'accessToken' }),
     ).toThrow('Invalid refresh token');
+  });
+});
+
+describe('F28: passenger sign-up with an SMS code; claims the passwordless user of the number', () => {
+  const REPLY = {
+    message:
+      'A message has been sent to this phone number. Follow it to finish signing up.',
+  };
+  const ALREADY =
+    'This phone number already has an account. Log in, or use Forgot password to set a new password.';
+  const invalid = {
+    error: 'UnauthorizedException',
+    status: 401,
+    message: 'The code is invalid or has expired.',
+  };
+  const codeKey = (phone: string) => `auth:register-otp:phone:${phone}`;
+  /** Forget every sign-up limit, as if time had passed. */
+  const clearKeys = () => {
+    for (const key of [...redis.store.keys()]) {
+      if (key.startsWith('auth:register')) redis.store.delete(key);
+    }
+  };
+  const confirm = (phone: string, otp: string, over: object = {}) =>
+    s.auth.registerConfirm({
+      phone,
+      otp,
+      firstName: ' Abebe ',
+      lastName: 'Kebede ',
+      password: 'secret-1',
+      ...over,
+    });
+
+  beforeEach(() => {
+    clearKeys();
+    mockedSendSMS.mockClear();
+  });
+
+  it('a new number gets a code (either spelling); one request a minute', async () => {
+    expect(await s.auth.registerRequest('+251988000001')).toEqual(REPLY);
+    const code = redis.store.get(codeKey('0988000001'))!;
+    expect(code).toMatch(/^\d{6}$/);
+    expect(mockedSendSMS.mock.calls).toEqual([
+      ['0988000001', `Your sign-up code is ${code}. It expires in 5 minutes.`],
+    ]);
+    expect(await errorOf(() => s.auth.registerRequest('0988000001'))).toEqual({
+      error: 'HttpException',
+      status: 429,
+      message: 'Please wait a minute before asking for another code.',
+    });
+  });
+
+  it('a number with an account (or a staff user) gets the same reply, an SMS to log in, and no code', async () => {
+    const staff = await prisma.user.create({
+      data: {
+        firstName: 'No',
+        lastName: 'Password',
+        phone: '0988000003',
+        role: 'DRIVER',
+        realm: 'TRANSPORT_COMPANY',
+      },
+    });
+    for (const phone of ['0911000009', staff.phone]) {
+      mockedSendSMS.mockClear();
+      expect(await s.auth.registerRequest(phone)).toEqual(REPLY);
+      expect(mockedSendSMS.mock.calls).toEqual([[phone, ALREADY]]);
+      expect(redis.store.has(codeKey(phone))).toBe(false);
+    }
+  });
+
+  it('the right code makes a passenger account and starts a session; the code works once', async () => {
+    await s.auth.registerRequest('0988000001');
+    const code = redis.store.get(codeKey('0988000001'))!;
+    expect(
+      await errorOf(() =>
+        confirm('0988000001', code === '000000' ? '111111' : '000000'),
+      ),
+    ).toEqual(invalid);
+
+    const tokens = await confirm('+251988000001', code);
+    expect(token(tokens.accessToken)).toMatchObject({
+      phone: '0988000001',
+      role: 'PASSANGER',
+      realm: 'PASSANGER',
+      purpose: 'accessToken',
+    });
+    const user = await prisma.user.findUniqueOrThrow({
+      where: { phone: '0988000001' },
+    });
+    expect(user).toMatchObject({
+      firstName: 'Abebe',
+      lastName: 'Kebede',
+      role: 'PASSANGER',
+      realm: 'PASSANGER',
+      passwordSet: true,
+      enabled: true,
+      companyId: null,
+    });
+    expect(await bcrypt.compare('secret-1', user.password!)).toBe(true);
+    expect(user.passwordHistory).toEqual([user.password]);
+    expect(redis.store.get(`auth:refreshToken:user:${user.id}`)).toBe(
+      tokens.refreshToken,
+    );
+
+    expect(await errorOf(() => confirm('0988000001', code))).toEqual(invalid);
+    // now it has an account
+    clearKeys();
+    mockedSendSMS.mockClear();
+    await s.auth.registerRequest('0988000001');
+    expect(mockedSendSMS.mock.calls).toEqual([['0988000001', ALREADY]]);
+  });
+
+  it('the passwordless passenger user made at booking (F26) is taken over, keeping its id', async () => {
+    const guest = await prisma.user.create({
+      data: {
+        firstName: 'Guest',
+        lastName: 'Contact',
+        phone: '0988000002',
+        role: 'PASSANGER',
+        realm: 'PASSANGER',
+      },
+    });
+    await s.auth.registerRequest('0988000002');
+    await confirm('0988000002', redis.store.get(codeKey('0988000002'))!);
+    const after = await prisma.user.findUniqueOrThrow({
+      where: { id: guest.id },
+    });
+    expect(after).toMatchObject({
+      firstName: 'Abebe',
+      lastName: 'Kebede',
+      passwordSet: true,
+    });
+    expect(await prisma.user.count({ where: { phone: '0988000002' } })).toBe(1);
+  });
+
+  it('a password set meanwhile wins: 409, nothing changed', async () => {
+    const guest = await prisma.user.create({
+      data: {
+        firstName: 'Race',
+        lastName: 'Case',
+        phone: '0988000004',
+        role: 'PASSANGER',
+        realm: 'PASSANGER',
+      },
+    });
+    await s.auth.registerRequest('0988000004');
+    const code = redis.store.get(codeKey('0988000004'))!;
+    await prisma.user.update({
+      where: { id: guest.id },
+      data: { password: 'set-by-reset' },
+    });
+    expect(await errorOf(() => confirm('0988000004', code))).toEqual({
+      error: 'ConflictException',
+      status: 409,
+      message: 'This phone number already has an account.',
+    });
+    expect(
+      await prisma.user.findUniqueOrThrow({ where: { id: guest.id } }),
+    ).toMatchObject({ firstName: 'Race', password: 'set-by-reset' });
+  });
+
+  it('five wrong tries use up the code', async () => {
+    await s.auth.registerRequest('0988000005');
+    const code = redis.store.get(codeKey('0988000005'))!;
+    const wrong = code === '000000' ? '111111' : '000000';
+    for (let i = 0; i < 5; i++) {
+      expect(await errorOf(() => confirm('0988000005', wrong))).toEqual(
+        invalid,
+      );
+    }
+    expect(await errorOf(() => confirm('0988000005', code))).toEqual(invalid);
+    expect(await prisma.user.count({ where: { phone: '0988000005' } })).toBe(0);
+  });
+
+  it('the request body: Ethiopian mobile number, names, matching passwords', async () => {
+    const errorsFor = async (over: object) =>
+      (
+        await validate(
+          plainToInstance(RegisterConfirmDto, {
+            phone: '0988000001',
+            otp: '123456',
+            firstName: 'A',
+            lastName: 'B',
+            password: 'secret-1',
+            confirmPassword: 'secret-1',
+            ...over,
+          }),
+        )
+      ).flatMap((e) => Object.values(e.constraints ?? {}));
+    expect(await errorsFor({})).toEqual([]);
+    expect(await errorsFor({ phone: '12345' })).toEqual([
+      'phone must be an Ethiopian mobile number such as 0911223344 or +251911223344',
+    ]);
+    expect(await errorsFor({ confirmPassword: 'other' })).toEqual([
+      'Confirm password must match password',
+    ]);
+    expect(await errorsFor({ firstName: '' })).toEqual([
+      'firstName should not be empty',
+    ]);
   });
 });

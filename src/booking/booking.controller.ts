@@ -7,7 +7,15 @@ import {
   ParseUUIDPipe,
   Post,
   Query,
+  UseGuards,
 } from '@nestjs/common';
+import { OptionalAccessTokenJWTGuard } from 'src/auth/guard/optional-access-token-jwt.guard';
+import { AccessTokenJWTGuard } from 'src/auth/guard/access-token-jwt.guard';
+import { AccessGuard } from 'src/auth/guard/access.guard';
+import { RequireAccess } from 'src/decorators/access.decorator';
+import { CurrentUser } from 'src/decorators/current-user.decorator';
+import { REALM } from 'src/enums/realm.enum';
+import { PaginationDto } from 'src/dto/pagination.dto';
 import { BookingService } from './booking.service';
 import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
 import { ApiBody, ApiOperation, ApiQuery, ApiResponse } from '@nestjs/swagger';
@@ -70,6 +78,20 @@ export class BookingController {
     }
 
     return { data: result };
+  }
+
+  @Get('mine')
+  @UseGuards(AccessTokenJWTGuard, AccessGuard)
+  @RequireAccess([REALM.PASSANGER, REALM.PROXY_BOOKER], ['*'])
+  @ApiOperation({
+    summary:
+      "The signed-in passenger's bookings, for themselves and for others (F28)",
+  })
+  async getMyBookings(
+    @CurrentUser('userId') userId: string,
+    @Query() options: PaginationDto,
+  ) {
+    return await this.service.getMyBookings(userId, options);
   }
 
   @Get('status/:id')
@@ -136,8 +158,12 @@ export class BookingController {
   })
   @ApiResponse({ status: 201, description: 'Booking created successfully' })
   @ApiResponse({ status: 400, description: 'Bad request' })
-  async createTrip(@Body() data: CreateBookingDTO) {
-    const result = await this.service.createBooking(data);
+  @UseGuards(OptionalAccessTokenJWTGuard)
+  async createTrip(
+    @Body() data: CreateBookingDTO,
+    @CurrentUser() user: { userId?: string; realm?: string } | null,
+  ) {
+    const result = await this.service.createBooking(data, user);
 
     return result;
   }
