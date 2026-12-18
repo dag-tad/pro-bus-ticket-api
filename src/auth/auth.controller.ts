@@ -2,7 +2,6 @@ import {
   Body,
   Controller,
   Get,
-  Headers,
   HttpException,
   HttpStatus,
   Post,
@@ -25,6 +24,35 @@ import type { Response } from 'express';
 import { RequireAccess } from 'src/decorators/access.decorator';
 import { CurrentUser } from 'src/decorators/current-user.decorator';
 import type { User } from 'src/generated/prisma/client';
+
+const sameSite: 'lax' | 'none' =
+  process.env.NODE_ENV === 'development' ? 'lax' : 'none';
+
+const cookieOptions = (maxAge: number) => ({
+  httpOnly: true,
+  secure: true, // process.env.NODE_ENV === 'production',
+  sameSite,
+  maxAge,
+  path: '/',
+});
+
+/** Sets the session cookies: access token 15 minutes, refresh token 7 days. */
+function setSessionCookies(
+  response: Response,
+  tokens: { accessToken: string; refreshToken: string },
+) {
+  response.cookie(
+    'access_token',
+    tokens.accessToken,
+    cookieOptions(15 * 60 * 1000),
+  );
+  response.cookie(
+    'refresh_token',
+    tokens.refreshToken,
+    cookieOptions(7 * 24 * 60 * 60 * 1000),
+  );
+}
+
 @Controller('auth')
 export class AuthController {
   constructor(
@@ -76,22 +104,20 @@ export class AuthController {
       );
     }
 
-    if ('accessToken' in result && 'refreshToken' in result) {
-      response.cookie('access_token', result.accessToken, {
-        httpOnly: true,
-        secure: true, // process.env.NODE_ENV === 'production',
-        sameSite: process.env.NODE_ENV === 'development' ? 'lax' : 'none',
-        maxAge: 15 * 60 * 1000, // 15 minutes
-        path: '/',
-      });
+    // 2FA (F17): only the OTP token, in the access_token cookie where the
+    // frontend looks for it. It is refused everywhere but /auth/verify-otp,
+    // and no refresh token exists until the code is verified.
+    if ('otpToken' in result) {
+      response.cookie(
+        'access_token',
+        result.otpToken,
+        cookieOptions(5 * 60 * 1000),
+      );
+      return { success: true };
+    }
 
-      response.cookie('refresh_token', result.refreshToken, {
-        httpOnly: true,
-        secure: true, // process.env.NODE_ENV === 'production',
-        sameSite: process.env.NODE_ENV === 'development' ? 'lax' : 'none',
-        maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
-        path: '/',
-      });
+    if ('accessToken' in result && 'refreshToken' in result) {
+      setSessionCookies(response, result);
 
       return {
         success: true,
@@ -109,12 +135,13 @@ export class AuthController {
   @Post('verify-otp')
   @UseGuards(OTPVerifyJWTGuard)
   async verifyOTP(
-    @Headers('authorization') authHeader: string,
     @Body() otpDto: VerifyOtpDTO,
-    @Req() req,
-  ): Promise<{ accessToken: string } | HttpException> {
-    const { sub } = req.user;
-    return await this.authService.verifyOTP(sub, otpDto.otp);
+    @CurrentUser('userId') userId: string,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<{ success: boolean }> {
+    const tokens = await this.authService.verifyOTP(userId, otpDto.otp);
+    setSessionCookies(response, tokens);
+    return { success: true };
   }
 
   @Post('refresh-token')
