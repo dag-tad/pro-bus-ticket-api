@@ -147,11 +147,11 @@ export class AuthController {
   @Post('refresh-token')
   @UseGuards(RefreshJwtAuthGuard)
   async refreshToken(
-    @Req() req,
+    @Req() req: { user: { sub: string; token: string } },
   ): Promise<{ accessToken: string; refreshToken: string } | HttpException> {
-    const { sub } = req.user;
+    const { sub, token } = req.user;
 
-    return await this.authService.refreshToken(sub);
+    return await this.authService.refreshToken(sub, token);
   }
 
   @Post('change-password')
@@ -161,6 +161,7 @@ export class AuthController {
     @Body() changePasswordDTO: ChangePasswordDto,
     @Req() req,
     @CurrentUser() user: any,
+    @Res({ passthrough: true }) response: Response,
   ): Promise<{ message: string } | HttpException> {
     try {
       const { userId } = user;
@@ -171,7 +172,13 @@ export class AuthController {
         changePasswordDTO.newPassword,
       );
 
-      return result;
+      if (result instanceof HttpException) {
+        return result;
+      }
+
+      // The old session has ended (F18): the caller continues on a new one.
+      setSessionCookies(response, result.tokens);
+      return { message: result.message };
     } catch (error) {
       return error as unknown as HttpException
     }

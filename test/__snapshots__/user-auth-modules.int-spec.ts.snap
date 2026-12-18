@@ -284,7 +284,7 @@ exports[`AuthService tokens and passwords logout removes the refresh token 1`] =
 
 exports[`AuthService tokens and passwords refreshToken: unknown user; new tokens 1`] = `
 {
-  "returned": {
+  "thrown": {
     "error": "UnauthorizedException",
     "message": "Refresh token revoked or expired",
     "status": 401,

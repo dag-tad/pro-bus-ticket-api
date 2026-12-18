@@ -1,40 +1,42 @@
-import { Inject, Injectable, UnauthorizedException } from '@nestjs/common';
+import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { PassportStrategy } from '@nestjs/passport';
-import Redis from 'ioredis';
+import type { Request } from 'express';
 import { ExtractJwt, Strategy } from 'passport-jwt';
 
+const extractRefreshToken = ExtractJwt.fromExtractors([
+  (req: Request) =>
+    (req?.cookies as Record<string, string> | undefined)?.refresh_token ?? null,
+  (req: Request) => {
+    const header = req?.headers?.refresh_token;
+    return typeof header === 'string' ? header : null;
+  },
+  ExtractJwt.fromAuthHeaderAsBearerToken(),
+]);
+
+/**
+ * Checks the refresh token's signature and purpose. Whether it is still the
+ * user's current token is decided by AuthService.refreshToken (F18), which
+ * gets the token itself as `token`.
+ */
 @Injectable()
 export class RefreshJwtStrategy extends PassportStrategy(
   Strategy,
   'jwt-refresh',
 ) {
-  constructor(@Inject('REDIS_CLIENT') private readonly redis: Redis) {
+  constructor() {
     super({
-      jwtFromRequest: ExtractJwt.fromExtractors([
-        (req) => req?.cookies?.refresh_token,
-        (req) => req?.headers?.refresh_token,
-        ExtractJwt.fromAuthHeaderAsBearerToken(),
-      ]),
+      jwtFromRequest: extractRefreshToken,
       secretOrKey: process.env.JWT_REFRESH_SECRET!,
       ignoreExpiration: false,
+      passReqToCallback: true,
     });
   }
 
-  async validate(payload: any) {
-    const { sub, purpose } = payload;
-
-    if (purpose !== 'refreshToken') {
+  validate(req: Request, payload: { sub?: string; purpose?: string }) {
+    if (payload.purpose !== 'refreshToken' || !payload.sub) {
       throw new UnauthorizedException('Invalid refresh token');
     }
 
-    const redisKey = `auth:refreshToken:user:${sub}`;
-
-    const exists = await this.redis.get(redisKey);
-
-    if (!exists) {
-      throw new UnauthorizedException('Refresh token revoked or expired');
-    }
-
-    return payload;
+    return { ...payload, token: extractRefreshToken(req) };
   }
 }

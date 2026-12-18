@@ -34,6 +34,7 @@ import { validate } from 'class-validator';
 import { ExecutionContext } from '@nestjs/common';
 import { VerifyOtpDTO } from 'src/dto/verify-otp.dto';
 import { JwtStrategy } from 'src/auth/jwt-strategy';
+import { RefreshJwtStrategy } from 'src/auth/refresh-token-jwt-strategy';
 import { AccessTokenJWTGuard } from 'src/auth/guard/access-token-jwt.guard';
 import { OTPVerifyJWTGuard } from 'src/auth/guard/otp-verify-jwt.guard';
 import {
@@ -901,9 +902,10 @@ describe('AuthService login', () => {
 describe('AuthService tokens and passwords', () => {
   it('refreshToken: unknown user; new tokens', async () => {
     expect(
-      await settle(() => s.auth.refreshToken(randomUUID())),
+      await settle(() => s.auth.refreshToken(randomUUID(), 'any')),
     ).toMatchSnapshot();
-    const result = (await s.auth.refreshToken(ids.admin)) as {
+    redis.store.set(`auth:refreshToken:user:${ids.admin}`, 'current-admin');
+    const result = (await s.auth.refreshToken(ids.admin, 'current-admin')) as {
       accessToken: string;
       refreshToken: string;
     };
@@ -927,9 +929,15 @@ describe('AuthService tokens and passwords', () => {
       wrongCurrent: await settle(() =>
         s.auth.changePassword(ids.pwuser, 'nope', 'New#1'),
       ),
-      success: await settle(() =>
-        s.auth.changePassword(ids.pwuser, ` ${PASSWORDS.current} `, 'New#1'),
-      ),
+      // the new session's tokens are checked in the F18 tests
+      success: await settle(async () => {
+        const r = await s.auth.changePassword(
+          ids.pwuser,
+          ` ${PASSWORDS.current} `,
+          'New#1',
+        );
+        return r instanceof HttpException ? r : { message: r.message };
+      }),
     }).toMatchSnapshot();
     const row = await userRow(ids.pwuser);
     expect(await bcrypt.compare('New#1', row.password!)).toBe(true);
@@ -1058,8 +1066,11 @@ describe('Changes made during the Prisma port (step 4d)', () => {
     const login = (await s.auth.login({
       phone: '0911000000',
       password: PASSWORDS.current,
-    })) as { accessToken: string };
-    const refreshed = (await s.auth.refreshToken(ids.admin)) as {
+    })) as { accessToken: string; refreshToken: string };
+    const refreshed = (await s.auth.refreshToken(
+      ids.admin,
+      login.refreshToken,
+    )) as {
       accessToken: string;
     };
     for (const raw of [login.accessToken, refreshed.accessToken]) {
@@ -1691,5 +1702,166 @@ describe('2FA tokens and guards (F17)', () => {
     expect(await check('12a456')).toBe('invalid');
     expect(await check(1234567)).toBe('invalid');
     expect(await check(undefined)).toBe('invalid');
+  });
+});
+
+describe('refresh token rotation and session revocation (F18)', () => {
+  type Tokens = { accessToken: string; refreshToken: string };
+  const key = (id: string) => `auth:refreshToken:user:${id}`;
+  const refused = {
+    thrown: {
+      error: 'UnauthorizedException',
+      status: 401,
+      message: 'Refresh token revoked or expired',
+    },
+  };
+  const login = async () =>
+    (await s.auth.login({
+      phone: '0911000001',
+      password: PASSWORDS.current,
+    })) as Tokens & { success: boolean };
+
+  it('only the latest token rotates; the old one fails after its grace use', async () => {
+    const first = await login();
+    const second = (await s.auth.refreshToken(
+      ids.companyAdmin,
+      first.refreshToken,
+    )) as Tokens;
+    expect(second.refreshToken).not.toBe(first.refreshToken);
+    expect(redis.store.get(key(ids.companyAdmin))).toBe(second.refreshToken);
+    expect(token(second.accessToken)).toMatchObject({
+      sub: '<companyAdmin>',
+      purpose: 'accessToken',
+    });
+
+    // a parallel request with the first token, within the grace period,
+    // gets the same replacement and nothing rotates again
+    const parallel = (await s.auth.refreshToken(
+      ids.companyAdmin,
+      first.refreshToken,
+    )) as Tokens;
+    expect(parallel.refreshToken).toBe(second.refreshToken);
+    expect(redis.store.get(key(ids.companyAdmin))).toBe(second.refreshToken);
+
+    // the next rotation: the first token is now two generations old
+    const third = (await s.auth.refreshToken(
+      ids.companyAdmin,
+      second.refreshToken,
+    )) as Tokens;
+    expect(third.refreshToken).not.toBe(second.refreshToken);
+    expect(
+      await settle(() =>
+        s.auth.refreshToken(ids.companyAdmin, first.refreshToken),
+      ),
+    ).toEqual(refused);
+
+    // the grace period over (the fake redis has no expiry: drop the link)
+    for (const k of [...redis.store.keys()]) {
+      if (k.startsWith('auth:refreshToken:next:')) redis.store.delete(k);
+    }
+    expect(
+      await settle(() =>
+        s.auth.refreshToken(ids.companyAdmin, second.refreshToken),
+      ),
+    ).toEqual(refused);
+    // a token never issued
+    expect(
+      await settle(() => s.auth.refreshToken(ids.companyAdmin, 'forged')),
+    ).toEqual(refused);
+    // the latest still works
+    await expect(
+      s.auth.refreshToken(ids.companyAdmin, third.refreshToken),
+    ).resolves.toHaveProperty('accessToken');
+  });
+
+  it('parallel refreshes with one token all get the same replacement', async () => {
+    const first = await login();
+    const results = (await Promise.all(
+      [1, 2, 3].map(() =>
+        s.auth.refreshToken(ids.companyAdmin, first.refreshToken),
+      ),
+    )) as Tokens[];
+    const issued = new Set(results.map((r) => r.refreshToken));
+    expect(issued.size).toBe(1);
+    expect(redis.store.get(key(ids.companyAdmin))).toBe(
+      results[0].refreshToken,
+    );
+  });
+
+  it('after logout, a new login or a disabled account, refresh is refused', async () => {
+    const a = await login();
+    await s.auth.logout(ids.companyAdmin);
+    expect(
+      await settle(() => s.auth.refreshToken(ids.companyAdmin, a.refreshToken)),
+    ).toEqual(refused);
+
+    const b = await login();
+    const c = await login();
+    expect(
+      await settle(() => s.auth.refreshToken(ids.companyAdmin, b.refreshToken)),
+    ).toEqual(refused);
+
+    await prisma.user.update({
+      where: { id: ids.companyAdmin },
+      data: { enabled: false },
+    });
+    try {
+      expect(
+        await settle(() =>
+          s.auth.refreshToken(ids.companyAdmin, c.refreshToken),
+        ),
+      ).toEqual(refused);
+      expect(redis.store.has(key(ids.companyAdmin))).toBe(false);
+    } finally {
+      await prisma.user.update({
+        where: { id: ids.companyAdmin },
+        data: { enabled: true },
+      });
+    }
+  });
+
+  it('changePassword ends the old session and starts a new one', async () => {
+    const before = await login();
+    redis.store.set(`auth:otp:user:${ids.companyAdmin}`, '123456');
+    const result = (await s.auth.changePassword(
+      ids.companyAdmin,
+      PASSWORDS.current,
+      'Changed#9',
+    )) as { message: string; tokens: Tokens };
+    expect(result.message).toBe('your password is successfully changed');
+    expect(token(result.tokens.accessToken)).toMatchObject({
+      sub: '<companyAdmin>',
+      purpose: 'accessToken',
+      passwordSet: true,
+    });
+    expect(redis.store.get(key(ids.companyAdmin))).toBe(
+      result.tokens.refreshToken,
+    );
+    expect(redis.store.has(`auth:otp:user:${ids.companyAdmin}`)).toBe(false);
+    expect(
+      await settle(() =>
+        s.auth.refreshToken(ids.companyAdmin, before.refreshToken),
+      ),
+    ).toEqual(refused);
+    await expect(
+      s.auth.refreshToken(ids.companyAdmin, result.tokens.refreshToken),
+    ).resolves.toHaveProperty('accessToken');
+
+    // put the seeded password back for later tests
+    await prisma.user.update({
+      where: { id: ids.companyAdmin },
+      data: { password: currentHash },
+    });
+  });
+
+  it('the refresh strategy passes the token on and checks its purpose', () => {
+    const strategy = new RefreshJwtStrategy();
+    const req = { cookies: { refresh_token: 'raw-token' }, headers: {} };
+    expect(
+      strategy.validate(req as never, { sub: 'u1', purpose: 'refreshToken' }),
+    ).toEqual({ sub: 'u1', purpose: 'refreshToken', token: 'raw-token' });
+    expect(() =>
+      strategy.validate(req as never, { sub: 'u1', purpose: 'accessToken' }),
+    ).toThrow('Invalid refresh token');
   });
 });
