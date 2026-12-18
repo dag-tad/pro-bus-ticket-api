@@ -11,7 +11,7 @@ import {
 import { LoginDTO } from '../dto/loing.dto';
 import * as bcrypt from 'bcrypt';
 import { JwtService } from '@nestjs/jwt';
-import { randomInt, randomBytes, timingSafeEqual } from 'crypto';
+import { createHash, randomInt, randomBytes, timingSafeEqual } from 'crypto';
 import { REDIS_CLIENT } from '../redis/redis.provider';
 import Redis from 'ioredis';
 import { PrismaService } from '../prisma/prisma.service';
@@ -65,6 +65,19 @@ const LOGIN_INVALID_CODE = 'The code is invalid or has expired.';
 const loginOtpKey = (userId: string) => `auth:otp:user:${userId}`;
 const loginOtpAttemptsKey = (userId: string) =>
   `auth:otp-attempts:user:${userId}`;
+
+/**
+ * Refresh token rotation (audit F18). Only the latest refresh token is
+ * accepted. The one it replaced still works for REFRESH_GRACE_S seconds, and
+ * only to get the same replacement again, so parallel refreshes with one
+ * token all end with the same latest token.
+ */
+const REFRESH_TTL_S = 604800;
+const REFRESH_GRACE_S = 30;
+const refreshKey = (userId: string) => `auth:refreshToken:user:${userId}`;
+const successorKey = (token: string) =>
+  `auth:refreshToken:next:${createHash('sha256').update(token).digest('hex')}`;
+const REFRESH_REFUSED = 'Refresh token revoked or expired';
 
 /** Constant-time comparison of two codes. */
 function sameCode(expected: string, given: string): boolean {
@@ -260,14 +273,7 @@ export class AuthService {
   ): Promise<{ accessToken: string; refreshToken: string }> {
     const sub = user.id;
 
-    const refreshToken = this.jwtService.sign(
-      {
-        sub,
-        jti: randomBytes(64).toString('hex'),
-        purpose: 'refreshToken',
-      },
-      { expiresIn: '7d', secret: process.env.JWT_REFRESH_SECRET },
-    );
+    const refreshToken = this.signRefreshToken(sub);
 
     const accessToken = this.jwtService.sign(
       {
@@ -278,12 +284,7 @@ export class AuthService {
       { expiresIn: '10m' },
     );
 
-    await this.redis.set(
-      `auth:refreshToken:user:${sub}`,
-      refreshToken,
-      'EX',
-      604800,
-    );
+    await this.redis.set(refreshKey(sub), refreshToken, 'EX', REFRESH_TTL_S);
 
     await this.redis.del(
       `auth:login-attempt-count:user:${sub}`,
@@ -307,54 +308,96 @@ export class AuthService {
     return user;
   }
 
+  /**
+   * Issues a new access token for the refresh token presented (F18). The
+   * latest token is rotated; the token it replaced gets the same replacement
+   * for REFRESH_GRACE_S seconds; any other token, or a disabled account, is
+   * refused.
+   */
   async refreshToken(
     id: string,
-  ): Promise<{ accessToken: string; refreshToken: string } | HttpException> {
+    presented: string,
+  ): Promise<{ accessToken: string; refreshToken: string }> {
     const user = await this.prisma.user.findUnique({ where: { id } });
 
-    if (!user) {
-      return new UnauthorizedException('Refresh token revoked or expired');
+    if (!user || !user.enabled) {
+      await this.redis.del(refreshKey(id));
+      throw new UnauthorizedException(REFRESH_REFUSED);
     }
 
-    const jti = randomBytes(64).toString('hex');
+    const current = await this.redis.get(refreshKey(id));
+    if (!current || !presented) {
+      throw new UnauthorizedException(REFRESH_REFUSED);
+    }
 
-    const sub = user.id;
-    const payload = accessTokenClaims(user);
+    let refreshToken: string | null = null;
+    if (current === presented) {
+      // The first request to replace this token wins; the others reuse its result.
+      const candidate = this.signRefreshToken(user.id);
+      const won = await this.redis.set(
+        successorKey(presented),
+        candidate,
+        'EX',
+        REFRESH_GRACE_S,
+        'NX',
+      );
+      if (won) {
+        await this.redis.set(
+          refreshKey(user.id),
+          candidate,
+          'EX',
+          REFRESH_TTL_S,
+        );
+        refreshToken = candidate;
+      } else {
+        refreshToken = await this.redis.get(successorKey(presented));
+      }
+    } else {
+      // The token just replaced: only its replacement, and only while current.
+      const successor = await this.redis.get(successorKey(presented));
+      if (successor && successor === current) refreshToken = successor;
+    }
 
-    const refreshToken = this.jwtService.sign(
-      {
-        sub,
-        jti,
-        purpose: 'refreshToken',
-      },
-      { expiresIn: '7d', secret: process.env.JWT_REFRESH_SECRET },
-    );
+    if (!refreshToken) {
+      throw new UnauthorizedException(REFRESH_REFUSED);
+    }
 
     const accessToken = this.jwtService.sign(
       {
-        sub,
-        ...payload,
+        sub: user.id,
+        ...accessTokenClaims(user),
         purpose: 'accessToken',
       },
       { expiresIn: '5m' },
     );
 
-    // save refreshToken on redis
-    await this.redis.set(
-      `auth:refreshToken:user:${sub}`,
-      refreshToken,
-      'EX',
-      604800,
-    );
-
-    return { refreshToken: refreshToken, accessToken: accessToken };
+    return { refreshToken, accessToken };
   }
 
+  private signRefreshToken(sub: string): string {
+    return this.jwtService.sign(
+      {
+        sub,
+        jti: randomBytes(64).toString('hex'),
+        purpose: 'refreshToken',
+      },
+      { expiresIn: '7d', secret: process.env.JWT_REFRESH_SECRET },
+    );
+  }
+
+  /**
+   * Changes the caller's password and replaces their session (F18): the old
+   * refresh token stops working and the caller gets new tokens, whose claims
+   * show the password as set.
+   */
   async changePassword(
     id: string,
     currentPassword: string,
     newPassword: string,
-  ): Promise<{ message: string } | HttpException> {
+  ): Promise<
+    | { message: string; tokens: { accessToken: string; refreshToken: string } }
+    | HttpException
+  > {
     const user = await this.prisma.user.findUnique({ where: { id } });
 
     if (!user) {
@@ -394,7 +437,7 @@ export class AuthService {
       parseInt(process.env.MAX_PASSWORD_HISTORY || '7'),
     );
 
-    await this.prisma.user.update({
+    const updated = await this.prisma.user.update({
       where: { id },
       data: {
         password: hashedPassword,
@@ -403,7 +446,15 @@ export class AuthService {
       },
     });
 
-    return { message: 'your password is successfully changed' };
+    // End the old session (and any pending 2FA login); start a new one.
+    await this.redis.del(
+      refreshKey(id),
+      `auth:accessToken:user:${id}`,
+      loginOtpKey(id),
+    );
+    const tokens = await this.startSession(updated);
+
+    return { message: 'your password is successfully changed', tokens };
   }
 
   /**
