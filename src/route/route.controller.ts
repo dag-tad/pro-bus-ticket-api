@@ -29,6 +29,7 @@ import { ROLE } from 'src/enums/role.enum';
 import { RouteRecord, RouteService } from './route.service';
 import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
 import { PaginationDto } from 'src/dto/pagination.dto';
+import { companyScopeOf } from 'src/common/company-scope';
 
 @ApiTags('route')
 @ApiBearerAuth('accessToken')
@@ -44,10 +45,10 @@ export class RouteController {
   )
   @Get('paginate')
   async paginate(
-    @CurrentUser('userId') user: User,
+    @CurrentUser() user: User,
     @Query(new NormalizeQueryPipe()) options: PaginationDto,
   ) {
-    return await this.service.getRoutes(options);
+    return await this.service.getRoutes(options, companyScopeOf(user));
   }
 
   @ApiOperation({ summary: 'count users' })
@@ -56,8 +57,8 @@ export class RouteController {
     [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
   )
   @Get('count')
-  async countUsers() {
-    return await this.service.countRoutes();
+  async countUsers(@CurrentUser() user: User) {
+    return await this.service.countRoutes(companyScopeOf(user));
   }
 
   @ApiOperation({ summary: 'route detail' })
@@ -66,8 +67,11 @@ export class RouteController {
     [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
   )
   @Get(':id')
-  async getRouteDetail(@Param('id', ParseUUIDPipe) id: string) {
-    return await this.service.getRouteDetail(id);
+  async getRouteDetail(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: User,
+  ) {
+    return await this.service.getRouteDetail(id, companyScopeOf(user));
   }
 
   @Post('create')
@@ -84,7 +88,7 @@ export class RouteController {
   @ApiResponse({ status: 400, description: 'Bad request' })
   async createRoute(@CurrentUser() user: User, @Body() data: CreateRouteDto) {
     const _user = user as unknown as any;
-    const companyId = user.companyId ? user.companyId : data.companyId;
+    const companyId = companyScopeOf(user) ?? data.companyId;
 
     const result = await this.service.create({
       userId: _user.userId,
@@ -111,10 +115,14 @@ export class RouteController {
   })
   @Patch('status/:id')
   async toggleRouteStatus(
-    @CurrentUser('userId') userId: string,
+    @CurrentUser() user: User & { userId: string },
     @Param('id', ParseUUIDPipe) id: string,
   ): Promise<RouteRecord | null> {
-    return await this.service.toggleRouteStatus(id, userId);
+    return await this.service.toggleRouteStatus(
+      id,
+      user.userId,
+      companyScopeOf(user),
+    );
   }
 
   @Patch(':id')
@@ -135,12 +143,14 @@ export class RouteController {
     @Body() data: CreateRouteDto,
   ) {
     const _user = user as unknown as any;
-    const companyId = user.companyId ? user.companyId : data.companyId;
+    // The caller's scope (F16): the controller worked it out but never used it.
+    const companyId = companyScopeOf(user);
 
     return await this.service.update({
       userId: _user.userId,
       id,
       route: data,
+      companyId,
     });
   }
 }
