@@ -11,7 +11,8 @@
  *
  * Normalization is the one used by catalog-modules.int-spec.ts: JSON round trip,
  * seeded ids become labels, other uuids `<uuid>`, dates not seeded here `<date>`,
- * keys with null values dropped, user secrets dropped.
+ * keys with null values dropped, user secrets dropped. Booking references (F26)
+ * are random and become `<booking ref>`.
  */
 // Time zone: test/support/global-setup.ts sets TZ=UTC (production runs in UTC).
 import { randomUUID } from 'crypto';
@@ -19,6 +20,10 @@ import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { BookingService, returnUrlFor } from 'src/booking/booking.service';
 import { SeatInventoryService } from 'src/booking/seat-inventory.service';
+import {
+  BOOKING_REFERENCE_PATTERN,
+  drawBookingReference,
+} from 'src/booking/booking-reference';
 import { CreateBookingDTO } from 'src/dto/create-booking.dto';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
@@ -119,6 +124,7 @@ function normalizeValue(value: unknown): unknown {
   }
   if (typeof value === 'string') {
     if (labelById.has(value)) return labelById.get(value);
+    if (BOOKING_REFERENCE_PATTERN.test(value)) return '<booking ref>';
     if (UUID_RE.test(value)) return '<uuid>';
     if (ISO_RE.test(value)) return seededDates.has(value) ? value : '<date>';
   }
@@ -427,10 +433,9 @@ describe('Booking flow', () => {
       mockedSendSMS.mock.calls
         .map(([to, message]) => ({
           to,
-          message: String(message).replace(
-            /Ticket no\. = \d{6}/,
-            'Ticket no. = <ticket>',
-          ),
+          message: String(message)
+            .replace(/Ticket no\. = \d{6}/, 'Ticket no. = <ticket>')
+            .replace(/BT-[A-Z0-9]{8}/, '<booking ref>'),
         }))
         .sort((a, b) => String(a.to).localeCompare(String(b.to))),
     ).toMatchSnapshot();
@@ -533,7 +538,7 @@ describe('Booking flow', () => {
     const passengers = (n: number) =>
       Array.from({ length: n }, (_, i) => ({
         fullName: `P${i}`,
-        phone: '1',
+        phone: '0922100000',
         seatNumber: String(i + 1),
       }));
     const message = 'At most 10 seats can be booked at once.';
@@ -551,6 +556,7 @@ describe('Booking flow', () => {
       const dto = plainToInstance(CreateBookingDTO, {
         tripId: randomUUID(),
         contactPersonName: 'A',
+        contactPersonPhone: '0900000000',
         passengers: passengers(n),
       });
       return (await validate(dto)).flatMap((e) =>
@@ -1086,5 +1092,397 @@ describe('F25: booking status for the payment-return page', () => {
     expect(await errorOf(() => s.getBookingStatus(randomUUID()))).toMatchObject(
       { status: 404, message: 'Booking not found.' },
     );
+  });
+});
+
+// ---------------------------------------------------------------- F26
+
+describe('F26: booking reference, contact person as booker and payer, payment rows', () => {
+  const tripE = randomUUID();
+  labelById.set(tripE, '<tripE>');
+
+  const contact = (
+    name: string,
+    phone: string,
+    passengers: { fullName: string; phone?: string; seatNumber: string }[],
+  ): CreateBookingDTO =>
+    ({
+      tripId: tripE,
+      contactPersonName: name,
+      contactPersonPhone: phone,
+      passengers,
+    }) as CreateBookingDTO;
+
+  const order = (orderId: string) =>
+    mockedPost.mockImplementationOnce(() =>
+      Promise.resolve({ data: { data: { order_id: orderId } } }),
+    );
+
+  const paymentOf = (bookingId: string) =>
+    prisma.payment.findFirstOrThrow({ where: { bookingId } });
+
+  const bookingByOrder = (orderNumber: string) =>
+    prisma.booking.findFirstOrThrow({ where: { orderNumber } });
+
+  beforeAll(async () => {
+    await prisma.$executeRaw`
+      INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
+                         "originTerminalId", "destinationCityId", "destinationTerminalId",
+                         "estimatedDuration", "baseFare", "currentFare", "totalSeats",
+                         "availableSeats", "bookedSeats", status, "departureTime", "arrivalTime",
+                         "createdAt", "updatedAt")
+      VALUES (${tripE}::uuid, ${ids.company1}::uuid, ${ids.route1}::uuid, ${ids.bus1}::uuid,
+              ${ids.driver1}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
+              ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid, 360, 400, 400, 4, 4, 0,
+              'scheduled'::trips_status_enum, ${at('2026-04-01T08:00:00')}::timestamp,
+              ${at('2026-04-01T14:00:00')}::timestamp, ${day(5)}::timestamp, ${day(5)}::timestamp)`;
+    for (const seatNumber of ['1', '2', '3', '4']) {
+      await prisma.$executeRaw`
+        INSERT INTO trip_seats ("tripId", "seatNumber", "createdAt", "updatedAt")
+        VALUES (${tripE}::uuid, ${seatNumber}, ${day(5)}, ${day(5)})`;
+    }
+  });
+
+  it('drawBookingReference: BT- and 8 characters without look-alikes', () => {
+    for (let i = 0; i < 500; i++) {
+      const reference = drawBookingReference();
+      expect(reference).toMatch(BOOKING_REFERENCE_PATTERN);
+      expect(reference.slice(3)).not.toMatch(/[01OIL]/);
+    }
+  });
+
+  it('a booking records its reference, the contact person as booker and payer, and a pending payment', async () => {
+    order('ORD-F26-1');
+    const result = await s.createBooking(
+      contact('  Meron Tadesse Alemu ', '+251944000001', [
+        { fullName: 'Child Passenger', seatNumber: '1' },
+        {
+          fullName: 'Adult Passenger',
+          phone: '+251944000002',
+          seatNumber: '2',
+        },
+      ]),
+    );
+    const reference = result.booking.bookingReference;
+    expect(reference).toMatch(BOOKING_REFERENCE_PATTERN);
+
+    // StarPay gets the contact phone as stored
+    expect(mockedPost.mock.calls[0][1]).toMatchObject({
+      customerName: '  Meron Tadesse Alemu ',
+      customerPhoneNumber: '0944000001',
+    });
+
+    const row = await prisma.booking.findUniqueOrThrow({
+      where: { id: result.booking.id },
+      include: {
+        booker: true,
+        passengers: {
+          include: { passenger: true },
+          orderBy: { seatNumber: 'asc' },
+        },
+      },
+    });
+    expect(row).toMatchObject({
+      bookingReference: reference,
+      contactName: 'Meron Tadesse Alemu',
+      contactPhone: '0944000001',
+      bookingType: 'self',
+      orderNumber: 'ORD-F26-1',
+    });
+    // a new passenger user without a password (user decision)
+    expect(row.booker).toMatchObject({
+      firstName: 'Meron',
+      lastName: 'Tadesse Alemu',
+      phone: '0944000001',
+      password: null,
+      passwordSet: false,
+      enabled: true,
+      role: 'PASSANGER',
+      realm: 'PASSANGER',
+      companyId: null,
+    });
+    // no phone of their own is stored as none; a +251 number as 09…
+    expect(row.passengers.map((p) => p.passenger.phoneNumber)).toEqual([
+      null,
+      '0944000002',
+    ]);
+
+    const payment = await paymentOf(row.id);
+    expect(payment).toMatchObject({
+      transactionReference: reference,
+      gatewayTransactionId: 'ORD-F26-1',
+      payerId: row.bookerId,
+      companyId: ids.company1,
+      status: 'pending',
+      paymentMethod: null,
+      paymentChannel: null,
+      currency: 'ETB',
+      paymentMetadata: { gateway: 'starpay' },
+      paymentCompletedAt: null,
+      paymentFailedAt: null,
+    });
+    expect(payment.amount.toFixed(2)).toBe(row.totalAmount.toFixed(2));
+    expect(payment.platformFee.toFixed(2)).toBe(row.platformFee.toFixed(2));
+    expect(payment.netAmount.toFixed(2)).toBe(
+      row.totalAmount.minus(row.platformFee).toFixed(2),
+    );
+    expect(payment.paymentInitiatedAt).toBeInstanceOf(Date);
+
+    // the return page sees the reference
+    expect((await s.getBookingStatus(row.id)).bookingReference).toBe(reference);
+  });
+
+  it('the same contact phone reuses its user; an existing user is not changed', async () => {
+    const first = await prisma.user.findUniqueOrThrow({
+      where: { phone: '0944000001' },
+    });
+
+    order('ORD-F26-2');
+    const again = await s.createBooking(
+      contact('Someone Else', '0944000001', [
+        { fullName: 'Third', phone: '0944000003', seatNumber: '3' },
+      ]),
+    );
+    order('ORD-F26-3');
+    const staff = await s.createBooking(
+      contact('Dawit Driver', '0911000002', [
+        { fullName: 'Fourth', phone: '0944000004', seatNumber: '4' },
+      ]),
+    );
+
+    const bookerOf = async (id: string) =>
+      (await prisma.booking.findUniqueOrThrow({ where: { id } })).bookerId;
+    expect(await bookerOf(again.booking.id)).toBe(first.id);
+    expect(await bookerOf(staff.booking.id)).toBe(ids.userDriver);
+    expect(again.booking.bookingReference).not.toBe(
+      staff.booking.bookingReference,
+    );
+
+    expect(
+      await prisma.user.findUniqueOrThrow({ where: { phone: '0944000001' } }),
+    ).toEqual(first);
+    expect(
+      await prisma.user.findUniqueOrThrow({
+        where: { id: ids.userDriver },
+        select: { firstName: true, role: true, realm: true, companyId: true },
+      }),
+    ).toEqual({
+      firstName: 'Dawit',
+      role: 'DRIVER',
+      realm: 'TRANSPORT_COMPANY',
+      companyId: ids.company1,
+    });
+    // each booking is paid by its contact person
+    expect((await paymentOf(staff.booking.id)).payerId).toBe(ids.userDriver);
+  });
+
+  it('PAID: the payment completes; the SMS has the reference and reaches a passenger without a phone through the contact phone', async () => {
+    const booking = await bookingByOrder('ORD-F26-1');
+
+    expect(
+      await s.starpayCallback({ billRefNo: 'ORD-F26-1', status: 'PAID' }),
+    ).toEqual({ received: true, outcome: 'confirmed' });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    const payment = await paymentOf(booking.id);
+    expect(payment.status).toBe('completed');
+    expect(payment.paymentCompletedAt).toBeInstanceOf(Date);
+
+    const tickets = await prisma.bookingPassenger.findMany({
+      where: { bookingId: booking.id },
+      select: { seatNumber: true, ticketNumber: true },
+      orderBy: { seatNumber: 'asc' },
+    });
+    expect(
+      mockedSendSMS.mock.calls
+        .map(([to, message]) => [to, message])
+        .sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+    ).toEqual([
+      [
+        '0944000001',
+        `Dear Child Passenger. Booking ref. = ${booking.bookingReference}. Ticket no. = ${tickets[0].ticketNumber} and seat no. = 1`,
+      ],
+      [
+        '0944000002',
+        `Dear Adult Passenger. Booking ref. = ${booking.bookingReference}. Ticket no. = ${tickets[1].ticketNumber} and seat no. = 2`,
+      ],
+    ]);
+
+    // a repeated callback changes nothing
+    mockedSendSMS.mockClear();
+    expect(
+      await s.starpayCallback({ billRefNo: 'ORD-F26-1', status: 'PAID' }),
+    ).toEqual({ received: true, outcome: 'already_confirmed' });
+    expect(await paymentOf(booking.id)).toEqual(payment);
+    expect(mockedSendSMS).not.toHaveBeenCalled();
+
+    // the ticket lookup: the child by the contact phone (either spelling), the
+    // adult only by their own phone
+    const lookup = (ticket: string, phone: string) =>
+      errorOf(() => s.getBookingDetailByBookingNumber(ticket, phone));
+    const child = tickets[0].ticketNumber!;
+    const adult = tickets[1].ticketNumber!;
+    expect(
+      (await s.getBookingDetailByBookingNumber(child, '0944000001'))
+        .passengerName,
+    ).toBe('Child Passenger');
+    expect(
+      (await s.getBookingDetailByBookingNumber(child, '+251944000001'))
+        .passengerName,
+    ).toBe('Child Passenger');
+    expect(
+      (await s.getBookingDetailByBookingNumber(adult, '+251944000002'))
+        .passengerName,
+    ).toBe('Adult Passenger');
+    expect(await lookup(child, '0944000002')).toMatchObject({ status: 404 });
+    expect(await lookup(adult, '0944000001')).toMatchObject({ status: 404 });
+  });
+
+  it('a failed payment, an expired hold and a failed StarPay order close the payment as failed, expired and cancelled', async () => {
+    const failed = await bookingByOrder('ORD-F26-2');
+    expect(
+      await s.starpayCallback({ billRefNo: 'ORD-F26-2', status: 'FAILED' }),
+    ).toEqual({ received: true, outcome: 'payment_failed' });
+    expect(await paymentOf(failed.id)).toMatchObject({
+      status: 'failed',
+      failureDetails: { reason: 'Payment failed' },
+    });
+    expect((await paymentOf(failed.id)).paymentFailedAt).toBeInstanceOf(Date);
+
+    const expired = await bookingByOrder('ORD-F26-3');
+    await prisma.booking.update({
+      where: { id: expired.id },
+      data: { expiresAt: new Date(Date.now() - 60_000) },
+    });
+    await s.releaseExpiredHolds();
+    expect(await paymentOf(expired.id)).toMatchObject({
+      status: 'expired',
+      failureDetails: { reason: 'Payment timeout' },
+      paymentFailedAt: null,
+    });
+
+    mockedPost.mockImplementationOnce(() =>
+      Promise.reject(new Error('StarPay is down')),
+    );
+    jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    expect(
+      await errorOf(() =>
+        s.createBooking(
+          contact('Meron Tadesse', '0944000001', [
+            { fullName: 'Retry', seatNumber: '3' },
+          ]),
+        ),
+      ),
+    ).toMatchObject({ status: 502 });
+    jest.restoreAllMocks();
+    const cancelled = await prisma.booking.findFirstOrThrow({
+      where: { tripId: tripE, cancellationReason: 'Payment initiation failed' },
+    });
+    expect(await paymentOf(cancelled.id)).toMatchObject({
+      status: 'cancelled',
+      gatewayTransactionId: null,
+      failureDetails: { reason: 'Payment initiation failed' },
+    });
+
+    // a late PAID for the expired booking leaves its payment as it is
+    expect(
+      await s.starpayCallback({ billRefNo: 'ORD-F26-3', status: 'PAID' }),
+    ).toEqual({ received: true, outcome: 'review_required' });
+    expect((await paymentOf(expired.id)).status).toBe('expired');
+  });
+
+  it('without a contact name or phone nothing is created', async () => {
+    const before = await Promise.all([
+      prisma.booking.count(),
+      prisma.user.count(),
+      prisma.payment.count(),
+    ]);
+    for (const [name, phone] of [
+      ['  ', '0944000009'],
+      ['Name', ''],
+      ['Name', undefined],
+    ]) {
+      expect(
+        await errorOf(() =>
+          s.createBooking(
+            contact(name as string, phone as string, [
+              { fullName: 'X', seatNumber: '3' },
+            ]),
+          ),
+        ),
+      ).toEqual({
+        error: 'BadRequestException',
+        status: 400,
+        message: 'The contact name and phone number are required.',
+      });
+    }
+    expect(
+      await Promise.all([
+        prisma.booking.count(),
+        prisma.user.count(),
+        prisma.payment.count(),
+      ]),
+    ).toEqual(before);
+    expect(mockedPost).not.toHaveBeenCalled();
+  });
+
+  it('the request body: contact phone required, passenger phone optional; both Ethiopian mobile numbers', async () => {
+    const errorsFor = async (body: Record<string, unknown>) => {
+      const dto = plainToInstance(CreateBookingDTO, {
+        tripId: randomUUID(),
+        contactPersonName: 'A',
+        contactPersonPhone: '0911223344',
+        passengers: [{ fullName: 'P', seatNumber: '1' }],
+        ...body,
+      });
+      const errors = await validate(dto);
+      const flat = (list: typeof errors): string[] =>
+        list.flatMap((e) => [
+          ...Object.values(e.constraints ?? {}),
+          ...flat(e.children ?? []),
+        ]);
+      return { dto, messages: flat(errors) };
+    };
+    const passengerPhone = (phone: unknown) =>
+      errorsFor({ passengers: [{ fullName: 'P', seatNumber: '1', phone }] });
+
+    for (const phone of [
+      '0911223344',
+      '0711223344',
+      '+251911223344',
+      '+251711223344',
+    ]) {
+      expect((await errorsFor({ contactPersonPhone: phone })).messages).toEqual(
+        [],
+      );
+      expect((await passengerPhone(phone)).messages).toEqual([]);
+    }
+    const contactMessage =
+      'contactPersonPhone must be an Ethiopian mobile number such as 0911223344 or +251911223344';
+    for (const phone of [
+      '0811223344',
+      '091122334',
+      '251911223344',
+      '+251811223344',
+      '09112233445',
+      ' 0911223344',
+    ]) {
+      expect(
+        (await errorsFor({ contactPersonPhone: phone })).messages,
+      ).toContain(contactMessage);
+      expect((await passengerPhone(phone)).messages).toEqual([
+        'phone must be an Ethiopian mobile number such as 0911223344 or +251911223344',
+      ]);
+    }
+    expect(
+      (await errorsFor({ contactPersonPhone: undefined })).messages,
+    ).toContain(contactMessage);
+
+    // a blank passenger phone is no phone
+    for (const phone of [undefined, '', '   ']) {
+      const { dto, messages } = await passengerPhone(phone);
+      expect(messages).toEqual([]);
+      expect(dto.passengers[0].phone).toBeUndefined();
+    }
   });
 });

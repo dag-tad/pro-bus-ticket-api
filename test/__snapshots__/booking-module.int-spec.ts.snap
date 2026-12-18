@@ -10,11 +10,11 @@ exports[`Booking flow PAID callback: confirmation SMS and the ticket lookup 1`] 
 exports[`Booking flow PAID callback: confirmation SMS and the ticket lookup 2`] = `
 [
   {
-    "message": "Dear First Seat. Ticket no. = <ticket> and seat no. = 1",
+    "message": "Dear First Seat. Booking ref. = <booking ref>. Ticket no. = <ticket> and seat no. = 1",
     "to": "0922000001",
   },
   {
-    "message": "Dear Second Seat. Ticket no. = <ticket> and seat no. = 2",
+    "message": "Dear Second Seat. Booking ref. = <booking ref>. Ticket no. = <ticket> and seat no. = 2",
     "to": "0922000002",
   },
 ]
@@ -135,6 +135,7 @@ exports[`Booking flow createBooking: rejected requests change nothing 1`] = `
 exports[`Booking flow createBooking: stored amounts, passengers, seats and the StarPay order 1`] = `
 {
   "booking": {
+    "bookingReference": "<booking ref>",
     "expiresAt": "<date>",
     "id": "<uuid>",
     "status": "pending",
@@ -187,8 +188,12 @@ exports[`Booking flow createBooking: stored amounts, passengers, seats and the S
 
 exports[`Booking flow createBooking: stored amounts, passengers, seats and the StarPay order 3`] = `
 {
+  "bookerId": "<uuid>",
+  "bookingReference": "<booking ref>",
   "bookingType": "self",
   "cancellationPolicyId": "<policy1>",
+  "contactName": "Contact Person",
+  "contactPhone": "0900000000",
   "createdAt": "<date>",
   "expiresAt": "<date>",
   "fare": "701.00",

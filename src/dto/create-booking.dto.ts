@@ -1,5 +1,5 @@
 import { ApiProperty } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   IsUUID,
   IsNotEmpty,
@@ -8,7 +8,16 @@ import {
   IsArray,
   ArrayMaxSize,
   ValidateNested,
+  Matches,
 } from 'class-validator';
+import {
+  ETHIOPIAN_MOBILE,
+  ETHIOPIAN_MOBILE_MESSAGE,
+} from 'src/common/ethiopian-phone';
+
+/** An empty or blank optional value counts as not given. */
+const blankToUndefined = ({ value }: { value: unknown }) =>
+  typeof value === 'string' && value.trim() === '' ? undefined : value;
 
 /** BR01: at most 10 seats in one booking (audit F21). */
 export const MAX_SEATS_PER_BOOKING = 10;
@@ -23,12 +32,16 @@ export class PassengerDTO {
   fullName: string;
   
   @ApiProperty({
-    description: 'Phone number',
+    description:
+      "The passenger's own mobile number. Optional (a child or an elderly passenger may have none): the booking's contact phone is used instead (F26).",
     example: '0911223344',
+    required: false,
   })
-  @IsString()
+  @Transform(blankToUndefined)
   @IsOptional()
-  phone: string;
+  @IsString()
+  @Matches(ETHIOPIAN_MOBILE, { message: `phone ${ETHIOPIAN_MOBILE_MESSAGE}` })
+  phone?: string;
   
   @ApiProperty({
     description: 'Seat number',
@@ -56,7 +69,8 @@ export class CreateBookingDTO {
   tripId: string;
 
   @ApiProperty({
-    description: 'Contact personName',
+    description:
+      'The person who books and pays; recorded as the booker and payer (F26)',
     example: 'Abebe Kebede',
   })
   @IsString()
@@ -64,11 +78,15 @@ export class CreateBookingDTO {
   contactPersonName: string;
 
   @ApiProperty({
-    description: 'Contact phone',
+    description:
+      "The contact person's mobile number. Required: it identifies the booker and receives the SMS of passengers without a phone (F26).",
     example: '0911687411',
   })
   @IsString()
-  @IsOptional()
+  @IsNotEmpty()
+  @Matches(ETHIOPIAN_MOBILE, {
+    message: `contactPersonPhone ${ETHIOPIAN_MOBILE_MESSAGE}`,
+  })
   contactPersonPhone: string;
 
   @ApiProperty({

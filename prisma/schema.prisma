@@ -51,6 +51,9 @@ model BookingPassenger {
 model Booking {
   id                   String             @id(map: "PK_bee6805982cc1e248e94ce94957") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
   orderNumber          String?            @db.VarChar
+  bookingReference     String             @unique(map: "UQ_bookings_bookingReference") @db.VarChar(11)
+  contactName          String?            @db.VarChar
+  contactPhone         String?            @db.VarChar
   externalReferenceId  String?            @db.VarChar
   bookingType          BookingType
   status               BookingStatus      @default(pending)
@@ -326,35 +329,36 @@ model Passenger {
 }
 
 model Payment {
-  id                         String         @id(map: "PK_197ab7af18c93fbb0c9b28b4a59") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
-  transactionReference       String         @unique(map: "UQ_3ce03173f1f1ca0ef77a09175ff") @db.VarChar
-  gatewayTransactionId       String?        @db.VarChar
-  bookingId                  String?        @db.Uuid
-  payerId                    String         @db.VarChar
-  companyId                  String         @db.VarChar
-  paymentMethod              PaymentMethod
-  paymentChannel             PaymentChannel
-  status                     PaymentStatus  @default(pending)
-  amount                     Decimal        @db.Decimal(10, 2)
-  platformFee                Decimal        @default(0) @db.Decimal(10, 2)
-  gatewayFee                 Decimal        @default(0) @db.Decimal(10, 2)
-  netAmount                  Decimal        @db.Decimal(10, 2)
-  currency                   String         @default("ETB") @db.VarChar
-  refundReason               String?        @db.VarChar
-  refundAmount               Decimal?       @db.Decimal(10, 2)
-  refundTransactionReference String?        @db.VarChar
-  paymentMetadata            Json?          @db.Json
-  failureDetails             Json?          @db.Json
-  settlementReference        String?        @db.VarChar
-  paymentInitiatedAt         DateTime       @db.Timestamp(6)
-  paymentCompletedAt         DateTime?      @db.Timestamp(6)
-  paymentFailedAt            DateTime?      @db.Timestamp(6)
-  refundProcessedAt          DateTime?      @db.Timestamp(6)
-  settledAt                  DateTime?      @db.Timestamp(6)
-  createdAt                  DateTime       @default(now()) @db.Timestamp(6)
-  updatedAt                  DateTime       @default(now()) @updatedAt @db.Timestamp(6)
-  booking                    Booking?       @relation(fields: [bookingId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_1ead3dc5d71db0ea822706e389d")
+  id                         String          @id(map: "PK_197ab7af18c93fbb0c9b28b4a59") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  transactionReference       String          @unique(map: "UQ_3ce03173f1f1ca0ef77a09175ff") @db.VarChar
+  gatewayTransactionId       String?         @db.VarChar
+  bookingId                  String?         @db.Uuid
+  payerId                    String          @db.VarChar
+  companyId                  String          @db.VarChar
+  paymentMethod              PaymentMethod?
+  paymentChannel             PaymentChannel?
+  status                     PaymentStatus   @default(pending)
+  amount                     Decimal         @db.Decimal(10, 2)
+  platformFee                Decimal         @default(0) @db.Decimal(10, 2)
+  gatewayFee                 Decimal         @default(0) @db.Decimal(10, 2)
+  netAmount                  Decimal         @db.Decimal(10, 2)
+  currency                   String          @default("ETB") @db.VarChar
+  refundReason               String?         @db.VarChar
+  refundAmount               Decimal?        @db.Decimal(10, 2)
+  refundTransactionReference String?         @db.VarChar
+  paymentMetadata            Json?           @db.Json
+  failureDetails             Json?           @db.Json
+  settlementReference        String?         @db.VarChar
+  paymentInitiatedAt         DateTime        @db.Timestamp(6)
+  paymentCompletedAt         DateTime?       @db.Timestamp(6)
+  paymentFailedAt            DateTime?       @db.Timestamp(6)
+  refundProcessedAt          DateTime?       @db.Timestamp(6)
+  settledAt                  DateTime?       @db.Timestamp(6)
+  createdAt                  DateTime        @default(now()) @db.Timestamp(6)
+  updatedAt                  DateTime        @default(now()) @updatedAt @db.Timestamp(6)
+  booking                    Booking?        @relation(fields: [bookingId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_1ead3dc5d71db0ea822706e389d")
 
+  @@index([bookingId], map: "IDX_payments_bookingId")
   @@map("payments")
 }
 
