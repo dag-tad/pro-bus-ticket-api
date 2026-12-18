@@ -22,7 +22,14 @@ import { Prisma } from 'src/generated/prisma/client';
 import {
   BookingStatus as DbBookingStatus,
   BookingType as DbBookingType,
+  PaymentStatus as DbPaymentStatus,
+  Realm,
+  Role,
 } from 'src/generated/prisma/enums';
+import {
+  normalizeEthiopianPhone,
+  phoneSpellings,
+} from 'src/common/ethiopian-phone';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { formatDecimal } from 'src/prisma/decimal';
 import {
@@ -36,6 +43,11 @@ import { toTierResponse } from 'src/cancellation-policy/cancellation-policy.serv
 import { LockedSeat, SeatInventoryService, Tx } from './seat-inventory.service';
 import { drawTicketNumber, pickTicketNumbers } from './ticket-number';
 import { ServiceFee, bookingAmounts, seatAmounts } from './booking-amounts';
+import {
+  BOOKING_REFERENCE_PATTERN,
+  drawBookingReference,
+} from './booking-reference';
+import { BookingLookupLimiter } from './lookup-limiter';
 
 /** How long to wait for StarPay to create an order before giving up. */
 const STARPAY_TIMEOUT_MS = 15_000;
@@ -99,6 +111,12 @@ type BookingTransitionFields = {
   cancellationReason?: string;
 };
 
+/** How a pending payment row ends when its booking's hold is released (F26). */
+type ClosedPaymentStatus =
+  | typeof DbPaymentStatus.failed
+  | typeof DbPaymentStatus.cancelled
+  | typeof DbPaymentStatus.expired;
+
 /** A booking as read under a row lock. */
 type LockedBooking = { id: string; status: BookingStatus; tripId: string };
 
@@ -145,6 +163,7 @@ export class BookingService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly seatInventory: SeatInventoryService,
+    private readonly lookupLimiter: BookingLookupLimiter,
   ) {}
 
   async searchTrips(
@@ -225,6 +244,7 @@ export class BookingService {
           booking,
           BookingStatus.EXPIRED,
           'Payment timeout',
+          DbPaymentStatus.expired,
         );
       }
 
@@ -236,38 +256,55 @@ export class BookingService {
    * Public ticket lookup. Ticket numbers are only unique per trip (Q9), so the
    * passenger's phone number is required as well; a wrong phone gives the same
    * "not found" as a wrong number. If the same phone holds the same number on
-   * several trips, the latest departure is returned.
+   * several trips, the latest departure is returned. A passenger without a
+   * phone of their own is found by the booking's contact phone (F26). Failed
+   * lookups are limited per phone and per number (F27).
    */
   async getBookingDetailByBookingNumber(bookingNumber: string, phone: string) {
     if (!phone || !phone.trim()) {
       throw new BadRequestException('The passenger phone number is required.');
     }
 
+    const phones = phoneSpellings(phone);
+
     // Prisma would ignore an undefined filter: a missing number is not found.
-    const data = !bookingNumber
-      ? null
-      : await this.prisma.bookingPassenger.findFirst({
-          where: {
-            ticketNumber: bookingNumber,
-            passenger: { phoneNumber: phone.trim() },
-          },
-          orderBy: [{ trip: { departureTime: 'desc' } }, { id: 'asc' }],
-          include: {
-            passenger: true,
-            booking: {
+    const data = await this.lookupLimiter.attempt(
+      phone,
+      `ticket:${bookingNumber ?? ''}`,
+      () =>
+        !bookingNumber
+          ? Promise.resolve(null)
+          : this.prisma.bookingPassenger.findFirst({
+              where: {
+                ticketNumber: bookingNumber,
+                OR: [
+                  { passenger: { phoneNumber: { in: phones } } },
+                  {
+                    passenger: {
+                      OR: [{ phoneNumber: null }, { phoneNumber: '' }],
+                    },
+                    booking: { contactPhone: { in: phones } },
+                  },
+                ],
+              },
+              orderBy: [{ trip: { departureTime: 'desc' } }, { id: 'asc' }],
               include: {
-                trip: {
+                passenger: true,
+                booking: {
                   include: {
-                    company: true,
-                    bus: true,
-                    originCity: true,
-                    destinationCity: true,
+                    trip: {
+                      include: {
+                        company: true,
+                        bus: true,
+                        originCity: true,
+                        destinationCity: true,
+                      },
+                    },
                   },
                 },
               },
-            },
-          },
-        });
+            }),
+    );
 
     if (!data) {
       throw new NotFoundException(`Ticket number: ${bookingNumber} not found`);
@@ -281,7 +318,8 @@ export class BookingService {
       plateNumber: trip.bus.plateNumber,
       busNumber: trip.bus.busNumber,
       tripStatus: trip.status,
-      BookingStatus: data.booking.status,
+      // F27: the name the app reads (was `BookingStatus`).
+      bookingStatus: data.booking.status,
       departure: trip.originCity.cityName,
       destination: trip.destinationCity.cityName,
       tripDuration: trip.estimatedDuration,
@@ -290,6 +328,90 @@ export class BookingService {
       fare: formatDecimal(trip.baseFare),
       esitmatedDurateion: trip.estimatedDuration,
       seat: data.seatNumber,
+    };
+  }
+
+  /**
+   * Public lookup by booking reference and phone (F27, user decisions). The
+   * booking's contact phone sees every passenger; a passenger's own phone sees
+   * only that passenger; any other phone, or an unknown reference, is the same
+   * 404. Failed lookups are limited per phone and per reference.
+   */
+  async lookupBookingByReference(reference: string, phone: string) {
+    if (!reference || !reference.trim()) {
+      throw new BadRequestException('The booking reference is required.');
+    }
+    if (!phone || !phone.trim()) {
+      throw new BadRequestException('The phone number is required.');
+    }
+    const bookingReference = reference.trim().toUpperCase();
+    const phones = phoneSpellings(phone);
+
+    const found = await this.lookupLimiter.attempt(
+      phone,
+      `reference:${bookingReference}`,
+      async () => {
+        if (!BOOKING_REFERENCE_PATTERN.test(bookingReference)) return null;
+        const booking = await this.prisma.booking.findUnique({
+          where: { bookingReference },
+          include: {
+            trip: {
+              include: {
+                company: { select: { name: true } },
+                bus: { select: { plateNumber: true, busNumber: true } },
+                originCity: { select: { cityName: true } },
+                destinationCity: { select: { cityName: true } },
+              },
+            },
+            passengers: {
+              include: { passenger: true },
+              orderBy: { seatNumber: 'asc' },
+            },
+          },
+        });
+        if (!booking) return null;
+
+        const isContact =
+          !!booking.contactPhone && phones.includes(booking.contactPhone);
+        const passengers = isContact
+          ? booking.passengers
+          : booking.passengers.filter(
+              (p) =>
+                !!p.passenger.phoneNumber &&
+                phones.includes(p.passenger.phoneNumber),
+            );
+        return passengers.length > 0 ? { booking, passengers } : null;
+      },
+    );
+
+    if (!found) {
+      throw new NotFoundException('Booking not found.');
+    }
+
+    const { booking, passengers } = found;
+    const trip = booking.trip;
+    return {
+      bookingReference: booking.bookingReference,
+      bookingStatus: booking.status,
+      bookedBy: booking.contactName,
+      company: trip.company.name,
+      plateNumber: trip.bus.plateNumber,
+      busNumber: trip.bus.busNumber,
+      tripStatus: trip.status,
+      departure: trip.originCity.cityName,
+      destination: trip.destinationCity.cityName,
+      departureAt: trip.departureTime,
+      arrivalAt: trip.arrivalTime,
+      tripDuration: trip.estimatedDuration,
+      passengers: passengers
+        .map((p) => ({
+          passengerName: p.passenger.fullName,
+          seat: p.seatNumber,
+          ticketNumber: p.ticketNumber,
+        }))
+        .sort((a, b) =>
+          a.seat.localeCompare(b.seat, undefined, { numeric: true }),
+        ),
     };
   }
 
@@ -319,6 +441,16 @@ export class BookingService {
     if (data.passengers.length > MAX_SEATS_PER_BOOKING) {
       throw new BadRequestException(
         `At most ${MAX_SEATS_PER_BOOKING} seats can be booked at once.`,
+      );
+    }
+
+    // F26: the contact person books and pays. Numbers are stored as 09…
+    // whichever way they were typed.
+    const contactName = data.contactPersonName?.trim() ?? '';
+    const contactPhone = normalizeEthiopianPhone(data.contactPersonPhone ?? '');
+    if (!contactName || !contactPhone) {
+      throw new BadRequestException(
+        'The contact name and phone number are required.',
       );
     }
 
@@ -383,94 +515,126 @@ export class BookingService {
       };
     });
 
+    // The contact person is recorded as a user (F26, user decision) before
+    // the hold, so a race on a new phone number never aborts the hold.
+    const booker = await this.findOrCreateBooker(contactName, contactPhone);
+
     const now = new Date();
     const expiresAt = new Date(now.getTime() + 10 * 60 * 1000); // 10 minutes from now
 
     // ---------------------------------------------------
     // Transaction 1: hold the seats. Short; no external calls inside.
     // ---------------------------------------------------
-    const bookingId = await this.prisma.$transaction(async (tx) => {
-      // The trip loaded above is only used for display values; re-check the
-      // status inside the transaction and never write that stale row back.
-      const currentTrip = await tx.trip.findUnique({
-        where: { id: trip.id },
-        select: { id: true, status: true },
-      });
+    const { bookingId, bookingReference } = await this.prisma.$transaction(
+      async (tx) => {
+        // The trip loaded above is only used for display values; re-check the
+        // status inside the transaction and never write that stale row back.
+        const currentTrip = await tx.trip.findUnique({
+          where: { id: trip.id },
+          select: { id: true, status: true },
+        });
 
-      if (!currentTrip) {
-        throw new NotFoundException(`Invalid trip`);
-      }
+        if (!currentTrip) {
+          throw new NotFoundException(`Invalid trip`);
+        }
 
-      this.assertTripBookable(currentTrip.status as string as TripStatus);
+        this.assertTripBookable(currentTrip.status as string as TripStatus);
 
-      const requestedPassengers = [...data.passengers].sort((a, b) =>
-        a.seatNumber.localeCompare(b.seatNumber),
-      );
+        const requestedPassengers = [...data.passengers].sort((a, b) =>
+          a.seatNumber.localeCompare(b.seatNumber),
+        );
 
-      // Locks every requested seat of THIS trip (400 if missing, 409 if taken).
-      const lockedSeats = await this.seatInventory.lockAvailableSeats(
-        tx,
-        trip.id,
-        requestedPassengers.map((passenger) => passenger.seatNumber),
-      );
+        // Locks every requested seat of THIS trip (400 if missing, 409 if taken).
+        const lockedSeats = await this.seatInventory.lockAvailableSeats(
+          tx,
+          trip.id,
+          requestedPassengers.map((passenger) => passenger.seatNumber),
+        );
 
-      const seatByNumber = new Map(
-        lockedSeats.map((seat) => [seat.seatNumber, seat]),
-      );
+        const seatByNumber = new Map(
+          lockedSeats.map((seat) => [seat.seatNumber, seat]),
+        );
 
-      // create booking
-      const savedBooking = await tx.booking.create({
-        data: {
-          bookingType: BookingType.SELF as string as DbBookingType,
-          status: dbBookingStatus(BookingStatus.PENDING),
-          fare: amounts.fare,
-          platformFee: amounts.platformFee,
-          totalAmount: amounts.total,
-          expiresAt,
-          tripId: trip.id,
-          cancellationPolicyId: policyId,
-        },
-        select: { id: true },
-      });
-
-      for (const passengerData of requestedPassengers) {
-        const tripSeat = seatByNumber.get(passengerData.seatNumber)!;
-
-        const passenger = await tx.passenger.create({
+        // create booking
+        const bookingReference = await this.newBookingReference(tx);
+        const savedBooking = await tx.booking.create({
           data: {
-            phoneNumber: passengerData.phone,
-            fullName: passengerData.fullName,
-            idNumber: passengerData.idNumber,
+            bookingReference,
+            bookerId: booker.id,
+            contactName,
+            contactPhone,
+            bookingType: BookingType.SELF as string as DbBookingType,
+            status: dbBookingStatus(BookingStatus.PENDING),
+            fare: amounts.fare,
+            platformFee: amounts.platformFee,
+            totalAmount: amounts.total,
+            expiresAt,
+            tripId: trip.id,
+            cancellationPolicyId: policyId,
           },
           select: { id: true },
         });
 
-        await tx.bookingPassenger.create({
+        for (const passengerData of requestedPassengers) {
+          const tripSeat = seatByNumber.get(passengerData.seatNumber)!;
+
+          const passenger = await tx.passenger.create({
+            data: {
+              // F26: none of their own is allowed; the contact phone is used.
+              phoneNumber: passengerData.phone?.trim()
+                ? normalizeEthiopianPhone(passengerData.phone)
+                : null,
+              fullName: passengerData.fullName,
+              idNumber: passengerData.idNumber,
+            },
+            select: { id: true },
+          });
+
+          await tx.bookingPassenger.create({
+            data: {
+              bookingId: savedBooking.id,
+              passengerId: passenger.id,
+              tripSeatId: tripSeat.id,
+              tripId: trip.id,
+              seatNumber: passengerData.seatNumber,
+              platformFee: seat.platformFee,
+              totalAmount: seat.total,
+              isBoarded: false,
+            },
+          });
+        }
+
+        // AVAILABLE → HELD for exactly these seats of this trip, owned by this
+        // booking; decrements this trip's counter once.
+        await this.seatInventory.holdSeats(
+          tx,
+          trip.id,
+          lockedSeats.map((seat) => seat.id),
+          savedBooking.id,
+          expiresAt,
+        );
+
+        // F26: the payment attempt, pending until StarPay's callback. The
+        // contact person is the payer; StarPay does not tell us the method.
+        await tx.payment.create({
           data: {
+            transactionReference: bookingReference,
             bookingId: savedBooking.id,
-            passengerId: passenger.id,
-            tripSeatId: tripSeat.id,
-            tripId: trip.id,
-            seatNumber: passengerData.seatNumber,
-            platformFee: seat.platformFee,
-            totalAmount: seat.total,
-            isBoarded: false,
+            payerId: booker.id,
+            companyId: trip.companyId,
+            status: DbPaymentStatus.pending,
+            amount: amounts.total,
+            platformFee: amounts.platformFee,
+            netAmount: amounts.total.minus(amounts.platformFee),
+            paymentInitiatedAt: now,
+            paymentMetadata: { gateway: 'starpay' },
           },
         });
-      }
 
-      // AVAILABLE → HELD for exactly these seats of this trip, owned by this
-      // booking; decrements this trip's counter once.
-      await this.seatInventory.holdSeats(
-        tx,
-        trip.id,
-        lockedSeats.map((seat) => seat.id),
-        savedBooking.id,
-        expiresAt,
-      );
-
-      return savedBooking.id;
-    }, TX_OPTIONS);
+        return { bookingId: savedBooking.id, bookingReference };
+      },
+      TX_OPTIONS,
+    );
 
     // ---------------------------------------------------
     // Create the StarPay order after the seats are committed as held.
@@ -484,7 +648,7 @@ export class BookingService {
           description: `${trip.originCity.cityName} -> ${trip.destinationCity.cityName}`,
           currency: 'ETB',
           customerName: data.contactPersonName,
-          customerPhoneNumber: data.contactPersonPhone,
+          customerPhoneNumber: contactPhone,
           items: _items,
           callbackURL: `${process.env.STARPAY_CALLBACK}/booking/payment-callback`,
           expiredAt: expiresAt,
@@ -530,7 +694,16 @@ export class BookingService {
       data: { orderNumber: String(orderId) },
     });
 
-    if (saved.count !== 1) {
+    if (saved.count === 1) {
+      await this.prisma.payment.updateMany({
+        where: {
+          bookingId,
+          status: DbPaymentStatus.pending,
+          gatewayTransactionId: null,
+        },
+        data: { gatewayTransactionId: String(orderId) },
+      });
+    } else {
       // The booking left PENDING in the moments since the hold committed. The
       // StarPay order exists, so a payment may still arrive: flag it.
       this.logger.error(
@@ -551,6 +724,7 @@ export class BookingService {
       ...result.data,
       booking: {
         id: bookingId,
+        bookingReference,
         status: BookingStatus.PENDING,
         expiresAt,
         totalAmount: formatDecimal(amounts.total),
@@ -568,6 +742,7 @@ export class BookingService {
       where: { id },
       select: {
         id: true,
+        bookingReference: true,
         status: true,
         expiresAt: true,
         totalAmount: true,
@@ -590,6 +765,7 @@ export class BookingService {
 
     return {
       id: booking.id,
+      bookingReference: booking.bookingReference,
       status: booking.status,
       expiresAt: booking.expiresAt,
       totalAmount: formatDecimal(booking.totalAmount),
@@ -795,6 +971,16 @@ export class BookingService {
       { paymentTime: new Date() },
     );
 
+    await this.closePayment(tx, booking.id, DbPaymentStatus.completed, {
+      paymentCompletedAt: new Date(),
+    });
+
+    const { bookingReference, contactPhone } =
+      await tx.booking.findUniqueOrThrow({
+        where: { id: booking.id },
+        select: { bookingReference: true, contactPhone: true },
+      });
+
     // F04 / Q9: every passenger gets their own six-digit number from a
     // cryptographic source, unique within the trip. The trip row lock (already
     // held since confirmSeats updated the counters) makes concurrent
@@ -820,9 +1006,20 @@ export class BookingService {
         data: { ticketNumber },
       });
 
+      // F26: a passenger without a phone of their own is told through the
+      // booking's contact phone.
+      const phone =
+        bookingPassenger.passenger.phoneNumber?.trim() || contactPhone;
+      if (!phone) {
+        this.logger.warn(
+          `Booking ${booking.id}: no phone number for a passenger; no SMS sent`,
+        );
+        continue;
+      }
+
       notifications.push({
-        phone: bookingPassenger.passenger.phoneNumber as string,
-        message: `Dear ${bookingPassenger.passenger.fullName}. Ticket no. = ${ticketNumber} and seat no. = ${bookingPassenger.seatNumber}`,
+        phone,
+        message: `Dear ${bookingPassenger.passenger.fullName}. Booking ref. = ${bookingReference}. Ticket no. = ${ticketNumber} and seat no. = ${bookingPassenger.seatNumber}`,
       });
     }
 
@@ -843,6 +1040,7 @@ export class BookingService {
       booking,
       BookingStatus.CANCELLED,
       'Payment failed',
+      DbPaymentStatus.failed,
     );
 
     return 'payment_failed';
@@ -898,13 +1096,15 @@ export class BookingService {
   /**
    * Releases a PENDING booking's held seats on its own trip and moves the
    * booking to `to`. The caller must hold the booking row lock. Seats that are
-   * no longer held by the booking are left untouched and logged.
+   * no longer held by the booking are left untouched and logged. Its pending
+   * payment row ends as `paymentStatus` (F26).
    */
   private async releaseBookingHold(
     tx: Tx,
     booking: LockedBooking,
     to: BookingStatus.EXPIRED | BookingStatus.CANCELLED,
     reason: string,
+    paymentStatus: ClosedPaymentStatus,
   ): Promise<void> {
     const bookingPassengers = await tx.bookingPassenger.findMany({
       where: { bookingId: booking.id },
@@ -932,6 +1132,87 @@ export class BookingService {
       cancellationTime: new Date(),
       cancellationReason: reason,
     });
+
+    await this.closePayment(tx, booking.id, paymentStatus, {
+      failureDetails: { reason },
+      ...(paymentStatus === DbPaymentStatus.failed
+        ? { paymentFailedAt: new Date() }
+        : {}),
+    });
+  }
+
+  /**
+   * Moves the booking's pending payment row to its final status (F26). Only a
+   * pending row changes, so a repeated call does nothing; bookings made before
+   * F26 have no payment row and are left as they are.
+   */
+  private async closePayment(
+    tx: Tx,
+    bookingId: string,
+    status: typeof DbPaymentStatus.completed | ClosedPaymentStatus,
+    fields: Prisma.PaymentUpdateManyMutationInput = {},
+  ): Promise<void> {
+    await tx.payment.updateMany({
+      where: { bookingId, status: DbPaymentStatus.pending },
+      data: { ...fields, status },
+    });
+  }
+
+  /**
+   * The user for the contact person (F26, user decision): the existing user
+   * with this phone number, unchanged, or a new passenger user without a
+   * password. Two first bookings with the same new number both end up with the
+   * one user.
+   */
+  private async findOrCreateBooker(
+    name: string,
+    phone: string,
+  ): Promise<{ id: string }> {
+    const existing = await this.prisma.user.findUnique({
+      where: { phone },
+      select: { id: true },
+    });
+    if (existing) return existing;
+
+    const [firstName, ...rest] = name.split(/\s+/);
+    try {
+      return await this.prisma.user.create({
+        data: {
+          firstName,
+          lastName: rest.join(' '),
+          phone,
+          realm: Realm.PASSANGER,
+          role: Role.PASSANGER,
+        },
+        select: { id: true },
+      });
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        return this.prisma.user.findUniqueOrThrow({
+          where: { phone },
+          select: { id: true },
+        });
+      }
+      throw error;
+    }
+  }
+
+  /** A booking reference no booking has yet (F26). */
+  private async newBookingReference(tx: Tx): Promise<string> {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const reference = drawBookingReference();
+      const taken = await tx.booking.findUnique({
+        where: { bookingReference: reference },
+        select: { id: true },
+      });
+      if (!taken) return reference;
+    }
+    throw new ServiceUnavailableException(
+      'Could not create a booking reference. Please try again.',
+    );
   }
 
   /**
@@ -960,6 +1241,7 @@ export class BookingService {
           booking,
           BookingStatus.CANCELLED,
           reason,
+          DbPaymentStatus.cancelled,
         );
       }, TX_OPTIONS);
     } catch (error) {

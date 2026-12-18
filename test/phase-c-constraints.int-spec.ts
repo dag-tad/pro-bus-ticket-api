@@ -57,13 +57,30 @@ async function constraintsPresent() {
 
 const tripId = randomUUID();
 
+/**
+ * Whether bookings have the F26 "bookingReference" column (required there): true
+ * with every migration applied, false in the tests that stop at Phase C.
+ */
+let withReference = true;
+
+function bookingInsert(id: string, orderNumber: string | null) {
+  return withReference
+    ? {
+        sql: `INSERT INTO bookings (id, "tripId", "orderNumber", status, "bookingType", fare, "platformFee", "totalAmount", "bookingReference")
+              VALUES ($1, $2, $3, 'pending', 'self', 0, 0, 0, $4)`,
+        params: [id, tripId, orderNumber, `BT-${id.slice(0, 8)}`],
+      }
+    : {
+        sql: `INSERT INTO bookings (id, "tripId", "orderNumber", status, "bookingType", fare, "platformFee", "totalAmount")
+              VALUES ($1, $2, $3, 'pending', 'self', 0, 0, 0)`,
+        params: [id, tripId, orderNumber],
+      };
+}
+
 async function insertBooking(orderNumber: string | null = null) {
   const id = randomUUID();
-  await db.query(
-    `INSERT INTO bookings (id, "tripId", "orderNumber", status, "bookingType", fare, "platformFee", "totalAmount")
-     VALUES ($1, $2, $3, 'pending', 'self', 0, 0, 0)`,
-    [id, tripId, orderNumber],
-  );
+  const { sql, params } = bookingInsert(id, orderNumber);
+  await db.query(sql, params);
   return id;
 }
 
@@ -153,13 +170,10 @@ describe('Phase C constraints after migrate deploy', () => {
 
   it('M2: an order number belongs to at most one booking; many bookings may have none', async () => {
     await insertBooking('ORD-K2');
-    expect(
-      await pgErrorCode(
-        `INSERT INTO bookings (id, "tripId", "orderNumber", status, "bookingType", fare, "platformFee", "totalAmount")
-         VALUES ($1, $2, 'ORD-K2', 'pending', 'self', 0, 0, 0)`,
-        [randomUUID(), tripId],
-      ),
-    ).toBe(UNIQUE_VIOLATION);
+    const duplicate = bookingInsert(randomUUID(), 'ORD-K2');
+    expect(await pgErrorCode(duplicate.sql, duplicate.params)).toBe(
+      UNIQUE_VIOLATION,
+    );
 
     await insertBooking(null);
     await insertBooking(null);
@@ -228,6 +242,7 @@ describe('Phase C migration on data that breaks the rules (prisma migrate deploy
   let dir: string;
 
   beforeAll(async () => {
+    withReference = false;
     await db.query('DROP SCHEMA public CASCADE');
     await db.query('CREATE SCHEMA public');
     // 0_init only, as production is today.

@@ -81,6 +81,27 @@ export class BookingController {
     return { data: await this.service.getBookingStatus(id) };
   }
 
+  @Get('lookup')
+  @ApiOperation({
+    summary:
+      'Look up a booking by its reference and a phone number (contact or passenger)',
+  })
+  @ApiQuery({ name: 'reference', required: true, example: 'BT-7KQ2M9XA' })
+  @ApiQuery({
+    name: 'phone',
+    required: true,
+    description:
+      "The booking's contact phone (every passenger) or a passenger's own phone (that passenger)",
+  })
+  async lookupBookingByReference(
+    @Query('reference') reference: string,
+    @Query('phone') phone: string,
+  ) {
+    return {
+      data: await this.service.lookupBookingByReference(reference, phone),
+    };
+  }
+
   @Get('/detail/:bookingNumber')
   @ApiOperation({
     summary: 'Look up a ticket by its number and the passenger phone',

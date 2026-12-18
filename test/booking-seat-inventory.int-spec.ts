@@ -17,6 +17,9 @@ import { ConfigService } from '@nestjs/config';
 import { BookingService } from 'src/booking/booking.service';
 import { HoldExpiryScheduler } from 'src/booking/hold-expiry.scheduler';
 import { SeatInventoryService, Tx } from 'src/booking/seat-inventory.service';
+import { BookingLookupLimiter } from 'src/booking/lookup-limiter';
+import Redis from 'ioredis';
+import { FakeRedis } from './support/fake-redis';
 import { CreateBookingDTO } from 'src/dto/create-booking.dto';
 import { BookingStatus } from 'src/enums/booking-status.enum';
 import { TripSeatStatus } from 'src/enums/trip-seat-status.enum';
@@ -67,7 +70,11 @@ let cityA: string;
 let cityB: string;
 
 function buildService(inventory: SeatInventoryService): BookingService {
-  return new BookingService(prisma, inventory);
+  return new BookingService(
+    prisma,
+    inventory,
+    new BookingLookupLimiter(new FakeRedis() as unknown as Redis),
+  );
 }
 
 function inTransaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T> {
