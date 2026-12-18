@@ -439,13 +439,25 @@ describe('Driver reads', () => {
 
   it('getDriverById: detail (controller shape); not found', async () => {
     expect(
-      norm(await s.driverController.getDriverById(ids.driver1)),
+      norm(
+        await s.driverController.getDriverById(
+          ids.driver1,
+          jwtUser(ids.company1),
+        ),
+      ),
     ).toMatchSnapshot();
     expect(
-      norm(await s.driverController.getDriverById(ids.driver3)),
+      norm(
+        await s.driverController.getDriverById(
+          ids.driver3,
+          jwtUser(ids.company1),
+        ),
+      ),
     ).toMatchSnapshot();
     expect(
-      await errorOf(() => s.driverController.getDriverById(randomUUID())),
+      await errorOf(() =>
+        s.driverController.getDriverById(randomUUID(), jwtUser(ids.company1)),
+      ),
     ).toMatchSnapshot();
   });
 });
@@ -534,7 +546,8 @@ describe('Driver writes', () => {
         busId: randomUUID(),
       }),
     )) as Row;
-    expect(err.status).toBeUndefined();
+    // Since F16c a 404 before anything is written (was a database error).
+    expect(err).toMatchObject({ status: 404, message: 'Bus not found.' });
     expect(await assignments()).toEqual(before);
   });
 
@@ -1014,5 +1027,62 @@ describe('F14: only a super admin creates companies and changes their status', (
         select: { createdById: true },
       }),
     ).toEqual({ createdById: ids.admin });
+  });
+});
+
+// ---------------------------------------------------------------- F16c
+
+describe('F16c: a company admin reaches only their own company drivers', () => {
+  // driver1, driver3, bus1, bus2 belong to company1; driver2 to company2.
+  it('detail: another company driver is not found; a super admin sees it', async () => {
+    expect(
+      await errorOf(() =>
+        s.driverController.getDriverById(ids.driver2, jwtUser(ids.company1)),
+      ),
+    ).toMatchObject({ status: 404 });
+    expect(await s.drivers.getDriverById(ids.driver2, ids.company1)).toBeNull();
+    expect((await s.drivers.getDriverById(ids.driver2, null))?.id).toBe(
+      ids.driver2,
+    );
+  });
+
+  it('assign: another company driver or bus is not found; mixed companies are refused', async () => {
+    const before = await assignments();
+    expect(
+      await errorOf(() =>
+        s.driverController.assignBus(jwtUser(ids.company2), ids.driver2, {
+          busId: ids.bus1,
+        }),
+      ),
+    ).toMatchObject({ status: 404, message: 'Bus not found.' });
+    expect(
+      await errorOf(() =>
+        s.driverController.assignBus(jwtUser(ids.company1), ids.driver2, {
+          busId: ids.bus1,
+        }),
+      ),
+    ).toMatchObject({ status: 404, message: 'Driver not found.' });
+    // A super admin (no scope) still cannot mix companies.
+    expect(
+      await errorOf(() =>
+        s.drivers.assignDriverToBus({
+          driverId: ids.driver2,
+          busId: ids.bus1,
+          companyId: null,
+        }),
+      ),
+    ).toMatchObject({
+      status: 400,
+      message: 'The driver and the bus belong to different companies.',
+    });
+    expect(await assignments()).toEqual(before);
+  });
+
+  it('a company user without a company gets 403', async () => {
+    expect(
+      await errorOf(() =>
+        s.driverController.getDriverById(ids.driver1, jwtUser(undefined)),
+      ),
+    ).toMatchObject({ status: 403 });
   });
 });

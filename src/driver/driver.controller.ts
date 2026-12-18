@@ -33,6 +33,7 @@ import { CreateDriverDTO } from 'src/dto/create-driver.dto';
 import { AssignDriverToBusDTO } from 'src/dto/assign-driver-to-bus.dto';
 import { DriverStatus } from 'src/enums/driver-status.enum';
 import { UpdateDriverStatusSchema } from 'src/dto/update-driver-status.dto';
+import { companyScopeOf } from 'src/common/company-scope';
 
 @ApiTags('drivers')
 @ApiBearerAuth('accessToken')
@@ -133,8 +134,9 @@ export class DriverController {
   @Get('detail/:id')
   async getDriverById(
     @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: User,
   ): Promise<{ data: any }> {
-    const result = await this.service.getDriverById(id);
+    const result = await this.service.getDriverById(id, companyScopeOf(user));
 
     if (!result) {
       throw new NotFoundException(`Driver with id = ${id} not found.`);
@@ -184,7 +186,11 @@ export class DriverController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() data: AssignDriverToBusDTO,
   ) {
-    return await this.service.assignDriverToBus({...data, driverId: id});
+    return await this.service.assignDriverToBus({
+      ...data,
+      driverId: id,
+      companyId: companyScopeOf(user),
+    });
   }
 
   @Patch('status/:id')
@@ -204,9 +210,9 @@ export class DriverController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() data: UpdateDriverStatusSchema,
   ) {
-    const _user = user as unknown as any
-    const companyId = _user.companyId
-    
+    // Super admin: every company (an empty id means no filter in the service).
+    const companyId = companyScopeOf(user) ?? '';
+
     return await this.service.updateStatus({companyId, driverId: id, status: data.status as DriverStatus });
   }
 }
