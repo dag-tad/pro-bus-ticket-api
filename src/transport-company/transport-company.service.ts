@@ -113,8 +113,13 @@ export class TransportCompanyService {
     private readonly prisma: PrismaService,
   ) {}
 
+  /**
+   * `companyId` is the caller's scope (F16): null for a super admin (every
+   * company); a company admin's list holds only their own company.
+   */
   async findAll(
     options: PaginationDto,
+    companyId: string | null = null,
   ): Promise<PaginatedResponse<TransportCompanyWithUsers>> {
     const { page = 1, limit = 10, search, sortBy, sortOrder } = options;
     const orderBy = resolveSort(
@@ -126,12 +131,15 @@ export class TransportCompanyService {
 
     const where: Prisma.TransportCompanyWhereInput = search
       ? {
+          ...(companyId ? { id: companyId } : {}),
           OR: [
             { name: { contains: search, mode: 'insensitive' } },
             { tradeName: { contains: search, mode: 'insensitive' } },
           ],
         }
-      : {};
+      : companyId
+        ? { id: companyId }
+        : {};
 
     const [rows, totalItems] = await this.prisma.$transaction([
       this.prisma.transportCompany.findMany({

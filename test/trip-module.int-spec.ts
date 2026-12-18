@@ -808,3 +808,32 @@ describe('F06: a new trip counts the seats it actually has', () => {
     await prisma.$executeRaw`UPDATE trips SET "availableSeats" = 3 WHERE id = ${ids.trip1}::uuid`;
   });
 });
+
+// ---------------------------------------------------------------- F16e
+
+describe('F16e: a trip uses only its own company bus, driver and route', () => {
+  // company1 owns bus5, driver1, route1; company2 owns bus4, driver2, route2.
+  it('another company bus, driver or route is not found and nothing is created', async () => {
+    const before = await prisma.trip.count();
+    const create = (over: Partial<CreateTripDTO>) =>
+      s.create({
+        userId: ids.companyAdmin,
+        companyId: ids.company1,
+        trip: newTrip(over),
+      });
+    // Bus and route refusals are returned, not thrown (kept as before, F24).
+    expect(norm(await create({ busId: ids.bus4 }))).toMatchObject({
+      message: `Bus with id = ${ids.bus4} not found`,
+    });
+    expect(norm(await create({ routeId: ids.route2 }))).toMatchObject({
+      message: `Route with id = ${ids.bus5} not found`,
+    });
+    expect(
+      await errorOf(() => create({ driverId: ids.driver2 })),
+    ).toMatchObject({
+      status: 400,
+      message: 'Driver with id = <driver2> not found',
+    });
+    expect(await prisma.trip.count()).toBe(before);
+  });
+});
