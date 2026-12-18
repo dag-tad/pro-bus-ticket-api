@@ -213,14 +213,14 @@ exports[`Trip create missing user, company, bus, driver, route 1`] = `
     "value": null,
   },
   "unknownBus": {
-    "returned": {
-      "error": "BadRequestException",
+    "thrown": {
+      "error": "NotFoundException",
       "message": "Bus with id = <uuid> not found",
-      "status": 400,
+      "status": 404,
     },
   },
   "unknownCompany": {
-    "returned": {
+    "thrown": {
       "error": "NotFoundException",
       "message": "Company not found.",
       "status": 404,
@@ -228,23 +228,23 @@ exports[`Trip create missing user, company, bus, driver, route 1`] = `
   },
   "unknownDriver": {
     "thrown": {
-      "error": "BadRequestException",
+      "error": "NotFoundException",
       "message": "Driver with id = <uuid> not found",
-      "status": 400,
+      "status": 404,
     },
   },
   "unknownRoute": {
-    "returned": {
-      "error": "BadRequestException",
-      "message": "Route with id = <bus5> not found",
-      "status": 400,
+    "thrown": {
+      "error": "NotFoundException",
+      "message": "Route with id = <uuid> not found",
+      "status": 404,
     },
   },
   "unknownUser": {
     "thrown": {
-      "error": "ForbiddenException",
-      "message": "Forbbiden or session timeout",
-      "status": 403,
+      "error": "UnauthorizedException",
+      "message": "Your session is no longer valid. Please log in again.",
+      "status": 401,
     },
   },
 }

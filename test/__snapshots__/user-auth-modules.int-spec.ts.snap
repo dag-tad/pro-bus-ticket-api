@@ -121,7 +121,7 @@ exports[`AuthService profile and lookups getMe: company user, user without compa
 exports[`AuthService tokens and passwords changePassword: unknown, reused, wrong current, success 1`] = `
 {
   "reused": {
-    "returned": {
+    "thrown": {
       "error": "BadRequestException",
       "message": "You cannot reuse an old password",
       "status": 400,
@@ -133,14 +133,14 @@ exports[`AuthService tokens and passwords changePassword: unknown, reused, wrong
     },
   },
   "unknown": {
-    "returned": {
+    "thrown": {
       "error": "UnauthorizedException",
       "message": "Unauthorized",
       "status": 401,
     },
   },
   "wrongCurrent": {
-    "returned": {
+    "thrown": {
       "error": "BadRequestException",
       "message": "Invalid current password",
       "status": 400,

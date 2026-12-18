@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { APP_FILTER } from '@nestjs/core';
 import { ScheduleModule } from '@nestjs/schedule';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
@@ -29,6 +30,7 @@ import { BookingModule } from './booking/booking.module';
 import { CancellationPolicyModule } from './cancellation-policy/cancellation-policy.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { PlatformFeeModule } from './platform-fee/platform-fee.module';
+import { PrismaExceptionFilter } from './common/prisma-exception.filter';
 
 @Module({
   imports: [
@@ -55,6 +57,10 @@ import { PlatformFeeModule } from './platform-fee/platform-fee.module';
     PlatformFeeModule,
   ],
   controllers: [AppController],
-  providers: [AppService],
+  providers: [
+    AppService,
+    // Prisma errors no service handled: 409/404/400, else a plain 500 (F24).
+    { provide: APP_FILTER, useClass: PrismaExceptionFilter },
+  ],
 })
 export class AppModule {}

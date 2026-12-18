@@ -433,7 +433,7 @@ describe('CancellationPolicyService', () => {
     expect(sortTiers(normRow(updated))).toMatchSnapshot();
   });
 
-  it('create: an invalid tier fails as 502 and leaves nothing behind', async () => {
+  it('create: an invalid tier fails (an unhandled error: plain 500, F24) and leaves nothing behind', async () => {
     const before = await prisma.cancellationPolicy.findMany({
       where: { companyId: ids.company2 },
       orderBy: { createdAt: 'asc' },
@@ -452,7 +452,11 @@ describe('CancellationPolicyService', () => {
         ],
       }),
     );
-    expect(err).toMatchSnapshot();
+    // Not a client error: Nest answers 500 without details (was a 502).
+    expect(err).toMatchObject({
+      error: 'PrismaClientValidationError',
+      status: undefined,
+    });
     const after = await prisma.cancellationPolicy.findMany({
       where: { companyId: ids.company2 },
       orderBy: { createdAt: 'asc' },
@@ -547,7 +551,11 @@ describe('Changes made during the Prisma port (step 4a)', () => {
           tiers: [],
         }),
       ),
-    ).toMatchObject({ error: 'BadGatewayException', status: 502 });
+    ).toMatchObject({
+      error: 'Error',
+      status: undefined,
+      message: 'companyId is required',
+    });
     expect(
       await prisma.cancellationPolicy.count({ where: { enabled: true } }),
     ).toBe(enabledBefore);

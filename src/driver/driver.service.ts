@@ -1,8 +1,9 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
-  InternalServerErrorException,
   NotFoundException,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { CreateDriverDTO } from 'src/dto/create-driver.dto';
 import { PaginationDto } from 'src/dto/pagination.dto';
@@ -212,91 +213,87 @@ export class DriverService {
     companyId: string,
     data: CreateDriverDTO,
   ) {
-    try {
-      const {
-        userId,
-        drivingLicenseExpiredOn,
-        drivingLicenseIssuedOn,
-        licenseClass,
-        licenseNumber,
-      } = data;
+    const {
+      userId,
+      drivingLicenseExpiredOn,
+      drivingLicenseIssuedOn,
+      licenseClass,
+      licenseNumber,
+    } = data;
 
-      // As in TypeORM, a missing company id means no company filter here.
-      const companyFilter = companyId || undefined;
+    // As in TypeORM, a missing company id means no company filter here.
+    const companyFilter = companyId || undefined;
 
-      const driver = await this.prisma.driver.findFirst({
-        where: { userId, companyId: companyFilter },
-        select: { id: true },
-      });
-      if (driver) {
-        return new BadRequestException('This user is already a driver.');
-      }
+    const driver = await this.prisma.driver.findFirst({
+      where: { userId, companyId: companyFilter },
+      select: { id: true },
+    });
+    if (driver) {
+      throw new ConflictException('This user is already a driver.');
+    }
 
-      const createdBy = await this.prisma.user.findUnique({
-        where: { id: createdById },
-        select: { id: true },
-      });
-      if (!createdBy) {
-        return new BadRequestException('Invalid user');
-      }
-
-      const user = await this.prisma.user.findFirst({
-        where: { id: userId, companyId: companyFilter, enabled: true },
-        select: { id: true },
-      });
-      if (!user) {
-        return new BadRequestException(
-          'The selected user is not found or not active.',
-        );
-      }
-
-      // Without a company id TypeORM matched the first ACTIVE company and made the
-      // user a driver there; a company id is now required.
-      const company = companyId
-        ? await this.prisma.transportCompany.findFirst({
-            where: { id: companyId, status: 'ACTIVE' },
-            select: { id: true },
-          })
-        : null;
-      if (!company) {
-        return new BadRequestException(
-          'The selected company is not found or not active.',
-        );
-      }
-
-      const created = await this.prisma.$transaction(async (tx) => {
-        await tx.user.update({
-          where: { id: userId },
-          data: { role: 'DRIVER', realm: 'TRANSPORT_COMPANY' },
-        });
-
-        return tx.driver.create({
-          data: {
-            userId,
-            companyId: company.id,
-            licenseClass,
-            licenseNumber,
-            drivingLicensIssuedOn: drivingLicenseIssuedOn,
-            drivingLicenseExpresOn: drivingLicenseExpiredOn,
-            createdById,
-          },
-          include: {
-            company: true,
-            // Without password, passwordHistory, fanNumber (F13 / D7).
-            createdBy: { select: userPublicSelect },
-          },
-        });
-      });
-
-      return {
-        ...created,
-        company: toTransportCompanyResponse(created.company),
-      };
-    } catch {
-      return new InternalServerErrorException(
-        'Drivers can not be created. Please try again letter.',
+    const createdBy = await this.prisma.user.findUnique({
+      where: { id: createdById },
+      select: { id: true },
+    });
+    if (!createdBy) {
+      throw new UnauthorizedException(
+        'Your session is no longer valid. Please log in again.',
       );
     }
+
+    const user = await this.prisma.user.findFirst({
+      where: { id: userId, companyId: companyFilter, enabled: true },
+      select: { id: true },
+    });
+    if (!user) {
+      throw new NotFoundException(
+        'The selected user is not found or not active.',
+      );
+    }
+
+    // Without a company id TypeORM matched the first ACTIVE company and made the
+    // user a driver there; a company id is now required.
+    const company = companyId
+      ? await this.prisma.transportCompany.findFirst({
+          where: { id: companyId, status: 'ACTIVE' },
+          select: { id: true },
+        })
+      : null;
+    if (!company) {
+      throw new NotFoundException(
+        'The selected company is not found or not active.',
+      );
+    }
+
+    const created = await this.prisma.$transaction(async (tx) => {
+      await tx.user.update({
+        where: { id: userId },
+        data: { role: 'DRIVER', realm: 'TRANSPORT_COMPANY' },
+      });
+
+      return tx.driver.create({
+        data: {
+          userId,
+          companyId: company.id,
+          licenseClass,
+          licenseNumber,
+          drivingLicensIssuedOn: drivingLicenseIssuedOn,
+          drivingLicenseExpresOn: drivingLicenseExpiredOn,
+          createdById,
+        },
+        include: {
+          company: true,
+          // Without password, passwordHistory, fanNumber (F13 / D7).
+          createdBy: { select: userPublicSelect },
+        },
+      });
+    });
+
+    return {
+      ...created,
+      company: toTransportCompanyResponse(created.company),
+    };
   }
 
   /**
@@ -362,30 +359,23 @@ export class DriverService {
     driverId: string;
     status: DriverStatus;
   }) {
-    try {
-      const { companyId, driverId, status } = data;
+    const { companyId, driverId, status } = data;
 
-      // As in TypeORM, a missing company id means no company filter.
-      const driver = await this.prisma.driver.findFirst({
-        where: { id: driverId, companyId: companyId || undefined },
-        select: { id: true },
-      });
+    // As in TypeORM, a missing company id means no company filter.
+    const driver = await this.prisma.driver.findFirst({
+      where: { id: driverId, companyId: companyId || undefined },
+      select: { id: true },
+    });
 
-      if (!driver) {
-        return new BadRequestException(`Driver not found.`);
-      }
-
-      await this.prisma.driver.updateMany({
-        where: { id: driverId },
-        data: { status: toDbDriverStatus(status), updatedAt: new Date() },
-      });
-
-      return await this.prisma.driver.findUnique({ where: { id: driverId } });
-    } catch (error) {
-      console.log(JSON.stringify(error, null, 2));
-      return new InternalServerErrorException(
-        'Status not updated. Please try again.',
-      );
+    if (!driver) {
+      throw new NotFoundException(`Driver not found.`);
     }
+
+    await this.prisma.driver.updateMany({
+      where: { id: driverId },
+      data: { status: toDbDriverStatus(status), updatedAt: new Date() },
+    });
+
+    return await this.prisma.driver.findUnique({ where: { id: driverId } });
   }
 }

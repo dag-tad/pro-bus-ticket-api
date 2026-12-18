@@ -1,9 +1,8 @@
 import {
-  BadRequestException,
-  ForbiddenException,
+  ConflictException,
   Injectable,
-  InternalServerErrorException,
   NotFoundException,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { CreateRouteDto } from 'src/dto/create-route.dto';
 import { PaginationDto } from 'src/dto/pagination.dto';
@@ -353,53 +352,49 @@ export class RouteService {
     userId: string;
     companyId: string;
     route: CreateRouteDto;
-  }): Promise<
-    RouteRecord | null | ForbiddenException | BadRequestException | undefined
-  > {
-    try {
-      const { userId, companyId, route } = data;
+  }): Promise<RouteRecord | null | undefined> {
+    const { userId, companyId, route } = data;
 
-      if (!userId) return undefined;
+    if (!userId) return undefined;
 
-      if (!(await this.userExists(userId))) {
-        return new ForbiddenException(`Forbbiden or session timeout`);
-      }
-
-      // Per company (F16, user decision): other companies may run the same pair.
-      const existingRoute = await this.prisma.route.findFirst({
-        where: {
-          originCityId: route.origin,
-          destinationCityId: route.destination,
-          companyId,
-        },
-        select: { id: true },
-      });
-      if (existingRoute) {
-        return new BadRequestException(`Route already exists`);
-      }
-
-      const saved = await this.prisma.route.create({
-        data: {
-          originCityId: route.origin,
-          originTerminalId: route.originTerminalId,
-          destinationCityId: route.destination,
-          destinationTerminalId: route.destinationTerminalId,
-          price: route.fare,
-          stops: json(route.stops),
-          estimatedDurationMinutes: route.duration,
-          distance: route.distance,
-          description: route.description,
-          isActive: true,
-          companyId,
-          createdById: userId,
-        },
-        select: { id: true },
-      });
-
-      return await this.findRoute(saved.id);
-    } catch {
-      throw new InternalServerErrorException();
+    if (!(await this.userExists(userId))) {
+      throw new UnauthorizedException(
+        'Your session is no longer valid. Please log in again.',
+      );
     }
+
+    // Per company (F16, user decision): other companies may run the same pair.
+    const existingRoute = await this.prisma.route.findFirst({
+      where: {
+        originCityId: route.origin,
+        destinationCityId: route.destination,
+        companyId,
+      },
+      select: { id: true },
+    });
+    if (existingRoute) {
+      throw new ConflictException(`Route already exists`);
+    }
+
+    const saved = await this.prisma.route.create({
+      data: {
+        originCityId: route.origin,
+        originTerminalId: route.originTerminalId,
+        destinationCityId: route.destination,
+        destinationTerminalId: route.destinationTerminalId,
+        price: route.fare,
+        stops: json(route.stops),
+        estimatedDurationMinutes: route.duration,
+        distance: route.distance,
+        description: route.description,
+        isActive: true,
+        companyId,
+        createdById: userId,
+      },
+      select: { id: true },
+    });
+
+    return await this.findRoute(saved.id);
   }
 
   async update(data: {
@@ -407,44 +402,40 @@ export class RouteService {
     id: string;
     route: CreateRouteDto;
     companyId?: string | null;
-  }): Promise<
-    RouteRecord | null | ForbiddenException | BadRequestException | undefined
-  > {
-    try {
-      const { userId, id, route } = data;
+  }): Promise<RouteRecord | null | undefined> {
+    const { userId, id, route } = data;
 
-      if (!userId) return undefined;
+    if (!userId) return undefined;
 
-      if (!(await this.userExists(userId))) {
-        return new ForbiddenException(`Forbbiden or session timeout`);
-      }
-
-      const existingRoute = await this.prisma.route.findFirst({
-        where: { id, ...companyFilter(data.companyId ?? null) },
-        select: { id: true },
-      });
-      if (!existingRoute) {
-        return new BadRequestException(`Route not found`);
-      }
-
-      await this.prisma.route.update({
-        where: { id },
-        data: {
-          originCityId: route.origin,
-          destinationCityId: route.destination,
-          price: route.fare,
-          stops: json(route.stops),
-          estimatedDurationMinutes: route.duration,
-          distance: route.distance,
-          description: route.description,
-          updatedById: userId,
-        },
-      });
-
-      return await this.findRoute(id);
-    } catch {
-      throw new InternalServerErrorException();
+    if (!(await this.userExists(userId))) {
+      throw new UnauthorizedException(
+        'Your session is no longer valid. Please log in again.',
+      );
     }
+
+    const existingRoute = await this.prisma.route.findFirst({
+      where: { id, ...companyFilter(data.companyId ?? null) },
+      select: { id: true },
+    });
+    if (!existingRoute) {
+      throw new NotFoundException(`Route not found`);
+    }
+
+    await this.prisma.route.update({
+      where: { id },
+      data: {
+        originCityId: route.origin,
+        destinationCityId: route.destination,
+        price: route.fare,
+        stops: json(route.stops),
+        estimatedDurationMinutes: route.duration,
+        distance: route.distance,
+        description: route.description,
+        updatedById: userId,
+      },
+    });
+
+    return await this.findRoute(id);
   }
 
   async toggleRouteStatus(
@@ -453,7 +444,9 @@ export class RouteService {
     companyId: string | null = null,
   ): Promise<RouteRecord | null> {
     if (!(await this.userExists(userId))) {
-      throw new NotFoundException(`Invalid user`);
+      throw new UnauthorizedException(
+        'Your session is no longer valid. Please log in again.',
+      );
     }
 
     const route = await this.prisma.route.findFirst({

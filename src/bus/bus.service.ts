@@ -1,9 +1,9 @@
 import {
   BadRequestException,
   ConflictException,
-  ForbiddenException,
   Injectable,
   NotFoundException,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { CreateBusModelDTO } from 'src/dto/bus-model.dto';
 import { CreateBusDTO } from 'src/dto/create-bus.dto';
@@ -264,7 +264,9 @@ export class BusService {
     if (!userId) return undefined;
 
     if (!(await this.userExists(userId))) {
-      throw new ForbiddenException(`Forbbiden or session timeout`);
+      throw new UnauthorizedException(
+        'Your session is no longer valid. Please log in again.',
+      );
     }
 
     let company: string | null = null;
@@ -312,7 +314,9 @@ export class BusService {
     const { busModelId, plateNumber, busNumber, seatLayout, applyForAll } = bus;
 
     if (!(await this.userExists(userId))) {
-      throw new ForbiddenException(`Forbbiden or session timeout`);
+      throw new UnauthorizedException(
+        'Your session is no longer valid. Please log in again.',
+      );
     }
 
     // `companyId` is the caller's scope (F16): another company's bus is not
@@ -358,11 +362,15 @@ export class BusService {
     const { userId, bus: _bus, companyId } = data;
 
     if (!userId) {
-      throw new ForbiddenException(`Forbbiden or session timeout`);
+      throw new UnauthorizedException(
+        'Your session is no longer valid. Please log in again.',
+      );
     }
 
     if (!(await this.userExists(userId))) {
-      throw new ForbiddenException(`Forbbiden or session timeout`);
+      throw new UnauthorizedException(
+        'Your session is no longer valid. Please log in again.',
+      );
     }
 
     let company: string | null = null;

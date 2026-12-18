@@ -263,21 +263,7 @@ exports[`Driver writes assignDriverToBus: ends the driver and bus assignments, c
 ]
 `;
 
-exports[`Driver writes createDriver: a database error is a returned 500 1`] = `
-{
-  "message": "Drivers can not be created. Please try again letter.",
-  "name": "InternalServerErrorException",
-  "options": {},
-  "response": {
-    "error": "Internal Server Error",
-    "message": "Drivers can not be created. Please try again letter.",
-    "statusCode": 500,
-  },
-  "status": 500,
-}
-`;
-
-exports[`Driver writes createDriver: a database error is a returned 500 2`] = `
+exports[`Driver writes createDriver: a database error is thrown as it is and rolls back (F24) 1`] = `
 {
   "realm": "TRANSPORT_COMPANY",
   "role": "SALES",
@@ -339,87 +325,51 @@ exports[`Driver writes createDriver: creates the driver and makes the user a com
 }
 `;
 
-exports[`Driver writes createDriver: rejections are returned, not thrown 1`] = `
+exports[`Driver writes createDriver: rejections are thrown with their status (F24) 1`] = `
 {
+  "error": "ConflictException",
   "message": "This user is already a driver.",
-  "name": "BadRequestException",
-  "options": {},
-  "response": {
-    "error": "Bad Request",
-    "message": "This user is already a driver.",
-    "statusCode": 400,
-  },
-  "status": 400,
+  "status": 409,
 }
 `;
 
-exports[`Driver writes createDriver: rejections are returned, not thrown 2`] = `
+exports[`Driver writes createDriver: rejections are thrown with their status (F24) 2`] = `
 {
-  "message": "Invalid user",
-  "name": "BadRequestException",
-  "options": {},
-  "response": {
-    "error": "Bad Request",
-    "message": "Invalid user",
-    "statusCode": 400,
-  },
-  "status": 400,
+  "error": "UnauthorizedException",
+  "message": "Your session is no longer valid. Please log in again.",
+  "status": 401,
 }
 `;
 
-exports[`Driver writes createDriver: rejections are returned, not thrown 3`] = `
+exports[`Driver writes createDriver: rejections are thrown with their status (F24) 3`] = `
 {
+  "error": "NotFoundException",
   "message": "The selected user is not found or not active.",
-  "name": "BadRequestException",
-  "options": {},
-  "response": {
-    "error": "Bad Request",
-    "message": "The selected user is not found or not active.",
-    "statusCode": 400,
-  },
-  "status": 400,
+  "status": 404,
 }
 `;
 
-exports[`Driver writes createDriver: rejections are returned, not thrown 4`] = `
+exports[`Driver writes createDriver: rejections are thrown with their status (F24) 4`] = `
 {
+  "error": "NotFoundException",
   "message": "The selected user is not found or not active.",
-  "name": "BadRequestException",
-  "options": {},
-  "response": {
-    "error": "Bad Request",
-    "message": "The selected user is not found or not active.",
-    "statusCode": 400,
-  },
-  "status": 400,
+  "status": 404,
 }
 `;
 
-exports[`Driver writes createDriver: rejections are returned, not thrown 5`] = `
+exports[`Driver writes createDriver: rejections are thrown with their status (F24) 5`] = `
 {
+  "error": "NotFoundException",
   "message": "The selected company is not found or not active.",
-  "name": "BadRequestException",
-  "options": {},
-  "response": {
-    "error": "Bad Request",
-    "message": "The selected company is not found or not active.",
-    "statusCode": 400,
-  },
-  "status": 400,
+  "status": 404,
 }
 `;
 
-exports[`Driver writes createDriver: rejections are returned, not thrown 6`] = `
+exports[`Driver writes createDriver: rejections are thrown with their status (F24) 6`] = `
 {
+  "error": "NotFoundException",
   "message": "The selected user is not found or not active.",
-  "name": "BadRequestException",
-  "options": {},
-  "response": {
-    "error": "Bad Request",
-    "message": "The selected user is not found or not active.",
-    "statusCode": 400,
-  },
-  "status": 400,
+  "status": 404,
 }
 `;
 
@@ -440,20 +390,6 @@ exports[`Driver writes updateStatus: company scope; returns the driver 1`] = `
 `;
 
 exports[`Driver writes updateStatus: company scope; returns the driver 2`] = `
-{
-  "message": "Driver not found.",
-  "name": "BadRequestException",
-  "options": {},
-  "response": {
-    "error": "Bad Request",
-    "message": "Driver not found.",
-    "statusCode": 400,
-  },
-  "status": 400,
-}
-`;
-
-exports[`Driver writes updateStatus: company scope; returns the driver 3`] = `
 {
   "companyId": "<company2>",
   "createdAt": "2026-01-04T08:30:00.000Z",
@@ -755,44 +691,6 @@ exports[`TransportCompany writes create: company and its admin user; SMS with th
     "Dear Jemal Ali. Your password is <otp>. Please login to our system and change your password before doing anything. ",
   ],
 ]
-`;
-
-exports[`TransportCompany writes create: duplicates are returned, not thrown, and leave nothing behind 1`] = `
-{
-  "message": "Bad Request Exception",
-  "name": "BadRequestException",
-  "options": {},
-  "response": {
-    "description": "name and licence number must be unique",
-  },
-  "status": 400,
-}
-`;
-
-exports[`TransportCompany writes create: duplicates are returned, not thrown, and leave nothing behind 2`] = `
-{
-  "message": "Bad Request Exception",
-  "name": "BadRequestException",
-  "options": {},
-  "response": {
-    "description": "name and licence number must be unique",
-  },
-  "status": 400,
-}
-`;
-
-exports[`TransportCompany writes create: duplicates are returned, not thrown, and leave nothing behind 3`] = `
-{
-  "message": "Key (phone)=(0922000002) already exists.",
-  "name": "ConflictException",
-  "options": {},
-  "response": {
-    "error": "Conflict",
-    "message": "Key (phone)=(0922000002) already exists.",
-    "statusCode": 409,
-  },
-  "status": 409,
-}
 `;
 
 exports[`TransportCompany writes updateStatus: known and unknown id 1`] = `

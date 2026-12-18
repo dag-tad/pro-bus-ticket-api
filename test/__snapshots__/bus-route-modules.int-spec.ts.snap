@@ -745,9 +745,9 @@ exports[`BusService writes create: errors and the missing user id 2`] = `
 
 exports[`BusService writes create: errors and the missing user id 3`] = `
 {
-  "error": "ForbiddenException",
-  "message": "Forbbiden or session timeout",
-  "status": 403,
+  "error": "UnauthorizedException",
+  "message": "Your session is no longer valid. Please log in again.",
+  "status": 401,
 }
 `;
 
@@ -977,17 +977,17 @@ exports[`BusService writes duplicateBus: copies the source (including its bus nu
 
 exports[`BusService writes duplicateBus: errors and the missing source id 1`] = `
 {
-  "error": "ForbiddenException",
-  "message": "Forbbiden or session timeout",
-  "status": 403,
+  "error": "UnauthorizedException",
+  "message": "Your session is no longer valid. Please log in again.",
+  "status": 401,
 }
 `;
 
 exports[`BusService writes duplicateBus: errors and the missing source id 2`] = `
 {
-  "error": "ForbiddenException",
-  "message": "Forbbiden or session timeout",
-  "status": 403,
+  "error": "UnauthorizedException",
+  "message": "Your session is no longer valid. Please log in again.",
+  "status": 401,
 }
 `;
 
@@ -1217,9 +1217,9 @@ exports[`BusService writes update: applyForAll changes every company bus of the 
 
 exports[`BusService writes update: errors 1`] = `
 {
-  "error": "ForbiddenException",
-  "message": "Forbbiden or session timeout",
-  "status": 403,
+  "error": "UnauthorizedException",
+  "message": "Your session is no longer valid. Please log in again.",
+  "status": 401,
 }
 `;
 
@@ -1618,42 +1618,6 @@ exports[`RouteService reads getRoutes: distance ASC, page 2 1`] = `
 }
 `;
 
-exports[`RouteService writes create: a database error is a 500 1`] = `
-{
-  "error": "InternalServerErrorException",
-  "message": "Internal Server Error",
-  "status": 500,
-}
-`;
-
-exports[`RouteService writes create: rejections are returned, not thrown 1`] = `
-{
-  "message": "Route already exists",
-  "name": "BadRequestException",
-  "options": {},
-  "response": {
-    "error": "Bad Request",
-    "message": "Route already exists",
-    "statusCode": 400,
-  },
-  "status": 400,
-}
-`;
-
-exports[`RouteService writes create: rejections are returned, not thrown 2`] = `
-{
-  "message": "Forbbiden or session timeout",
-  "name": "ForbiddenException",
-  "options": {},
-  "response": {
-    "error": "Forbidden",
-    "message": "Forbbiden or session timeout",
-    "statusCode": 403,
-  },
-  "status": 403,
-}
-`;
-
 exports[`RouteService writes create: returns the saved route 1`] = `
 {
   "companyId": "<company1>",
@@ -1769,37 +1733,9 @@ exports[`RouteService writes toggleRouteStatus: flips isActive; errors 2`] = `
 
 exports[`RouteService writes toggleRouteStatus: flips isActive; errors 3`] = `
 {
-  "error": "NotFoundException",
-  "message": "Invalid user",
-  "status": 404,
-}
-`;
-
-exports[`RouteService writes update: rejections are returned, not thrown 1`] = `
-{
-  "message": "Route not found",
-  "name": "BadRequestException",
-  "options": {},
-  "response": {
-    "error": "Bad Request",
-    "message": "Route not found",
-    "statusCode": 400,
-  },
-  "status": 400,
-}
-`;
-
-exports[`RouteService writes update: rejections are returned, not thrown 2`] = `
-{
-  "message": "Forbbiden or session timeout",
-  "name": "ForbiddenException",
-  "options": {},
-  "response": {
-    "error": "Forbidden",
-    "message": "Forbbiden or session timeout",
-    "statusCode": 403,
-  },
-  "status": 403,
+  "error": "UnauthorizedException",
+  "message": "Your session is no longer valid. Please log in again.",
+  "status": 401,
 }
 `;
 
