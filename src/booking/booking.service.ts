@@ -56,6 +56,16 @@ function starPayRedirectUrl(): string | null {
 }
 
 /**
+ * Where StarPay sends this booking's passenger back (F25): the configured URL
+ * with the booking id, so the return page can look the booking up.
+ */
+export function returnUrlFor(redirectUrl: string, bookingId: string): string {
+  const url = new URL(redirectUrl);
+  url.searchParams.set('bookingId', bookingId);
+  return url.toString();
+}
+
+/**
  * Maximum expired bookings released per call, so one page view stays fast; the
  * scheduler (HoldExpiryScheduler) calls again while batches are full.
  */
@@ -478,7 +488,7 @@ export class BookingService {
           items: _items,
           callbackURL: `${process.env.STARPAY_CALLBACK}/booking/payment-callback`,
           expiredAt: expiresAt,
-          redirectUrl,
+          redirectUrl: returnUrlFor(redirectUrl, bookingId),
           // Our booking id, so a StarPay order or payment can be matched to
           // its booking even if the order id was never saved (F08).
           metadata: { order_reference: bookingId },
@@ -535,7 +545,65 @@ export class BookingService {
       });
     }
 
-    return result.data;
+    // StarPay's reply as before (the app reads data.payment_url), plus our
+    // booking so the app can follow it after the payment (F25).
+    return {
+      ...result.data,
+      booking: {
+        id: bookingId,
+        status: BookingStatus.PENDING,
+        expiresAt,
+        totalAmount: formatDecimal(amounts.total),
+      },
+    };
+  }
+
+  /**
+   * Public status of one booking, by its id (F25), for the payment-return
+   * page. Status, hold expiry, amount, trip and seats only: no names, phone
+   * numbers or ticket numbers (user decision).
+   */
+  async getBookingStatus(id: string) {
+    const booking = await this.prisma.booking.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        status: true,
+        expiresAt: true,
+        totalAmount: true,
+        trip: {
+          select: {
+            departureTime: true,
+            arrivalTime: true,
+            company: { select: { name: true } },
+            originCity: { select: { cityName: true } },
+            destinationCity: { select: { cityName: true } },
+          },
+        },
+        passengers: { select: { seatNumber: true } },
+      },
+    });
+
+    if (!booking) {
+      throw new NotFoundException('Booking not found.');
+    }
+
+    return {
+      id: booking.id,
+      status: booking.status,
+      expiresAt: booking.expiresAt,
+      totalAmount: formatDecimal(booking.totalAmount),
+      trip: {
+        company: booking.trip.company.name,
+        origin: booking.trip.originCity.cityName,
+        destination: booking.trip.destinationCity.cityName,
+        departureTime: booking.trip.departureTime,
+        arrivalTime: booking.trip.arrivalTime,
+      },
+      seats: booking.passengers
+        .map((p) => p.seatNumber)
+        .sort((a, b) => a.localeCompare(b, undefined, { numeric: true })),
+    };
   }
 
   /**

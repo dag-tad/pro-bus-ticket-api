@@ -134,6 +134,12 @@ exports[`Booking flow createBooking: rejected requests change nothing 1`] = `
 
 exports[`Booking flow createBooking: stored amounts, passengers, seats and the StarPay order 1`] = `
 {
+  "booking": {
+    "expiresAt": "<date>",
+    "id": "<uuid>",
+    "status": "pending",
+    "totalAmount": "701.00",
+  },
   "data": {
     "order_id": "ORD-1",
   },
@@ -168,7 +174,7 @@ exports[`Booking flow createBooking: stored amounts, passengers, seats and the S
     "metadata": {
       "order_reference": "<uuid>",
     },
-    "redirectUrl": "https://web.test/booking/my-bookings",
+    "redirectUrl": "https://web.test/booking/my-bookings?bookingId=<this booking>",
   },
   {
     "headers": {
