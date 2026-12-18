@@ -17,6 +17,12 @@ import { CurrentUser } from 'src/decorators/current-user.decorator';
 import { REALM } from 'src/enums/realm.enum';
 import { PaginationDto } from 'src/dto/pagination.dto';
 import { BookingService } from './booking.service';
+import { BookingCancellationService } from './booking-cancellation.service';
+import {
+  CancelConfirmDto,
+  CancelRequestDto,
+  CancelSeatsDto,
+} from 'src/dto/cancel-booking.dto';
 import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
 import { ApiBody, ApiOperation, ApiQuery, ApiResponse } from '@nestjs/swagger';
 import { CreateBookingDTO } from 'src/dto/create-booking.dto';
@@ -30,7 +36,10 @@ type ServiceResult<K extends keyof BookingService> = BookingService[K] extends (
 
 @Controller('booking')
 export class BookingController {
-  constructor(private service: BookingService) {}
+  constructor(
+    private service: BookingService,
+    private cancellations: BookingCancellationService,
+  ) {}
 
   @Get('search')
   async searchTrip(
@@ -92,6 +101,54 @@ export class BookingController {
     @Query() options: PaginationDto,
   ) {
     return await this.service.getMyBookings(userId, options);
+  }
+
+  @Post('mine/:reference/cancel')
+  @UseGuards(AccessTokenJWTGuard, AccessGuard)
+  @RequireAccess([REALM.PASSANGER, REALM.PROXY_BOOKER], ['*'])
+  @ApiOperation({
+    summary:
+      'Cancel one of your bookings, whole or chosen seats (F29); a paid seat gets a refund to collect from the company',
+  })
+  async cancelOwnBooking(
+    @CurrentUser('userId') userId: string,
+    @Param('reference') reference: string,
+    @Body() body: CancelSeatsDto,
+  ) {
+    return {
+      data: await this.cancellations.cancelOwnBooking(
+        userId,
+        reference,
+        body.seats,
+      ),
+    };
+  }
+
+  @Post('cancel/request')
+  @ApiOperation({
+    summary:
+      "Cancel by reference, step 1: a code to the booking's contact phone (F29)",
+  })
+  async requestCancellation(@Body() body: CancelRequestDto) {
+    return await this.cancellations.requestCancellationCode(
+      body.reference,
+      body.phone,
+    );
+  }
+
+  @Post('cancel/confirm')
+  @ApiOperation({
+    summary: 'Cancel by reference, step 2: the code and the seats (F29)',
+  })
+  async confirmCancellation(@Body() body: CancelConfirmDto) {
+    return {
+      data: await this.cancellations.confirmCancellation(
+        body.reference,
+        body.phone,
+        body.otp,
+        body.seats,
+      ),
+    };
   }
 
   @Get('status/:id')

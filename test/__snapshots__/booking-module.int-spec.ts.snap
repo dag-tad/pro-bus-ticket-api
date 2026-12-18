@@ -631,11 +631,13 @@ exports[`F27: lookup by booking reference and phone; failed lookups are limited 
   "destination": "Adama",
   "passengers": [
     {
+      "cancelled": false,
       "passengerName": "Child Passenger",
       "seat": "1",
       "ticketNumber": "<ticket>",
     },
     {
+      "cancelled": false,
       "passengerName": "Adult Passenger",
       "seat": "2",
       "ticketNumber": "<ticket>",
@@ -656,6 +658,7 @@ exports[`F28: guests book for themselves; signed-in passengers book for themselv
   "id": "<uuid>",
   "passengers": [
     {
+      "cancelled": false,
       "passengerName": "Hana Bekele",
       "phone": "0977000001",
       "seat": "3",
