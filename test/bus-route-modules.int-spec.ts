@@ -24,6 +24,10 @@ import { BusStatus } from 'src/enums/bus-status.enum';
 import { BusClass } from 'src/enums/bus-class.enum';
 import { FuelType } from 'src/enums/fuel-type.enum';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { Reflector } from '@nestjs/core';
+import { ACCESS_KEY } from 'src/decorators/access.decorator';
+import { BusController } from 'src/bus/bus.controller';
+import { companyScopeOf } from 'src/common/company-scope';
 import {
   resetSchemaFromMigrations,
   testDatabaseUrl,
@@ -437,9 +441,10 @@ describe('BusService writes', () => {
   });
 
   it('duplicateBus: copies the source (including its bus number)', async () => {
+    // Since F16b the copy stays in the source's company (bus2 is company2's).
     const dup = await s.bus.duplicateBus({
       userId: ids.admin,
-      companyId: ids.company1,
+      companyId: ids.company2,
       bus: {
         busId: ids.bus2,
         plateNumber: 'AA-9',
@@ -458,12 +463,12 @@ describe('BusService writes', () => {
       companyId: ids.company1,
     };
     for (const [userId, companyId, bus] of [
-      ['', ids.company1, base],
-      [randomUUID(), ids.company1, base],
+      ['', ids.company2, base],
+      [randomUUID(), ids.company2, base],
       [ids.admin, randomUUID(), base],
-      [ids.admin, ids.company1, { ...base, busId: randomUUID() }],
-      [ids.admin, ids.company1, { ...base, plateNumber: 'AA-2' }],
-      [ids.admin, ids.company1, { ...base, busNumber: '201' }],
+      [ids.admin, ids.company2, { ...base, busId: randomUUID() }],
+      [ids.admin, ids.company2, { ...base, plateNumber: 'AA-2' }],
+      [ids.admin, ids.company2, { ...base, busNumber: '201' }],
     ] as const) {
       expect(
         await errorOf(() => s.bus.duplicateBus({ userId, companyId, bus })),
@@ -877,5 +882,122 @@ describe('Changes made during the Prisma port (step 4b)', () => {
 
     const list = await s.route.getRoutes(page({ search: 'hawassa' }));
     expect(list.data.find((r) => r.id === route)?.stops).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------- F16b
+
+describe('F16b: a company admin reaches only their own company buses', () => {
+  // bus1, bus3, bus4 belong to company1; bus2 to company2.
+  it('detail: own bus found, other company bus not found; a super admin sees both', async () => {
+    expect((await s.bus.getBusById(ids.bus4, ids.company1))?.id).toBe(ids.bus4);
+    expect(await s.bus.getBusById(ids.bus2, ids.company1)).toBeNull();
+    expect((await s.bus.getBusById(ids.bus2, null))?.id).toBe(ids.bus2);
+  });
+
+  it('update of another company bus is 404 and changes nothing', async () => {
+    const before = await busSubset(ids.bus2);
+    expect(
+      await errorOf(() =>
+        s.bus.update({
+          id: ids.bus2,
+          userId: ids.admin,
+          companyId: ids.company1,
+          bus: {
+            busModelId: ids.model2,
+            plateNumber: 'HIJACK',
+            busNumber: '666',
+            seatLayout: layoutB as never,
+            applyForAll: true,
+          },
+        }),
+      ),
+    ).toMatchObject({ status: 404, message: 'Bus not found' });
+    expect(await busSubset(ids.bus2)).toEqual(before);
+  });
+
+  it('status of another company bus is 404 and changes nothing', async () => {
+    const status = async () =>
+      (
+        await prisma.bus.findUniqueOrThrow({
+          where: { id: ids.bus2 },
+          select: { status: true },
+        })
+      ).status;
+    const before = await status();
+    expect(
+      await errorOf(() =>
+        s.bus.toggleBusStatus(
+          ids.bus2,
+          ids.admin,
+          BusStatus.RETIRED,
+          ids.company1,
+        ),
+      ),
+    ).toMatchObject({ status: 404 });
+    expect(await status()).toBe(before);
+  });
+
+  it('duplicate: another company bus is not a source; without a company the copy joins the source company', async () => {
+    expect(
+      await errorOf(() =>
+        s.bus.duplicateBus({
+          userId: ids.admin,
+          companyId: ids.company1,
+          bus: { busId: ids.bus2, plateNumber: 'AA-21', busNumber: '921' },
+        }),
+      ),
+    ).toMatchObject({ status: 404, message: 'Source bus not found.' });
+
+    const copy = await s.bus.duplicateBus({
+      userId: ids.admin,
+      companyId: null as unknown as string,
+      bus: { busId: ids.bus2, plateNumber: 'AA-22', busNumber: '922' },
+    });
+    expect(copy?.companyId).toBe(ids.company2);
+  });
+
+  it('bus model writes need a super admin; reads stay open to company admins', () => {
+    const reflector = new Reflector();
+    const rule = (name: string) =>
+      reflector.get<unknown>(
+        ACCESS_KEY,
+        Object.getOwnPropertyDescriptor(BusController.prototype, name)
+          ?.value as (...args: never[]) => unknown,
+      );
+    for (const name of [
+      'createBusModel',
+      'updateBusModel',
+      'toggleBusModelStatus',
+    ]) {
+      expect({ name, rule: rule(name) }).toEqual({
+        name,
+        rule: { realms: ['SYSTEM'], roles: ['SUPER_ADMIN'], mode: 'AND' },
+      });
+    }
+    for (const name of ['findAll', 'getBusModelById']) {
+      expect(rule(name)).toMatchObject({
+        roles: ['SUPER_ADMIN', 'COMPANY_ADMIN'],
+      });
+    }
+  });
+});
+
+describe('companyScopeOf', () => {
+  it('super admin: every company; company staff: their own; staff without a company: 403', () => {
+    expect(companyScopeOf({ role: 'SUPER_ADMIN', realm: 'SYSTEM' })).toBeNull();
+    expect(
+      companyScopeOf({
+        role: 'COMPANY_ADMIN',
+        realm: 'TRANSPORT_COMPANY',
+        companyId: ids.company1,
+      }),
+    ).toBe(ids.company1);
+    expect(() =>
+      companyScopeOf({ role: 'COMPANY_ADMIN', realm: 'SYSTEM' }),
+    ).toThrow('Your account is not linked to a company.');
+    expect(() =>
+      companyScopeOf({ role: 'SUPER_ADMIN', realm: 'TRANSPORT_COMPANY' }),
+    ).toThrow('Your account is not linked to a company.');
   });
 });

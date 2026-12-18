@@ -884,19 +884,19 @@ exports[`BusService writes duplicateBus: copies the source (including its bus nu
     "city": "Addis Ababa",
     "commissionType": "percentage",
     "commissionValue": "7.50",
-    "createdAt": "2026-01-01T08:30:00.000Z",
-    "id": "<company1>",
-    "licenseNumber": "LIC-1",
-    "name": "Selam Bus",
+    "createdAt": "2026-01-02T08:30:00.000Z",
+    "id": "<company2>",
+    "licenseNumber": "LIC-2",
+    "name": "Sky Bus",
     "phoneNumber": "0911111111",
     "region": "Addis Ababa",
     "settings": {
       "maxSeats": 10,
     },
     "status": "ACTIVE",
-    "updatedAt": "2026-01-01T08:30:00.000Z",
+    "updatedAt": "2026-01-02T08:30:00.000Z",
   },
-  "companyId": "<company1>",
+  "companyId": "<company2>",
   "createdAt": "<date>",
   "createdById": "<admin>",
   "id": "<uuid>",
@@ -1234,7 +1234,7 @@ exports[`BusService writes update: errors 2`] = `
 exports[`BusService writes update: errors 3`] = `
 {
   "error": "NotFoundException",
-  "message": "Company not found.",
+  "message": "Bus not found",
   "status": 404,
 }
 `;
