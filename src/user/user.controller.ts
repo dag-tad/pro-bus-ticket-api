@@ -92,8 +92,11 @@ export class UserController {
     [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
   )
   @Get(':id')
-  async getUserDetail(@Param('id', ParseUUIDPipe) id: string) {
-    return await this.userService.getUserDetail(id);
+  async getUserDetail(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() actor: UserActor,
+  ) {
+    return await this.userService.getUserDetail(actor, id);
   }
 
   @ApiOperation({ summary: 'user detail by phone' })
@@ -102,9 +105,15 @@ export class UserController {
     [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
   )
   @Get('phone/:phone')
-  async getUserByPhone(@CurrentUser() user: User, @Param('phone') id: string, @Query() _companyId: string,) {
-    const companyId = user.companyId ? user.companyId : _companyId;
-    
+  async getUserByPhone(
+    @CurrentUser() user: User,
+    @Param('phone') id: string,
+    // A company admin always searches their own company; a super admin names one.
+    @Query('companyId', new ParseUUIDPipe({ optional: true }))
+    _companyId?: string,
+  ) {
+    const companyId = user.companyId ? user.companyId : (_companyId ?? '');
+
     return await this.userService.getUserByPhone(id, companyId);
   }
 
@@ -116,8 +125,8 @@ export class UserController {
   @Patch('status/:id')
   async updateUserStatus(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() user: User,
+    @CurrentUser() actor: UserActor,
   ) {
-    return await this.userService.updateUserStatus(id, user.id);
+    return await this.userService.updateUserStatus(actor, id);
   }
 }
