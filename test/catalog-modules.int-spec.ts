@@ -23,6 +23,12 @@ import { PaginationDto } from 'src/dto/pagination.dto';
 import { CancellationPolicyTierDTO } from 'src/dto/cancellation-policy-tier.dto';
 import { REGION } from 'src/enums/region.enum';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { GUARDS_METADATA } from '@nestjs/common/constants';
+import { Reflector } from '@nestjs/core';
+import { ACCESS_KEY } from 'src/decorators/access.decorator';
+import { AccessTokenJWTGuard } from 'src/auth/guard/access-token-jwt.guard';
+import { AccessGuard } from 'src/auth/guard/access.guard';
+import { TerminalsController } from 'src/terminals/terminals.controller';
 import {
   resetSchemaFromMigrations,
   testDatabaseUrl,
@@ -545,5 +551,43 @@ describe('Changes made during the Prisma port (step 4a)', () => {
     expect(
       await prisma.cancellationPolicy.count({ where: { enabled: true } }),
     ).toBe(enabledBefore);
+  });
+});
+
+// ---------------------------------------------------------------- F15
+
+describe('F15: the terminals API checks its access rules', () => {
+  it('the controller runs the JWT and access guards', () => {
+    expect(
+      Reflect.getMetadata(GUARDS_METADATA, TerminalsController) as unknown[],
+    ).toEqual([AccessTokenJWTGuard, AccessGuard]);
+  });
+
+  it('every route keeps its declared rule: super admins and company admins', () => {
+    const reflector = new Reflector();
+    const proto = TerminalsController.prototype as unknown as Record<
+      string,
+      unknown
+    >;
+    const routes = Object.getOwnPropertyNames(proto).filter(
+      (name) => name !== 'constructor',
+    );
+    expect(routes.length).toBe(6);
+    for (const name of routes) {
+      const handler = Object.getOwnPropertyDescriptor(proto, name)?.value as (
+        ...args: never[]
+      ) => unknown;
+      expect({
+        name,
+        rule: reflector.get<unknown>(ACCESS_KEY, handler),
+      }).toEqual({
+        name,
+        rule: {
+          realms: ['SYSTEM', 'TRANSPORT_COMPANY'],
+          roles: ['SUPER_ADMIN', 'COMPANY_ADMIN'],
+          mode: 'AND',
+        },
+      });
+    }
   });
 });
