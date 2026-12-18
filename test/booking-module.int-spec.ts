@@ -20,6 +20,8 @@ import { ConfigService } from '@nestjs/config';
 import { BookingService } from 'src/booking/booking.service';
 import { SeatInventoryService } from 'src/booking/seat-inventory.service';
 import { CreateBookingDTO } from 'src/dto/create-booking.dto';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
 import { PrismaService } from 'src/prisma/prisma.service';
 import {
   resetSchemaFromMigrations,
@@ -516,6 +518,38 @@ describe('Booking flow', () => {
     }).toMatchSnapshot();
     expect(await prisma.booking.count()).toBe(before);
     expect(mockedPost).not.toHaveBeenCalled();
+  });
+
+  it('createBooking: at most 10 seats in one booking (BR01, F21)', async () => {
+    const passengers = (n: number) =>
+      Array.from({ length: n }, (_, i) => ({
+        fullName: `P${i}`,
+        phone: '1',
+        seatNumber: String(i + 1),
+      }));
+    const message = 'At most 10 seats can be booked at once.';
+
+    // the service, before anything is looked up or held
+    const before = await prisma.booking.count();
+    expect(
+      await errorOf(() => s.createBooking(booking(ids.tripB, passengers(11)))),
+    ).toEqual({ error: 'BadRequestException', status: 400, message });
+    expect(await prisma.booking.count()).toBe(before);
+    expect(mockedPost).not.toHaveBeenCalled();
+
+    // the request body
+    const errorsFor = async (n: number) => {
+      const dto = plainToInstance(CreateBookingDTO, {
+        tripId: randomUUID(),
+        contactPersonName: 'A',
+        passengers: passengers(n),
+      });
+      return (await validate(dto)).flatMap((e) =>
+        Object.values(e.constraints ?? {}),
+      );
+    };
+    expect(await errorsFor(10)).toEqual([]);
+    expect(await errorsFor(11)).toEqual([message]);
   });
 
   it('StarPay without an order id: the hold is cancelled', async () => {

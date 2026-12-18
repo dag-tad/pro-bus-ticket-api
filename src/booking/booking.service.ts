@@ -8,7 +8,10 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import axios from 'axios';
-import { CreateBookingDTO } from 'src/dto/create-booking.dto';
+import {
+  CreateBookingDTO,
+  MAX_SEATS_PER_BOOKING,
+} from 'src/dto/create-booking.dto';
 import { PaginationDto } from 'src/dto/pagination.dto';
 import { BookingStatus } from 'src/enums/booking-status.enum';
 import { BookingType } from 'src/enums/booking-type.enum';
@@ -300,6 +303,13 @@ export class BookingService {
   async createBooking(data: CreateBookingDTO) {
     if (!data.passengers || data.passengers.length === 0) {
       throw new BadRequestException('At least one passenger is required');
+    }
+
+    // BR01 (F21), also checked here for callers that skip the DTO validation.
+    if (data.passengers.length > MAX_SEATS_PER_BOOKING) {
+      throw new BadRequestException(
+        `At most ${MAX_SEATS_PER_BOOKING} seats can be booked at once.`,
+      );
     }
 
     const seatNumbers = data.passengers.map(

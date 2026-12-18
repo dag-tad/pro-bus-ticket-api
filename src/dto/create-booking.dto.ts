@@ -6,8 +6,12 @@ import {
   IsString,
   IsOptional,
   IsArray,
+  ArrayMaxSize,
   ValidateNested,
 } from 'class-validator';
+
+/** BR01: at most 10 seats in one booking (audit F21). */
+export const MAX_SEATS_PER_BOOKING = 10;
 
 export class PassengerDTO {
   @ApiProperty({
@@ -88,6 +92,9 @@ export class CreateBookingDTO {
     ],
   })
   @IsArray()
+  @ArrayMaxSize(MAX_SEATS_PER_BOOKING, {
+    message: `At most ${MAX_SEATS_PER_BOOKING} seats can be booked at once.`,
+  })
   @ValidateNested({ each: true })
   @Type(() => PassengerDTO)
   passengers: PassengerDTO[];
