@@ -43,7 +43,11 @@ import { toTierResponse } from 'src/cancellation-policy/cancellation-policy.serv
 import { LockedSeat, SeatInventoryService, Tx } from './seat-inventory.service';
 import { drawTicketNumber, pickTicketNumbers } from './ticket-number';
 import { ServiceFee, bookingAmounts, seatAmounts } from './booking-amounts';
-import { drawBookingReference } from './booking-reference';
+import {
+  BOOKING_REFERENCE_PATTERN,
+  drawBookingReference,
+} from './booking-reference';
+import { BookingLookupLimiter } from './lookup-limiter';
 
 /** How long to wait for StarPay to create an order before giving up. */
 const STARPAY_TIMEOUT_MS = 15_000;
@@ -159,6 +163,7 @@ export class BookingService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly seatInventory: SeatInventoryService,
+    private readonly lookupLimiter: BookingLookupLimiter,
   ) {}
 
   async searchTrips(
@@ -252,7 +257,8 @@ export class BookingService {
    * passenger's phone number is required as well; a wrong phone gives the same
    * "not found" as a wrong number. If the same phone holds the same number on
    * several trips, the latest departure is returned. A passenger without a
-   * phone of their own is found by the booking's contact phone (F26).
+   * phone of their own is found by the booking's contact phone (F26). Failed
+   * lookups are limited per phone and per number (F27).
    */
   async getBookingDetailByBookingNumber(bookingNumber: string, phone: string) {
     if (!phone || !phone.trim()) {
@@ -262,36 +268,43 @@ export class BookingService {
     const phones = phoneSpellings(phone);
 
     // Prisma would ignore an undefined filter: a missing number is not found.
-    const data = !bookingNumber
-      ? null
-      : await this.prisma.bookingPassenger.findFirst({
-          where: {
-            ticketNumber: bookingNumber,
-            OR: [
-              { passenger: { phoneNumber: { in: phones } } },
-              {
-                passenger: { OR: [{ phoneNumber: null }, { phoneNumber: '' }] },
-                booking: { contactPhone: { in: phones } },
+    const data = await this.lookupLimiter.attempt(
+      phone,
+      `ticket:${bookingNumber ?? ''}`,
+      () =>
+        !bookingNumber
+          ? Promise.resolve(null)
+          : this.prisma.bookingPassenger.findFirst({
+              where: {
+                ticketNumber: bookingNumber,
+                OR: [
+                  { passenger: { phoneNumber: { in: phones } } },
+                  {
+                    passenger: {
+                      OR: [{ phoneNumber: null }, { phoneNumber: '' }],
+                    },
+                    booking: { contactPhone: { in: phones } },
+                  },
+                ],
               },
-            ],
-          },
-          orderBy: [{ trip: { departureTime: 'desc' } }, { id: 'asc' }],
-          include: {
-            passenger: true,
-            booking: {
+              orderBy: [{ trip: { departureTime: 'desc' } }, { id: 'asc' }],
               include: {
-                trip: {
+                passenger: true,
+                booking: {
                   include: {
-                    company: true,
-                    bus: true,
-                    originCity: true,
-                    destinationCity: true,
+                    trip: {
+                      include: {
+                        company: true,
+                        bus: true,
+                        originCity: true,
+                        destinationCity: true,
+                      },
+                    },
                   },
                 },
               },
-            },
-          },
-        });
+            }),
+    );
 
     if (!data) {
       throw new NotFoundException(`Ticket number: ${bookingNumber} not found`);
@@ -305,7 +318,8 @@ export class BookingService {
       plateNumber: trip.bus.plateNumber,
       busNumber: trip.bus.busNumber,
       tripStatus: trip.status,
-      BookingStatus: data.booking.status,
+      // F27: the name the app reads (was `BookingStatus`).
+      bookingStatus: data.booking.status,
       departure: trip.originCity.cityName,
       destination: trip.destinationCity.cityName,
       tripDuration: trip.estimatedDuration,
@@ -314,6 +328,90 @@ export class BookingService {
       fare: formatDecimal(trip.baseFare),
       esitmatedDurateion: trip.estimatedDuration,
       seat: data.seatNumber,
+    };
+  }
+
+  /**
+   * Public lookup by booking reference and phone (F27, user decisions). The
+   * booking's contact phone sees every passenger; a passenger's own phone sees
+   * only that passenger; any other phone, or an unknown reference, is the same
+   * 404. Failed lookups are limited per phone and per reference.
+   */
+  async lookupBookingByReference(reference: string, phone: string) {
+    if (!reference || !reference.trim()) {
+      throw new BadRequestException('The booking reference is required.');
+    }
+    if (!phone || !phone.trim()) {
+      throw new BadRequestException('The phone number is required.');
+    }
+    const bookingReference = reference.trim().toUpperCase();
+    const phones = phoneSpellings(phone);
+
+    const found = await this.lookupLimiter.attempt(
+      phone,
+      `reference:${bookingReference}`,
+      async () => {
+        if (!BOOKING_REFERENCE_PATTERN.test(bookingReference)) return null;
+        const booking = await this.prisma.booking.findUnique({
+          where: { bookingReference },
+          include: {
+            trip: {
+              include: {
+                company: { select: { name: true } },
+                bus: { select: { plateNumber: true, busNumber: true } },
+                originCity: { select: { cityName: true } },
+                destinationCity: { select: { cityName: true } },
+              },
+            },
+            passengers: {
+              include: { passenger: true },
+              orderBy: { seatNumber: 'asc' },
+            },
+          },
+        });
+        if (!booking) return null;
+
+        const isContact =
+          !!booking.contactPhone && phones.includes(booking.contactPhone);
+        const passengers = isContact
+          ? booking.passengers
+          : booking.passengers.filter(
+              (p) =>
+                !!p.passenger.phoneNumber &&
+                phones.includes(p.passenger.phoneNumber),
+            );
+        return passengers.length > 0 ? { booking, passengers } : null;
+      },
+    );
+
+    if (!found) {
+      throw new NotFoundException('Booking not found.');
+    }
+
+    const { booking, passengers } = found;
+    const trip = booking.trip;
+    return {
+      bookingReference: booking.bookingReference,
+      bookingStatus: booking.status,
+      bookedBy: booking.contactName,
+      company: trip.company.name,
+      plateNumber: trip.bus.plateNumber,
+      busNumber: trip.bus.busNumber,
+      tripStatus: trip.status,
+      departure: trip.originCity.cityName,
+      destination: trip.destinationCity.cityName,
+      departureAt: trip.departureTime,
+      arrivalAt: trip.arrivalTime,
+      tripDuration: trip.estimatedDuration,
+      passengers: passengers
+        .map((p) => ({
+          passengerName: p.passenger.fullName,
+          seat: p.seatNumber,
+          ticketNumber: p.ticketNumber,
+        }))
+        .sort((a, b) =>
+          a.seat.localeCompare(b.seat, undefined, { numeric: true }),
+        ),
     };
   }
 

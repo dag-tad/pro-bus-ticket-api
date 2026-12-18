@@ -42,6 +42,7 @@ import {
   testDatabaseUrl,
   withoutTls,
 } from './support/test-db';
+import { FakeRedis } from './support/fake-redis';
 
 // sendSMS never throws and resolves to whether the provider accepted it.
 const mockedSendSMS = jest.fn((...args: unknown[]) => {
@@ -65,32 +66,6 @@ process.env.JWT_REFRESH_SECRET = 'test-refresh-secret';
 process.env.SMS_URL = 'https://sms.test/send';
 process.env.SMS_SHORT_CODE = '1234';
 process.env.SMS_AUTHORIZATION = 'test-sms-auth';
-
-/** In-memory stand-in for the ioredis calls AuthService makes (no expiry). */
-class FakeRedis {
-  store = new Map<string, string>();
-  get(key: string) {
-    return Promise.resolve(this.store.get(key) ?? null);
-  }
-  set(key: string, value: unknown, ...options: unknown[]) {
-    if (options.includes('NX') && this.store.has(key)) {
-      return Promise.resolve(null);
-    }
-    this.store.set(key, String(value));
-    return Promise.resolve('OK');
-  }
-  incr(key: string) {
-    const next = Number(this.store.get(key) ?? 0) + 1;
-    this.store.set(key, String(next));
-    return Promise.resolve(next);
-  }
-  expire() {
-    return Promise.resolve(1);
-  }
-  del(...keys: string[]) {
-    return Promise.resolve(keys.filter((key) => this.store.delete(key)).length);
-  }
-}
 
 // ---------------------------------------------------------------- services under test
 

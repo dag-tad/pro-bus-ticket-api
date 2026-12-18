@@ -21,6 +21,12 @@ import { ConfigService } from '@nestjs/config';
 import { BookingService, returnUrlFor } from 'src/booking/booking.service';
 import { SeatInventoryService } from 'src/booking/seat-inventory.service';
 import {
+  BookingLookupLimiter,
+  LOOKUP_LOCKED,
+} from 'src/booking/lookup-limiter';
+import Redis from 'ioredis';
+import { FakeRedis } from './support/fake-redis';
+import {
   BOOKING_REFERENCE_PATTERN,
   drawBookingReference,
 } from 'src/booking/booking-reference';
@@ -58,10 +64,16 @@ process.env.STARPAY_REDIRECT_URL = 'https://web.test/booking/my-bookings';
 
 // ---------------------------------------------------------------- service under test
 
+const redis = new FakeRedis();
+
 // The snapshots were recorded with the TypeORM service (same scenarios, same
 // normalization); since step 4f the service runs on Prisma.
 function buildService(client: PrismaService): BookingService {
-  return new BookingService(client, new SeatInventoryService());
+  return new BookingService(
+    client,
+    new SeatInventoryService(),
+    new BookingLookupLimiter(redis as unknown as Redis),
+  );
 }
 
 // ---------------------------------------------------------------- seed + normalization
@@ -288,6 +300,7 @@ afterAll(async () => {
 beforeEach(() => {
   mockedPost.mockClear();
   mockedSendSMS.mockClear();
+  redis.store.clear();
 });
 
 const booking = (
@@ -1484,5 +1497,204 @@ describe('F26: booking reference, contact person as booker and payer, payment ro
       expect(messages).toEqual([]);
       expect(dto.passengers[0].phone).toBeUndefined();
     }
+  });
+});
+
+// ---------------------------------------------------------------- F27
+
+describe('F27: lookup by booking reference and phone; failed lookups are limited', () => {
+  // The F26 booking ORD-F26-1 (confirmed): contact 0944000001; seat 1 "Child
+  // Passenger" without a phone, seat 2 "Adult Passenger" 0944000002.
+  let reference: string;
+  let childTicket: string;
+  let adultTicket: string;
+
+  beforeAll(async () => {
+    const booking = await prisma.booking.findFirstOrThrow({
+      where: { orderNumber: 'ORD-F26-1' },
+      include: { passengers: { orderBy: { seatNumber: 'asc' } } },
+    });
+    reference = booking.bookingReference;
+    [childTicket, adultTicket] = booking.passengers.map((p) => p.ticketNumber!);
+  });
+
+  const locked = {
+    error: 'HttpException',
+    status: 429,
+    message: LOOKUP_LOCKED,
+  };
+
+  it('the contact phone sees every passenger with their tickets; a passenger phone only that passenger', async () => {
+    const byContact = await s.lookupBookingByReference(reference, '0944000001');
+    // ticket numbers are random; their values are checked below
+    expect(
+      norm({
+        ...byContact,
+        passengers: byContact.passengers.map((p) => ({
+          ...p,
+          ticketNumber: '<ticket>',
+        })),
+      }),
+    ).toMatchSnapshot();
+    expect(byContact.passengers).toEqual([
+      {
+        passengerName: 'Child Passenger',
+        seat: '1',
+        ticketNumber: childTicket,
+      },
+      {
+        passengerName: 'Adult Passenger',
+        seat: '2',
+        ticketNumber: adultTicket,
+      },
+    ]);
+    expect(byContact).toMatchObject({
+      bookingReference: reference,
+      bookingStatus: 'confirmed',
+      bookedBy: 'Meron Tadesse Alemu',
+    });
+
+    // either spelling of the phone; the reference in any case, with spaces
+    expect(
+      await s.lookupBookingByReference(
+        ` ${reference.toLowerCase()} `,
+        '+251944000001',
+      ),
+    ).toEqual(byContact);
+
+    const byAdult = await s.lookupBookingByReference(
+      reference,
+      '+251944000002',
+    );
+    expect(byAdult.passengers).toEqual([
+      {
+        passengerName: 'Adult Passenger',
+        seat: '2',
+        ticketNumber: adultTicket,
+      },
+    ]);
+  });
+
+  it('a wrong phone, an unknown or malformed reference are the same 404; missing values are 400', async () => {
+    const notFound = {
+      error: 'NotFoundException',
+      status: 404,
+      message: 'Booking not found.',
+    };
+    for (const [ref, phone] of [
+      [reference, '0944000003'],
+      ['BT-AAAAAAAA', '0944000001'],
+      ['BT-0000', '0944000001'],
+      ['ORD-F26-1', '0944000001'],
+    ]) {
+      expect(
+        await errorOf(() => s.lookupBookingByReference(ref, phone)),
+      ).toEqual(notFound);
+    }
+    expect(
+      await errorOf(() => s.lookupBookingByReference('', '0944000001')),
+    ).toEqual({
+      error: 'BadRequestException',
+      status: 400,
+      message: 'The booking reference is required.',
+    });
+    expect(
+      await errorOf(() =>
+        s.lookupBookingByReference(reference, undefined as unknown as string),
+      ),
+    ).toEqual({
+      error: 'BadRequestException',
+      status: 400,
+      message: 'The phone number is required.',
+    });
+  });
+
+  it('10 failed lookups for one phone lock that phone for every lookup; other phones still work', async () => {
+    for (let i = 1; i <= 9; i++) {
+      expect(
+        await errorOf(() =>
+          s.lookupBookingByReference(`BT-AAAAAAA${(i % 8) + 2}`, '0944000001'),
+        ),
+      ).toMatchObject({ status: 404 });
+    }
+    expect(
+      await errorOf(() =>
+        s.getBookingDetailByBookingNumber('000000', '0944000001'),
+      ),
+    ).toEqual(locked);
+
+    // locked, even with the right reference or ticket, in either spelling
+    expect(
+      await errorOf(() =>
+        s.lookupBookingByReference(reference, '+251944000001'),
+      ),
+    ).toEqual(locked);
+    expect(
+      await errorOf(() =>
+        s.getBookingDetailByBookingNumber(childTicket, '0944000001'),
+      ),
+    ).toEqual(locked);
+
+    expect(
+      (await s.lookupBookingByReference(reference, '0944000002')).passengers,
+    ).toHaveLength(1);
+  });
+
+  it('10 failed lookups for one reference or ticket number lock it for every phone', async () => {
+    for (let i = 1; i <= 9; i++) {
+      await errorOf(() =>
+        s.lookupBookingByReference(
+          reference,
+          `09550000${String(i).padStart(2, '0')}`,
+        ),
+      );
+    }
+    expect(
+      await errorOf(() => s.lookupBookingByReference(reference, '0955000010')),
+    ).toEqual(locked);
+    expect(
+      await errorOf(() => s.lookupBookingByReference(reference, '0944000001')),
+    ).toEqual(locked);
+
+    for (let i = 1; i <= 9; i++) {
+      await errorOf(() =>
+        s.getBookingDetailByBookingNumber(
+          adultTicket,
+          `09660000${String(i).padStart(2, '0')}`,
+        ),
+      );
+    }
+    expect(
+      await errorOf(() =>
+        s.getBookingDetailByBookingNumber(adultTicket, '0966000010'),
+      ),
+    ).toEqual(locked);
+    expect(
+      await errorOf(() =>
+        s.getBookingDetailByBookingNumber(adultTicket, '0944000002'),
+      ),
+    ).toEqual(locked);
+    // another ticket number is not affected
+    expect(
+      (await s.getBookingDetailByBookingNumber(childTicket, '0944000001'))
+        .passengerName,
+    ).toBe('Child Passenger');
+  });
+
+  it('successful lookups are not counted', async () => {
+    for (let i = 0; i < 25; i++) {
+      await s.lookupBookingByReference(reference, '0944000001');
+      await s.getBookingDetailByBookingNumber(childTicket, '0944000001');
+    }
+    expect([...redis.store.keys()]).toEqual([]);
+  });
+
+  it('the ticket lookup sends bookingStatus, the name the app reads', async () => {
+    const ticket = await s.getBookingDetailByBookingNumber(
+      adultTicket,
+      '0944000002',
+    );
+    expect(ticket).toMatchObject({ bookingStatus: 'confirmed' });
+    expect(ticket).not.toHaveProperty('BookingStatus');
   });
 });

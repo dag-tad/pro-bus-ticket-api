@@ -22,8 +22,8 @@ exports[`Booking flow PAID callback: confirmation SMS and the ticket lookup 2`] 
 
 exports[`Booking flow PAID callback: confirmation SMS and the ticket lookup 3`] = `
 {
-  "BookingStatus": "confirmed",
   "arrivalAt": "2026-03-10T14:00:00.000Z",
+  "bookingStatus": "confirmed",
   "busNumber": "101",
   "company": "Selam Bus",
   "departure": "Addis Ababa",
@@ -611,5 +611,34 @@ exports[`Booking reads searchTrips: trips between two cities on a date, any stat
   "status": "scheduled",
   "totalSeats": 4,
   "updatedAt": "2026-01-01T08:30:00.000Z",
+}
+`;
+
+exports[`F27: lookup by booking reference and phone; failed lookups are limited the contact phone sees every passenger with their tickets; a passenger phone only that passenger 1`] = `
+{
+  "arrivalAt": "<date>",
+  "bookedBy": "Meron Tadesse Alemu",
+  "bookingReference": "<booking ref>",
+  "bookingStatus": "confirmed",
+  "busNumber": "101",
+  "company": "Selam Bus",
+  "departure": "Addis Ababa",
+  "departureAt": "<date>",
+  "destination": "Adama",
+  "passengers": [
+    {
+      "passengerName": "Child Passenger",
+      "seat": "1",
+      "ticketNumber": "<ticket>",
+    },
+    {
+      "passengerName": "Adult Passenger",
+      "seat": "2",
+      "ticketNumber": "<ticket>",
+    },
+  ],
+  "plateNumber": "AA-1",
+  "tripDuration": 360,
+  "tripStatus": "scheduled",
 }
 `;
