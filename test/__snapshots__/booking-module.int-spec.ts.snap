@@ -10,11 +10,15 @@ exports[`Booking flow PAID callback: confirmation SMS and the ticket lookup 1`] 
 exports[`Booking flow PAID callback: confirmation SMS and the ticket lookup 2`] = `
 [
   {
-    "message": "Dear First Seat. Booking ref. = <booking ref>. Ticket no. = <ticket> and seat no. = 1",
+    "message": "Your booking <booking ref> is confirmed: 2 seat(s) (1, 2) with Selam Bus, Addis Ababa -> Adama. Each passenger gets their ticket by SMS.",
+    "to": "0900000000",
+  },
+  {
+    "message": "Dear First Seat. Booking ref. = <booking ref>. Ticket no. = <ticket> and seat no. = 1. Booked by Contact Person.",
     "to": "0922000001",
   },
   {
-    "message": "Dear Second Seat. Booking ref. = <booking ref>. Ticket no. = <ticket> and seat no. = 2",
+    "message": "Dear Second Seat. Booking ref. = <booking ref>. Ticket no. = <ticket> and seat no. = 2. Booked by Contact Person.",
     "to": "0922000002",
   },
 ]
@@ -188,9 +192,9 @@ exports[`Booking flow createBooking: stored amounts, passengers, seats and the S
 
 exports[`Booking flow createBooking: stored amounts, passengers, seats and the StarPay order 3`] = `
 {
-  "bookerId": "<uuid>",
+  "bookerId": "<contactUser>",
   "bookingReference": "<booking ref>",
-  "bookingType": "self",
+  "bookingType": "proxy",
   "cancellationPolicyId": "<policy1>",
   "contactName": "Contact Person",
   "contactPhone": "0900000000",
@@ -640,5 +644,33 @@ exports[`F27: lookup by booking reference and phone; failed lookups are limited 
   "plateNumber": "AA-1",
   "tripDuration": 360,
   "tripStatus": "scheduled",
+}
+`;
+
+exports[`F28: guests book for themselves; signed-in passengers book for themselves or others getMyBookings: the passenger's own bookings, newest first, paginated 1`] = `
+{
+  "bookingReference": "<booking ref>",
+  "bookingType": "self",
+  "createdAt": "<date>",
+  "expiresAt": "<date>",
+  "id": "<uuid>",
+  "passengers": [
+    {
+      "passengerName": "Hana Bekele",
+      "phone": "0977000001",
+      "seat": "3",
+      "ticketNumber": "<ticket>",
+    },
+  ],
+  "status": "confirmed",
+  "totalAmount": "400.00",
+  "trip": {
+    "arrivalTime": "<date>",
+    "company": "Selam Bus",
+    "departureTime": "<date>",
+    "destination": "Adama",
+    "origin": "Addis Ababa",
+    "status": "scheduled",
+  },
 }
 `;

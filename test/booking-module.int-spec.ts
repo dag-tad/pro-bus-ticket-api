@@ -81,6 +81,7 @@ function buildService(client: PrismaService): BookingService {
 const ids = {
   admin: randomUUID(),
   userDriver: randomUUID(),
+  contactUser: randomUUID(),
   company1: randomUUID(),
   company2: randomUUID(),
   policy1: randomUUID(),
@@ -208,6 +209,12 @@ async function seed(prisma: PrismaService): Promise<void> {
               ARRAY['old-hash'], 'FAN', ${realm}::users_realm_enum, ${role}::users_role_enum,
               'MALE', ${day(1)}, ${day(1)}, ${companyId}::uuid)`;
   }
+  // The signed-in passenger who makes the bookings before F26 (F28: booking
+  // for other people needs an account).
+  await prisma.$executeRaw`
+    INSERT INTO users (id, "firstName", "lastName", phone, realm, role, "createdAt", "updatedAt")
+    VALUES (${ids.contactUser}::uuid, 'Contact', 'Person', '0900000000', 'PASSANGER'::users_realm_enum,
+            'PASSANGER'::users_role_enum, ${day(1)}, ${day(1)})`;
   await prisma.$executeRaw`
     INSERT INTO cancellation_policies (id, "companyId", description, enabled, "createdAt", "updatedAt") VALUES
       (${ids.policyOff}::uuid, ${ids.company2}::uuid, 'Old policy', false, ${day(1)}, ${day(1)}),
@@ -319,6 +326,10 @@ const booking = (
     passengers,
   }) as CreateBookingDTO;
 
+/** The seeded passenger account behind the bookings before F26 (F28). */
+const contactActor = { userId: ids.contactUser, realm: 'PASSANGER' };
+const bookAs = (dto: CreateBookingDTO) => s.createBooking(dto, contactActor);
+
 const sortSeats = (trip: Row) => ({
   ...trip,
   tripSeats: [...(trip.tripSeats as Row[])].sort((a, b) =>
@@ -374,7 +385,7 @@ describe('Booking reads', () => {
 
 describe('Booking flow', () => {
   it('createBooking: stored amounts, passengers, seats and the StarPay order', async () => {
-    const result = await s.createBooking(
+    const result = await bookAs(
       booking(ids.tripA, [
         { fullName: 'Second Seat', phone: '0922000002', seatNumber: '2' },
         {
@@ -509,11 +520,9 @@ describe('Booking flow', () => {
   it('createBooking: rejected requests change nothing', async () => {
     const before = await prisma.booking.count();
     expect({
-      noPassengers: await errorOf(() =>
-        s.createBooking(booking(ids.tripB, [])),
-      ),
+      noPassengers: await errorOf(() => bookAs(booking(ids.tripB, []))),
       sameSeatTwice: await errorOf(() =>
-        s.createBooking(
+        bookAs(
           booking(ids.tripB, [
             { fullName: 'A', phone: '1', seatNumber: '3' },
             { fullName: 'B', phone: '2', seatNumber: '3' },
@@ -521,24 +530,24 @@ describe('Booking flow', () => {
         ),
       ),
       unknownTrip: await errorOf(() =>
-        s.createBooking(
+        bookAs(
           booking(randomUUID(), [
             { fullName: 'A', phone: '1', seatNumber: '1' },
           ]),
         ),
       ),
       cancelledTrip: await errorOf(() =>
-        s.createBooking(
+        bookAs(
           booking(ids.tripC, [{ fullName: 'A', phone: '1', seatNumber: '1' }]),
         ),
       ),
       seatNotOnTrip: await errorOf(() =>
-        s.createBooking(
+        bookAs(
           booking(ids.tripB, [{ fullName: 'A', phone: '1', seatNumber: '9' }]),
         ),
       ),
       seatTaken: await errorOf(() =>
-        s.createBooking(
+        bookAs(
           booking(ids.tripA, [{ fullName: 'A', phone: '1', seatNumber: '1' }]),
         ),
       ),
@@ -559,7 +568,7 @@ describe('Booking flow', () => {
     // the service, before anything is looked up or held
     const before = await prisma.booking.count();
     expect(
-      await errorOf(() => s.createBooking(booking(ids.tripB, passengers(11)))),
+      await errorOf(() => bookAs(booking(ids.tripB, passengers(11)))),
     ).toEqual({ error: 'BadRequestException', status: 400, message });
     expect(await prisma.booking.count()).toBe(before);
     expect(mockedPost).not.toHaveBeenCalled();
@@ -586,7 +595,7 @@ describe('Booking flow', () => {
     );
     expect(
       await errorOf(() =>
-        s.createBooking(
+        bookAs(
           booking(ids.tripB, [{ fullName: 'A', phone: '1', seatNumber: '4' }]),
         ),
       ),
@@ -836,7 +845,7 @@ describe('F05: one booking amount, base fare per seat plus the configured servic
     await addFee({ type: 'percentage', value: '7.5' });
     await addFee({ type: 'fixed', value: '99', companyId: ids.company2 });
 
-    await s.createBooking(
+    await bookAs(
       booking(ids.tripD, [
         { fullName: 'Fee One', phone: '0933000001', seatNumber: '1' },
         { fullName: 'Fee Two', phone: '0933000002', seatNumber: '2' },
@@ -859,7 +868,7 @@ describe('F05: one booking amount, base fare per seat plus the configured servic
     await addFee({ type: 'percentage', value: '7.5' });
     await addFee({ type: 'fixed', value: '20', companyId: ids.company1 });
 
-    await s.createBooking(
+    await bookAs(
       booking(ids.tripD, [
         { fullName: 'Fee Three', phone: '0933000003', seatNumber: '3' },
       ]),
@@ -882,7 +891,7 @@ describe('F05: one booking amount, base fare per seat plus the configured servic
       enabled: false,
     });
 
-    await s.createBooking(
+    await bookAs(
       booking(ids.tripD, [
         { fullName: 'Fee Four', phone: '0933000004', seatNumber: '4' },
       ]),
@@ -941,7 +950,7 @@ describe('F08: the StarPay order carries the configured return address and our b
 
   // Trip B seat 3 is free (seat 4 was released when StarPay gave no order id).
   const bookSeat3 = () =>
-    s.createBooking(
+    bookAs(
       booking(ids.tripB, [
         { fullName: 'Return Trip', phone: '0966000001', seatNumber: '3' },
       ]),
@@ -991,7 +1000,7 @@ describe('F08: the StarPay order carries the configured return address and our b
       else process.env.STARPAY_REDIRECT_URL = value;
       expect(
         await errorOf(() =>
-          s.createBooking(
+          bookAs(
             booking(ids.tripB, [
               { fullName: 'No Return', phone: '0966000002', seatNumber: '4' },
             ]),
@@ -1041,7 +1050,8 @@ describe('F09: a failed confirmation SMS does not affect the payment', () => {
     ).toEqual({ received: true, outcome: 'confirmed' });
     await new Promise((resolve) => setTimeout(resolve, 50));
 
-    expect(mockedSendSMS).toHaveBeenCalledTimes(1);
+    // the passenger SMS (which fails) and, since F28, the proxy booker's
+    expect(mockedSendSMS).toHaveBeenCalledTimes(2);
     expect(errorLog).toHaveBeenCalledWith(
       `Confirmation SMS failed for order ${orderNumber}`,
     );
@@ -1165,9 +1175,21 @@ describe('F26: booking reference, contact person as booker and payer, payment ro
   });
 
   it('a booking records its reference, the contact person as booker and payer, and a pending payment', async () => {
+    // Since F28 booking for someone else needs an account: Meron, a passenger
+    // without a password yet (as F26 makes for a guest contact), is signed in.
+    const meron = await prisma.user.create({
+      data: {
+        firstName: 'Meron',
+        lastName: 'Tadesse Alemu',
+        phone: '0944000001',
+        role: 'PASSANGER',
+        realm: 'PASSANGER',
+      },
+    });
     order('ORD-F26-1');
     const result = await s.createBooking(
-      contact('  Meron Tadesse Alemu ', '+251944000001', [
+      // the account's name and phone are used, not these
+      contact('Ignored Name', '0955999999', [
         { fullName: 'Child Passenger', seatNumber: '1' },
         {
           fullName: 'Adult Passenger',
@@ -1175,13 +1197,14 @@ describe('F26: booking reference, contact person as booker and payer, payment ro
           seatNumber: '2',
         },
       ]),
+      { userId: meron.id, realm: 'PASSANGER' },
     );
     const reference = result.booking.bookingReference;
     expect(reference).toMatch(BOOKING_REFERENCE_PATTERN);
 
     // StarPay gets the contact phone as stored
     expect(mockedPost.mock.calls[0][1]).toMatchObject({
-      customerName: '  Meron Tadesse Alemu ',
+      customerName: 'Meron Tadesse Alemu',
       customerPhoneNumber: '0944000001',
     });
 
@@ -1199,7 +1222,7 @@ describe('F26: booking reference, contact person as booker and payer, payment ro
       bookingReference: reference,
       contactName: 'Meron Tadesse Alemu',
       contactPhone: '0944000001',
-      bookingType: 'self',
+      bookingType: 'proxy',
       orderNumber: 'ORD-F26-1',
     });
     // a new passenger user without a password (user decision)
@@ -1253,13 +1276,13 @@ describe('F26: booking reference, contact person as booker and payer, payment ro
     order('ORD-F26-2');
     const again = await s.createBooking(
       contact('Someone Else', '0944000001', [
-        { fullName: 'Third', phone: '0944000003', seatNumber: '3' },
+        { fullName: 'Third', seatNumber: '3' },
       ]),
     );
     order('ORD-F26-3');
     const staff = await s.createBooking(
       contact('Dawit Driver', '0911000002', [
-        { fullName: 'Fourth', phone: '0944000004', seatNumber: '4' },
+        { fullName: 'Fourth', phone: '0911000002', seatNumber: '4' },
       ]),
     );
 
@@ -1306,18 +1329,28 @@ describe('F26: booking reference, contact person as booker and payer, payment ro
       select: { seatNumber: true, ticketNumber: true },
       orderBy: { seatNumber: 'asc' },
     });
+    // a proxy booking (F28): passengers are told who booked, and the booker
+    // gets one confirmation
     expect(
       mockedSendSMS.mock.calls
         .map(([to, message]) => [to, message])
-        .sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+        .sort((a, b) =>
+          `${String(a[0])}${String(a[1])}`.localeCompare(
+            `${String(b[0])}${String(b[1])}`,
+          ),
+        ),
     ).toEqual([
       [
         '0944000001',
-        `Dear Child Passenger. Booking ref. = ${booking.bookingReference}. Ticket no. = ${tickets[0].ticketNumber} and seat no. = 1`,
+        `Dear Child Passenger. Booking ref. = ${booking.bookingReference}. Ticket no. = ${tickets[0].ticketNumber} and seat no. = 1. Booked by Meron Tadesse Alemu.`,
+      ],
+      [
+        '0944000001',
+        `Your booking ${booking.bookingReference} is confirmed: 2 seat(s) (1, 2) with Selam Bus, Addis Ababa -> Adama. Each passenger gets their ticket by SMS.`,
       ],
       [
         '0944000002',
-        `Dear Adult Passenger. Booking ref. = ${booking.bookingReference}. Ticket no. = ${tickets[1].ticketNumber} and seat no. = 2`,
+        `Dear Adult Passenger. Booking ref. = ${booking.bookingReference}. Ticket no. = ${tickets[1].ticketNumber} and seat no. = 2. Booked by Meron Tadesse Alemu.`,
       ],
     ]);
 
@@ -1404,6 +1437,45 @@ describe('F26: booking reference, contact person as booker and payer, payment ro
     expect((await paymentOf(expired.id)).status).toBe('expired');
   });
 
+  it("a guest's contact person becomes a new passenger user without a password", async () => {
+    order('ORD-F26-4');
+    const result = await s.createBooking(
+      contact('  Selam  Guest Person ', '+251944000009', [
+        {
+          fullName: 'Selam Guest Person',
+          phone: '0944000009',
+          seatNumber: '3',
+        },
+        { fullName: 'Her Child', seatNumber: '4' },
+      ]),
+    );
+    expect(mockedPost.mock.calls[0][1]).toMatchObject({
+      customerName: 'Selam  Guest Person',
+      customerPhoneNumber: '0944000009',
+    });
+    const row = await prisma.booking.findUniqueOrThrow({
+      where: { id: result.booking.id },
+      include: { booker: true },
+    });
+    expect(row).toMatchObject({
+      bookingType: 'self',
+      contactName: 'Selam  Guest Person',
+      contactPhone: '0944000009',
+    });
+    expect(row.booker).toMatchObject({
+      firstName: 'Selam',
+      lastName: 'Guest Person',
+      phone: '0944000009',
+      password: null,
+      passwordSet: false,
+      enabled: true,
+      role: 'PASSANGER',
+      realm: 'PASSANGER',
+      companyId: null,
+    });
+    expect((await paymentOf(row.id)).payerId).toBe(row.bookerId);
+  });
+
   it('without a contact name or phone nothing is created', async () => {
     const before = await Promise.all([
       prisma.booking.count(),
@@ -1487,9 +1559,11 @@ describe('F26: booking reference, contact person as booker and payer, payment ro
         'phone must be an Ethiopian mobile number such as 0911223344 or +251911223344',
       ]);
     }
+    // optional in the body since F28 (a signed-in passenger's account is
+    // used); the service still requires it from guests
     expect(
       (await errorsFor({ contactPersonPhone: undefined })).messages,
-    ).toContain(contactMessage);
+    ).toEqual([]);
 
     // a blank passenger phone is no phone
     for (const phone of [undefined, '', '   ']) {
@@ -1696,5 +1770,279 @@ describe('F27: lookup by booking reference and phone; failed lookups are limited
     );
     expect(ticket).toMatchObject({ bookingStatus: 'confirmed' });
     expect(ticket).not.toHaveProperty('BookingStatus');
+  });
+});
+
+// ---------------------------------------------------------------- F28
+
+describe('F28: guests book for themselves; signed-in passengers book for themselves or others', () => {
+  const tripF = randomUUID();
+  labelById.set(tripF, '<tripF>');
+  const hana = randomUUID();
+  const disabled = randomUUID();
+  const hanaActor = { userId: hana, realm: 'PASSANGER' };
+
+  const dto = (
+    passengers: { fullName: string; phone?: string; seatNumber: string }[],
+    contactPhone: string | null = '0977000009',
+  ): CreateBookingDTO =>
+    ({
+      tripId: tripF,
+      contactPersonName: contactPhone ? 'Guest Contact' : undefined,
+      contactPersonPhone: contactPhone ?? undefined,
+      passengers,
+    }) as CreateBookingDTO;
+
+  const order = (orderId: string) =>
+    mockedPost.mockImplementationOnce(() =>
+      Promise.resolve({ data: { data: { order_id: orderId } } }),
+    );
+
+  const counts = () =>
+    Promise.all([
+      prisma.booking.count(),
+      prisma.user.count(),
+      prisma.payment.count(),
+    ]);
+
+  const bookingOf = (id: string) =>
+    prisma.booking.findUniqueOrThrow({
+      where: { id },
+      include: { payments: true },
+    });
+
+  beforeAll(async () => {
+    await prisma.$executeRaw`
+      INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
+                         "originTerminalId", "destinationCityId", "destinationTerminalId",
+                         "estimatedDuration", "baseFare", "currentFare", "totalSeats",
+                         "availableSeats", "bookedSeats", status, "departureTime", "arrivalTime",
+                         "createdAt", "updatedAt")
+      VALUES (${tripF}::uuid, ${ids.company1}::uuid, ${ids.route1}::uuid, ${ids.bus1}::uuid,
+              ${ids.driver1}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
+              ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid, 360, 400, 400, 8, 8, 0,
+              'scheduled'::trips_status_enum, ${at('2026-05-01T08:00:00')}::timestamp,
+              ${at('2026-05-01T14:00:00')}::timestamp, ${day(5)}::timestamp, ${day(5)}::timestamp)`;
+    for (const seatNumber of ['1', '2', '3', '4', '5', '6', '7', '8']) {
+      await prisma.$executeRaw`
+        INSERT INTO trip_seats ("tripId", "seatNumber", "createdAt", "updatedAt")
+        VALUES (${tripF}::uuid, ${seatNumber}, ${day(5)}, ${day(5)})`;
+    }
+    await prisma.user.createMany({
+      data: [
+        {
+          id: hana,
+          firstName: 'Hana',
+          lastName: 'Bekele',
+          phone: '0977000001',
+          password: 'hash',
+          passwordSet: true,
+          role: 'PASSANGER',
+          realm: 'PASSANGER',
+        },
+        {
+          id: disabled,
+          firstName: 'Off',
+          lastName: 'Line',
+          phone: '0977000002',
+          password: 'hash',
+          enabled: false,
+          role: 'PASSANGER',
+          realm: 'PASSANGER',
+        },
+      ],
+    });
+  });
+
+  it('a guest may book several seats when every passenger has the contact phone or none', async () => {
+    const before = await counts();
+    expect(
+      await errorOf(() =>
+        s.createBooking(
+          dto([
+            { fullName: 'Guest', phone: '0977000009', seatNumber: '1' },
+            { fullName: 'Friend', phone: '0977000010', seatNumber: '2' },
+          ]),
+        ),
+      ),
+    ).toEqual({
+      error: 'BadRequestException',
+      status: 400,
+      message:
+        "Sign in to book for other people. Without an account, each passenger's phone must be the contact phone or left empty.",
+    });
+    expect(await counts()).toEqual(before);
+    expect(mockedPost).not.toHaveBeenCalled();
+
+    order('ORD-F28-1');
+    const result = await s.createBooking(
+      dto([
+        { fullName: 'Guest', phone: '+251977000009', seatNumber: '1' },
+        { fullName: 'Guest Child', seatNumber: '2' },
+      ]),
+    );
+    expect(await bookingOf(result.booking.id)).toMatchObject({
+      bookingType: 'self',
+      contactName: 'Guest Contact',
+      contactPhone: '0977000009',
+    });
+  });
+
+  it('a staff token books as a guest (until the sales flow, F31)', async () => {
+    const staff = { userId: ids.userDriver, realm: 'TRANSPORT_COMPANY' };
+    expect(
+      await errorOf(() =>
+        s.createBooking(dto([{ fullName: 'X', seatNumber: '3' }], null), staff),
+      ),
+    ).toMatchObject({
+      status: 400,
+      message: 'The contact name and phone number are required.',
+    });
+    expect(
+      await errorOf(() =>
+        s.createBooking(
+          dto([{ fullName: 'X', phone: '0977000011', seatNumber: '3' }]),
+          staff,
+        ),
+      ),
+    ).toMatchObject({ status: 400 });
+  });
+
+  it('a signed-in passenger is booker, payer and contact: self for themselves, proxy for anyone else', async () => {
+    const usersBefore = await prisma.user.count();
+
+    // only themselves (their phone) → self; the contact details sent are ignored
+    order('ORD-F28-2');
+    const self = await s.createBooking(
+      dto([{ fullName: 'Hana Bekele', phone: '0977000001', seatNumber: '3' }]),
+      hanaActor,
+    );
+    // themselves and someone else → proxy
+    order('ORD-F28-3');
+    const withFriend = await s.createBooking(
+      dto([
+        { fullName: 'Hana Bekele', phone: '0977000001', seatNumber: '4' },
+        { fullName: 'Friend', seatNumber: '5' },
+      ]),
+      hanaActor,
+    );
+    // one other person → proxy
+    order('ORD-F28-4');
+    const other = await s.createBooking(
+      dto([{ fullName: 'Mother', phone: '0977000003', seatNumber: '6' }]),
+      hanaActor,
+    );
+
+    for (const [result, type] of [
+      [self, 'self'],
+      [withFriend, 'proxy'],
+      [other, 'proxy'],
+    ] as const) {
+      const row = await bookingOf(result.booking.id);
+      expect(row).toMatchObject({
+        bookingType: type,
+        bookerId: hana,
+        contactName: 'Hana Bekele',
+        contactPhone: '0977000001',
+      });
+      expect(row.payments.map((p) => p.payerId)).toEqual([hana]);
+    }
+    expect(mockedPost.mock.calls[0][1]).toMatchObject({
+      customerName: 'Hana Bekele',
+      customerPhoneNumber: '0977000001',
+    });
+    expect(await prisma.user.count()).toBe(usersBefore);
+  });
+
+  it('a disabled or deleted account is refused with 401; nothing is created', async () => {
+    const before = await counts();
+    for (const userId of [disabled, randomUUID()]) {
+      expect(
+        await errorOf(() =>
+          s.createBooking(dto([{ fullName: 'X', seatNumber: '7' }]), {
+            userId,
+            realm: 'PASSANGER',
+          }),
+        ),
+      ).toEqual({
+        error: 'UnauthorizedException',
+        status: 401,
+        message: 'Your session is no longer valid. Please log in again.',
+      });
+    }
+    expect(await counts()).toEqual(before);
+  });
+
+  it('a self booking sends only the passenger SMS; a proxy booking also tells the booker', async () => {
+    await s.starpayCallback({ billRefNo: 'ORD-F28-2', status: 'PAID' });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(mockedSendSMS.mock.calls).toHaveLength(1);
+    expect(mockedSendSMS.mock.calls[0][0]).toBe('0977000001');
+    expect(String(mockedSendSMS.mock.calls[0][1])).not.toContain('Booked by');
+
+    mockedSendSMS.mockClear();
+    await s.starpayCallback({ billRefNo: 'ORD-F28-4', status: 'PAID' });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const ref = (await bookingByOrderF28('ORD-F28-4')).bookingReference;
+    expect(
+      mockedSendSMS.mock.calls.map(([to, message]) => [
+        to,
+        String(message).replace(/Ticket no\. = \d{6}/, 'Ticket no. = <ticket>'),
+      ]),
+    ).toEqual([
+      [
+        '0977000003',
+        `Dear Mother. Booking ref. = ${ref}. Ticket no. = <ticket> and seat no. = 6. Booked by Hana Bekele.`,
+      ],
+      [
+        '0977000001',
+        `Your booking ${ref} is confirmed: 1 seat(s) (6) with Selam Bus, Addis Ababa -> Adama. Each passenger gets their ticket by SMS.`,
+      ],
+    ]);
+  });
+
+  const bookingByOrderF28 = (orderNumber: string) =>
+    prisma.booking.findFirstOrThrow({ where: { orderNumber } });
+
+  it("getMyBookings: the passenger's own bookings, newest first, paginated", async () => {
+    const page1 = await s.getMyBookings(hana, { page: 1, limit: 2 });
+    expect(page1.meta).toEqual({
+      limit: 2,
+      totalItems: 3,
+      totalPages: 2,
+      hasNextPage: true,
+      hasPreviousPage: false,
+      page: 1,
+    });
+    const page2 = await s.getMyBookings(hana, { page: 2, limit: 2 });
+    const all = [...page1.data, ...page2.data];
+    expect(all.map((b) => b.passengers.map((p) => p.seat))).toEqual([
+      ['6'],
+      ['4', '5'],
+      ['3'],
+    ]);
+    expect(all.map((b) => [b.bookingType, b.status])).toEqual([
+      ['proxy', 'confirmed'],
+      ['proxy', 'pending'],
+      ['self', 'confirmed'],
+    ]);
+    // ticket numbers are random
+    expect(
+      norm({
+        ...page2.data[0],
+        passengers: page2.data[0].passengers.map((p) => ({
+          ...p,
+          ticketNumber: p.ticketNumber && '<ticket>',
+        })),
+      }),
+    ).toMatchSnapshot();
+    expect(all[0].passengers[0]).toMatchObject({
+      passengerName: 'Mother',
+      phone: '0977000003',
+      ticketNumber: expect.stringMatching(/^\d{6}$/) as unknown as string,
+    });
+
+    // nobody else's bookings
+    expect((await s.getMyBookings(disabled, {})).meta.totalItems).toBe(0);
   });
 });

@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   HttpException,
   HttpStatus,
   Inject,
@@ -16,7 +17,12 @@ import { REDIS_CLIENT } from '../redis/redis.provider';
 import Redis from 'ioredis';
 import { PrismaService } from '../prisma/prisma.service';
 import { sendSMS } from '../util/send-message';
-import type { User } from '../generated/prisma/client';
+import { Prisma, type User } from '../generated/prisma/client';
+import { Realm, Role } from '../generated/prisma/enums';
+import {
+  normalizeEthiopianPhone,
+  phoneSpellings,
+} from '../common/ethiopian-phone';
 import {
   UserCompanyDetail,
   UserPublicRow,
@@ -55,6 +61,37 @@ const RESET_MAX_REQUESTS_PER_HOUR = 5;
 const RESET_REQUEST_REPLY =
   'If this phone number is registered, a one-time password has been sent to it.';
 const RESET_INVALID_CODE = 'The code is invalid or has expired.';
+
+/**
+ * Passenger sign-up (audit F28, user decision): a code by SMS, then the code,
+ * name and password. The same limits as a reset (F12). A phone number whose
+ * user has no password yet (a passenger user made at booking, F26) is claimed;
+ * one that already has an account is told by SMS to log in instead. The reply
+ * is the same either way.
+ */
+const REGISTER_REQUEST_REPLY =
+  'A message has been sent to this phone number. Follow it to finish signing up.';
+const REGISTER_ALREADY_SMS =
+  'This phone number already has an account. Log in, or use Forgot password to set a new password.';
+const REGISTER_ACCOUNT_EXISTS = 'This phone number already has an account.';
+const registerOtpKey = (phone: string) => `auth:register-otp:phone:${phone}`;
+const registerOtpAttemptsKey = (phone: string) =>
+  `auth:register-otp-attempts:phone:${phone}`;
+
+type SignUpUser = {
+  id: string;
+  password: string | null;
+  role: string;
+  realm: string;
+  enabled: boolean;
+};
+
+/** A user the sign-up may take over: a passenger with no password yet. */
+const claimable = (user: SignUpUser) =>
+  user.password === null &&
+  user.role === Role.PASSANGER &&
+  user.realm === Realm.PASSANGER &&
+  user.enabled;
 
 /**
  * Failed logins (audit F20): LOGIN_MAX_FAILURES wrong passwords for one phone
@@ -588,6 +625,160 @@ export class AuthService {
     );
 
     return { message: 'your password is successfully changed' };
+  }
+
+  /** The user with this phone number in any spelling (F26), if any. */
+  private findSignUpUser(phone: string): Promise<SignUpUser | null> {
+    return this.prisma.user.findFirst({
+      where: { phone: { in: phoneSpellings(phone) } },
+      select: {
+        id: true,
+        password: true,
+        role: true,
+        realm: true,
+        enabled: true,
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+  }
+
+  /** Sign-up step 1 (F28): a code for a new or claimable number. */
+  async registerRequest(rawPhone: string): Promise<{ message: string }> {
+    const phone = normalizeEthiopianPhone(String(rawPhone ?? ''));
+    const cooldown = await this.redis.set(
+      `auth:register:cooldown:phone:${phone}`,
+      '1',
+      'EX',
+      RESET_REQUEST_COOLDOWN_S,
+      'NX',
+    );
+    if (cooldown !== 'OK') {
+      throw new HttpException(
+        'Please wait a minute before asking for another code.',
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+    const countKey = `auth:register:requests:phone:${phone}`;
+    const requests = await this.redis.incr(countKey);
+    if (requests === 1) await this.redis.expire(countKey, 3600);
+    if (requests > RESET_MAX_REQUESTS_PER_HOUR) {
+      throw new HttpException(
+        'Too many sign-up requests. Please try again later.',
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+
+    const user = await this.findSignUpUser(phone);
+    if (user && !claimable(user)) {
+      // sendSMS never throws (F09) and logs its own failures.
+      void sendSMS(phone, REGISTER_ALREADY_SMS);
+    } else {
+      const otp = generateOtp();
+      // A new code replaces the previous one and gets fresh attempts.
+      await this.redis.set(registerOtpKey(phone), otp, 'EX', RESET_OTP_TTL_S);
+      await this.redis.del(registerOtpAttemptsKey(phone));
+      void sendSMS(
+        phone,
+        `Your sign-up code is ${otp}. It expires in 5 minutes.`,
+      );
+    }
+
+    return { message: REGISTER_REQUEST_REPLY };
+  }
+
+  /**
+   * Sign-up step 2 (F28): with the right code, the passenger account is made
+   * (or the passwordless passenger user of this number is taken over) and a
+   * session starts. 5 tries per code, counted before the comparison; the code
+   * works once.
+   */
+  async registerConfirm(input: {
+    phone: string;
+    otp: string;
+    firstName: string;
+    lastName: string;
+    password: string;
+  }): Promise<{ accessToken: string; refreshToken: string }> {
+    const phone = normalizeEthiopianPhone(String(input.phone ?? ''));
+    const otpKey = registerOtpKey(phone);
+    const attemptsKey = registerOtpAttemptsKey(phone);
+
+    const savedOtp = await this.redis.get(otpKey);
+    if (!savedOtp) {
+      throw new UnauthorizedException(RESET_INVALID_CODE);
+    }
+    const attempts = await this.redis.incr(attemptsKey);
+    if (attempts === 1) await this.redis.expire(attemptsKey, RESET_OTP_TTL_S);
+    if (attempts > RESET_MAX_ATTEMPTS_PER_CODE) {
+      await this.redis.del(otpKey);
+      throw new UnauthorizedException(RESET_INVALID_CODE);
+    }
+    if (!sameCode(savedOtp, String(input.otp ?? ''))) {
+      if (attempts === RESET_MAX_ATTEMPTS_PER_CODE) {
+        await this.redis.del(otpKey);
+      }
+      throw new UnauthorizedException(RESET_INVALID_CODE);
+    }
+    // Single use: only the request that deletes the code may use it.
+    if ((await this.redis.del(otpKey)) !== 1) {
+      throw new UnauthorizedException(RESET_INVALID_CODE);
+    }
+    await this.redis.del(attemptsKey);
+
+    const hashedPassword = await bcrypt.hash(
+      input.password,
+      await bcrypt.genSalt(),
+    );
+    const data = {
+      firstName: input.firstName.trim(),
+      lastName: input.lastName.trim(),
+      password: hashedPassword,
+      passwordHistory: [hashedPassword],
+      passwordSet: true,
+    };
+
+    const claim = async (): Promise<User> => {
+      const existing = await this.findSignUpUser(phone);
+      if (!existing) {
+        return this.prisma.user.create({
+          data: {
+            ...data,
+            phone,
+            role: Role.PASSANGER,
+            realm: Realm.PASSANGER,
+          },
+        });
+      }
+      if (!claimable(existing)) {
+        throw new ConflictException(REGISTER_ACCOUNT_EXISTS);
+      }
+      // Only while it still has no password: two confirmations cannot both win.
+      const taken = await this.prisma.user.updateMany({
+        where: { id: existing.id, password: null },
+        data,
+      });
+      if (taken.count !== 1) {
+        throw new ConflictException(REGISTER_ACCOUNT_EXISTS);
+      }
+      return this.prisma.user.findUniqueOrThrow({ where: { id: existing.id } });
+    };
+
+    let user: User;
+    try {
+      user = await claim();
+    } catch (error) {
+      // Created at the same moment (a booking, F26, or another sign-up).
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        user = await claim();
+      } else {
+        throw error;
+      }
+    }
+
+    return this.startSession(user);
   }
 
   async logout(id: string): Promise<{ message: string }> {

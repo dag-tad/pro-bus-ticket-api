@@ -18,6 +18,7 @@ import { AccessTokenJWTGuard } from './guard/access-token-jwt.guard';
 import { ChangePasswordDto } from '../dto/change-password.dto';
 import { RequestResetPasswordDto } from '../dto/request-reset-password.dto';
 import { VerifyResetPasswordDto } from '../dto/verify-reset-password.dto';
+import { RegisterConfirmDto, RegisterRequestDto } from '../dto/register.dto';
 import { ApiBody, ApiOperation, ApiResponse } from '@nestjs/swagger';
 import type { Response } from 'express';
 import { RequireAccess } from 'src/decorators/access.decorator';
@@ -161,6 +162,30 @@ export class AuthController {
     const { userId } = req.user;
 
     return await this.authService.logout(userId);
+  }
+
+  @Post('register/request')
+  @ApiOperation({
+    summary: 'Passenger sign-up, step 1: send a code to the phone (F28)',
+  })
+  async registerRequest(
+    @Body() body: RegisterRequestDto,
+  ): Promise<{ message: string }> {
+    return await this.authService.registerRequest(body.phone);
+  }
+
+  @Post('register/confirm')
+  @ApiOperation({
+    summary:
+      'Passenger sign-up, step 2: code, name and password; starts a session (F28)',
+  })
+  async registerConfirm(
+    @Body() body: RegisterConfirmDto,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<{ success: boolean }> {
+    const tokens = await this.authService.registerConfirm(body);
+    setSessionCookies(response, tokens);
+    return { success: true };
   }
 
   @Post('reset-password-request')
