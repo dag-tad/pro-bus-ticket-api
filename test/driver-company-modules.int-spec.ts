@@ -1086,3 +1086,19 @@ describe('F16c: a company admin reaches only their own company drivers', () => {
     ).toMatchObject({ status: 403 });
   });
 });
+
+// ---------------------------------------------------------------- F16e
+
+describe('F16e: a company admin lists only their own company', () => {
+  it('company scope: own company only (also when searching); a super admin sees all', async () => {
+    const own = normPage(await s.companies.findAll(page(), ids.company1));
+    expect(own.data.map((c) => c.id)).toEqual(['<company1>']);
+    expect(own.meta.totalItems).toBe(1);
+    const searched = normPage(
+      await s.companies.findAll(page({ search: 'sky' }), ids.company1),
+    );
+    expect(searched.data).toEqual([]);
+    const all = normPage(await s.companies.findAll(page(), null));
+    expect(all.meta.totalItems).toBeGreaterThan(1);
+  });
+});

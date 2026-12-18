@@ -297,9 +297,11 @@ export class TripService {
       return new NotFoundException(`Company not found.`);
     }
 
+    // The bus, driver and route must belong to the trip's company (F16): another
+    // company's is reported as not found.
     const existingBus = _trip.busId
-      ? await this.prisma.bus.findUnique({
-          where: { id: _trip.busId },
+      ? await this.prisma.bus.findFirst({
+          where: { id: _trip.busId, companyId: existingCompany.id },
           include: { model: true },
         })
       : null;
@@ -309,7 +311,9 @@ export class TripService {
     }
 
     const existingDriver = _trip.driverId
-      ? await this.prisma.driver.findUnique({ where: { id: _trip.driverId } })
+      ? await this.prisma.driver.findFirst({
+          where: { id: _trip.driverId, companyId: existingCompany.id },
+        })
       : null;
 
     if (!existingDriver) {
@@ -319,7 +323,9 @@ export class TripService {
     }
 
     const existingRoute = _trip.routeId
-      ? await this.prisma.route.findUnique({ where: { id: _trip.routeId } })
+      ? await this.prisma.route.findFirst({
+          where: { id: _trip.routeId, companyId: existingCompany.id },
+        })
       : null;
 
     if (!existingRoute) {

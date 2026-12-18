@@ -12,6 +12,7 @@ import { PrismaService } from 'src/prisma/prisma.service';
 import { Prisma } from 'src/generated/prisma/client';
 import { buildPaginatedResponse, toSkipTake } from 'src/common/pagination';
 import { resolveSort } from 'src/common/sorting';
+import { companyFilter } from 'src/common/company-scope';
 import { formatDecimal } from 'src/prisma/decimal';
 import { regionFromPrisma } from 'src/prisma/region';
 
@@ -178,8 +179,14 @@ function updatedByResponse(user: RouteDetailRow['updatedBy']) {
 export class RouteService {
   constructor(private readonly prisma: PrismaService) {}
 
+  /**
+   * `companyId` is the caller's scope (F16): null for a super admin (every
+   * company), the own company for company staff. The same holds for the count,
+   * the detail, update and status below.
+   */
   async getRoutes(
     options: PaginationDto,
+    companyId: string | null = null,
   ): Promise<PaginatedResponse<RouteResponseDTO>> {
     const { page = 1, limit = 10, search, sortBy, sortOrder } = options;
     const orderBy = resolveSort(
@@ -193,6 +200,7 @@ export class RouteService {
     // 500); search the origin and destination city names instead.
     const where: Prisma.RouteWhereInput = search
       ? {
+          ...companyFilter(companyId),
           OR: [
             {
               originCity: {
@@ -206,7 +214,7 @@ export class RouteService {
             },
           ],
         }
-      : {};
+      : companyFilter(companyId);
 
     const [rows, totalItems] = await this.prisma.$transaction([
       this.prisma.route.findMany({
@@ -252,15 +260,18 @@ export class RouteService {
     return buildPaginatedResponse(data, totalItems, page, limit);
   }
 
-  async countRoutes(): Promise<number> {
-    return this.prisma.route.count({ where: { isActive: true } });
+  async countRoutes(companyId: string | null = null): Promise<number> {
+    return this.prisma.route.count({
+      where: { isActive: true, ...companyFilter(companyId) },
+    });
   }
 
   async getRouteDetail(
     id: string,
+    companyId: string | null = null,
   ): Promise<RouteResponseDTO & { duration: number }> {
-    const route = await this.prisma.route.findUnique({
-      where: { id },
+    const route = await this.prisma.route.findFirst({
+      where: { id, ...companyFilter(companyId) },
       include: routeDetailInclude,
     });
 
@@ -354,10 +365,12 @@ export class RouteService {
         return new ForbiddenException(`Forbbiden or session timeout`);
       }
 
+      // Per company (F16, user decision): other companies may run the same pair.
       const existingRoute = await this.prisma.route.findFirst({
         where: {
           originCityId: route.origin,
           destinationCityId: route.destination,
+          companyId,
         },
         select: { id: true },
       });
@@ -393,6 +406,7 @@ export class RouteService {
     userId: string;
     id: string;
     route: CreateRouteDto;
+    companyId?: string | null;
   }): Promise<
     RouteRecord | null | ForbiddenException | BadRequestException | undefined
   > {
@@ -405,8 +419,8 @@ export class RouteService {
         return new ForbiddenException(`Forbbiden or session timeout`);
       }
 
-      const existingRoute = await this.prisma.route.findUnique({
-        where: { id },
+      const existingRoute = await this.prisma.route.findFirst({
+        where: { id, ...companyFilter(data.companyId ?? null) },
         select: { id: true },
       });
       if (!existingRoute) {
@@ -436,13 +450,14 @@ export class RouteService {
   async toggleRouteStatus(
     id: string,
     userId: string,
+    companyId: string | null = null,
   ): Promise<RouteRecord | null> {
     if (!(await this.userExists(userId))) {
       throw new NotFoundException(`Invalid user`);
     }
 
-    const route = await this.prisma.route.findUnique({
-      where: { id },
+    const route = await this.prisma.route.findFirst({
+      where: { id, ...companyFilter(companyId) },
       select: { isActive: true },
     });
     if (!route) {

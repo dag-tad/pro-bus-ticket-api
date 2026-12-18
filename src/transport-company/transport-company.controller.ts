@@ -40,6 +40,7 @@ import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
 import { UpdateTransportCompanyDTO } from 'src/dto/update-transport-company.dto';
 import { TransportCompanyResponse } from 'src/prisma/selects';
 import type { UserActor } from 'src/user/user.service';
+import { companyScopeOf } from 'src/common/company-scope';
 
 @ApiTags('transport-company')
 @Controller('transport-company')
@@ -53,8 +54,12 @@ export class TransportCompanyController {
     [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
   )
   @Get()
-  async findAll(@Query(new NormalizeQueryPipe()) options: PaginationDto) {
-    return await this.service.findAll(options);
+  async findAll(
+    @Query(new NormalizeQueryPipe()) options: PaginationDto,
+    @CurrentUser() actor: UserActor,
+  ) {
+    // A company admin lists only their own company (F16).
+    return await this.service.findAll(options, companyScopeOf(actor));
   }
 
   @Get(':id')

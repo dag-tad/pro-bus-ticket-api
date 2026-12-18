@@ -1001,3 +1001,92 @@ describe('companyScopeOf', () => {
     ).toThrow('Your account is not linked to a company.');
   });
 });
+
+// ---------------------------------------------------------------- F16d
+
+describe('F16d: a company admin reaches only their own company routes', () => {
+  // route1 (Addis -> Adama) belongs to company1, route2 (Adama -> Hawassa) to company2.
+  const routeRow = (id: string) =>
+    prisma.route.findUniqueOrThrow({
+      where: { id },
+      select: { isActive: true, price: true, description: true },
+    });
+
+  it('list, count and detail cover the own company only; a super admin sees all', async () => {
+    const ids1 = (
+      await s.route.getRoutes(page({ limit: 50 }), ids.company1)
+    ).data.map((r) => r.id);
+    expect(ids1).toContain(ids.route1);
+    expect(ids1).not.toContain(ids.route2);
+    const all = (await s.route.getRoutes(page({ limit: 50 }), null)).data.map(
+      (r) => r.id,
+    );
+    expect(all).toEqual(expect.arrayContaining([ids.route1, ids.route2]));
+    // A search for Hawassa does not reach company2's Adama -> Hawassa route.
+    expect(
+      (
+        await s.route.getRoutes(page({ search: 'hawas' }), ids.company1)
+      ).data.map((r) => r.id),
+    ).not.toContain(ids.route2);
+
+    const active = await prisma.route.count({
+      where: { isActive: true, companyId: ids.company1 },
+    });
+    expect(await s.route.countRoutes(ids.company1)).toBe(active);
+
+    expect(
+      await errorOf(() => s.route.getRouteDetail(ids.route2, ids.company1)),
+    ).toMatchObject({ status: 404 });
+    expect((await s.route.getRouteDetail(ids.route2, null)).id).toBe(
+      ids.route2,
+    );
+  });
+
+  it('update and status of another company route change nothing', async () => {
+    const before = await routeRow(ids.route2);
+    expect(
+      norm(
+        await s.route.update({
+          userId: ids.admin,
+          id: ids.route2,
+          companyId: ids.company1,
+          route: newRoute({ description: 'HIJACK', fare: 1 }),
+        }),
+      ),
+    ).toMatchObject({ message: 'Route not found' });
+    expect(
+      await errorOf(() =>
+        s.route.toggleRouteStatus(ids.route2, ids.admin, ids.company1),
+      ),
+    ).toMatchObject({ status: 404 });
+    expect(await routeRow(ids.route2)).toEqual(before);
+  });
+
+  it('the duplicate check is per company: another company may run the same city pair', async () => {
+    // company1 already has Addis -> Adama (route1).
+    expect(
+      norm(
+        await s.route.create({
+          userId: ids.admin,
+          companyId: ids.company1,
+          route: newRoute({
+            origin: ids.cityAddis,
+            destination: ids.cityAdama,
+          }),
+        }),
+      ),
+    ).toMatchObject({ message: 'Route already exists' });
+    const created = (await s.route.create({
+      userId: ids.admin,
+      companyId: ids.company2,
+      route: newRoute({
+        origin: ids.cityAddis,
+        destination: ids.cityAdama,
+        originTerminalId: ids.terminalAddis,
+        destinationTerminalId: ids.terminalAdama,
+      }),
+    })) as { id: string; companyId: string };
+    expect(created.companyId).toBe(ids.company2);
+    await prisma.route.delete({ where: { id: created.id } });
+  });
+});
