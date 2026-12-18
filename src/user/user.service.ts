@@ -1,9 +1,12 @@
 import {
   BadRequestException,
   ForbiddenException,
+  Inject,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import Redis from 'ioredis';
+import { REDIS_CLIENT } from 'src/redis/redis.provider';
 import * as bcrypt from 'bcrypt';
 import { CreateUserDTO } from '../dto/create-user.dto';
 import { PaginationDto } from 'src/dto/pagination.dto';
@@ -177,19 +180,40 @@ function assertCanEditUser(
   actor: UserActor,
   target: { companyId: string | null; role: string } | null,
 ): asserts target is { companyId: string | null; role: string } {
-  const actorIsSuperAdmin = isSuperAdminActor(actor);
-  if (!actorIsSuperAdmin && !isCompanyAdminActor(actor)) {
-    throw new ForbiddenException('You are not allowed to edit users.');
-  }
-  const inReach =
-    !!target &&
-    (actorIsSuperAdmin ||
-      (target.companyId === actor.companyId &&
-        target.role !== (ROLE.SUPER_ADMIN as string)));
-  if (!inReach) {
+  if (!userInReach(actor, target, 'edit')) {
     throw new BadRequestException(`User not found.`);
   }
 }
+
+/**
+ * Whether the actor may see or manage the user (F11, F16): a super admin any
+ * user; a company admin the users of their own company, never a super admin.
+ * Anyone else gets 403. Callers answer "not found" when this is false, so a
+ * user out of reach looks the same as an unknown id.
+ */
+function userInReach(
+  actor: UserActor,
+  target: { companyId: string | null; role: string } | null,
+  action: 'edit' | 'view',
+): boolean {
+  const actorIsSuperAdmin = isSuperAdminActor(actor);
+  if (!actorIsSuperAdmin && !isCompanyAdminActor(actor)) {
+    throw new ForbiddenException(`You are not allowed to ${action} users.`);
+  }
+  return (
+    !!target &&
+    (actorIsSuperAdmin ||
+      (target.companyId === actor.companyId &&
+        target.role !== (ROLE.SUPER_ADMIN as string)))
+  );
+}
+
+/** Redis keys of a user's session (see AuthService). */
+const sessionKeys = (userId: string) => [
+  `auth:refreshToken:user:${userId}`,
+  `auth:accessToken:user:${userId}`,
+  `auth:otp:user:${userId}`,
+];
 
 /**
  * A role changes only within its realm (F11): company roles among themselves;
@@ -222,7 +246,10 @@ function userUpdateData(data: UpdateUserDTO): Prisma.UserUncheckedUpdateInput {
 
 @Injectable()
 export class UserService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Inject(REDIS_CLIENT) private readonly redis: Redis,
+  ) {}
 
   async createUser({
     actor,
@@ -330,24 +357,35 @@ export class UserService {
     return { generatedMaps: [], raw: [], affected: count };
   }
 
+  /**
+   * Enables or disables a user (audit F16; user decisions 2026-12-18): same
+   * reach as edit, never your own account. Disabling ends the user's sessions
+   * (refresh token, stored access token and login code are deleted).
+   */
   async updateUserStatus(
+    actor: UserActor,
     userId: string,
-    updatedById: string,
   ): Promise<UpdateResultResponse> {
-    void updatedById;
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
-      select: { enabled: true },
+      select: { enabled: true, companyId: true, role: true },
     });
 
-    if (!user) {
-      throw new BadRequestException(`User not found.`);
+    assertCanEditUser(actor, user);
+    if (userId === actor.userId) {
+      throw new BadRequestException(
+        'You cannot change the status of your own account.',
+      );
     }
 
     const { count } = await this.prisma.user.updateMany({
       where: { id: userId },
       data: { enabled: !user.enabled },
     });
+
+    if (count > 0 && user.enabled) {
+      await this.redis.del(...sessionKeys(userId));
+    }
 
     return { generatedMaps: [], raw: [], affected: count };
   }
@@ -417,13 +455,17 @@ export class UserService {
     return await this.prisma.user.count({ where: { companyId } });
   }
 
-  async getUserDetail(id: string): Promise<UserCompanyDetail> {
+  /** Same reach as edit (F16): out of reach is the same 404 as unknown. */
+  async getUserDetail(
+    actor: UserActor,
+    id: string,
+  ): Promise<UserCompanyDetail> {
     const user = await this.prisma.user.findUnique({
       where: { id },
       select: userCompanySelect,
     });
 
-    if (!user) {
+    if (!userInReach(actor, user, 'view') || !user) {
       throw new NotFoundException(`User with id = ${id} not found.`);
     }
 

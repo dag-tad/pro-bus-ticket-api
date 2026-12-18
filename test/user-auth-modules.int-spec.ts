@@ -101,7 +101,7 @@ const redis = new FakeRedis();
 // normalization); since step 4d the services run on Prisma.
 function buildServices(client: PrismaService): Services {
   return {
-    users: new UserService(client),
+    users: new UserService(client, redis as unknown as Redis),
     auth: new AuthService(client, jwt, redis as unknown as Redis),
   };
 }
@@ -474,11 +474,13 @@ describe('UserService reads', () => {
 
   it('getUserDetail: company user, user without company, not found', async () => {
     expect(
-      norm(await s.users.getUserDetail(ids.companyAdmin)),
+      norm(await s.users.getUserDetail(superAdmin, ids.companyAdmin)),
     ).toMatchSnapshot();
-    expect(norm(await s.users.getUserDetail(ids.admin))).toMatchSnapshot();
     expect(
-      await errorOf(() => s.users.getUserDetail(randomUUID())),
+      norm(await s.users.getUserDetail(superAdmin, ids.admin)),
+    ).toMatchSnapshot();
+    expect(
+      await errorOf(() => s.users.getUserDetail(superAdmin, randomUUID())),
     ).toMatchSnapshot();
   });
 
@@ -679,9 +681,9 @@ describe('UserService writes', () => {
   });
 
   it('updateUserStatus: toggles enabled; not found', async () => {
-    const first = await s.users.updateUserStatus(ids.sales2, ids.admin);
+    const first = await s.users.updateUserStatus(superAdmin, ids.sales2);
     const afterFirst = (await visibleRow(ids.sales2)).enabled;
-    const second = await s.users.updateUserStatus(ids.sales2, ids.admin);
+    const second = await s.users.updateUserStatus(superAdmin, ids.sales2);
     const afterSecond = (await visibleRow(ids.sales2)).enabled;
     expect({
       first: norm(first),
@@ -690,7 +692,7 @@ describe('UserService writes', () => {
       afterSecond,
     }).toMatchSnapshot();
     expect(
-      await errorOf(() => s.users.updateUserStatus(randomUUID(), ids.admin)),
+      await errorOf(() => s.users.updateUserStatus(superAdmin, randomUUID())),
     ).toMatchSnapshot();
   });
 });
@@ -1429,5 +1431,99 @@ describe('F12: password reset cannot be brute-forced or used to probe numbers', 
         s.auth.VerifyResetPasswordRequest('Next#3', PHONE, second),
       ),
     ).toBe('no error');
+  });
+});
+
+// ---------------------------------------------------------------- F16a
+
+describe('F16a: user status and detail stay within the admin company', () => {
+  const enabledOf = async (id: string) =>
+    (
+      await prisma.user.findUniqueOrThrow({
+        where: { id },
+        select: { enabled: true },
+      })
+    ).enabled;
+  const driver = {
+    userId: ids.sales1,
+    role: 'DRIVER',
+    realm: 'TRANSPORT_COMPANY',
+    companyId: ids.company1,
+  };
+
+  it('a company admin toggles staff of their own company only', async () => {
+    const before = await enabledOf(ids.sales2);
+    await s.users.updateUserStatus(companyAdmin, ids.sales2);
+    expect(await enabledOf(ids.sales2)).toBe(!before);
+    await s.users.updateUserStatus(companyAdmin, ids.sales2);
+    expect(await enabledOf(ids.sales2)).toBe(before);
+
+    for (const target of [ids.sales3, ids.admin, randomUUID()]) {
+      const was = await prisma.user.findUnique({
+        where: { id: target },
+        select: { enabled: true },
+      });
+      expect(
+        await errorOf(() => s.users.updateUserStatus(companyAdmin, target)),
+      ).toEqual({
+        error: 'BadRequestException',
+        status: 400,
+        message: 'User not found.',
+      });
+      if (was) expect(await enabledOf(target)).toBe(was.enabled);
+    }
+  });
+
+  it('nobody changes their own status; other roles get 403', async () => {
+    for (const actor of [superAdmin, companyAdmin]) {
+      expect(
+        await errorOf(() => s.users.updateUserStatus(actor, actor.userId)),
+      ).toEqual({
+        error: 'BadRequestException',
+        status: 400,
+        message: 'You cannot change the status of your own account.',
+      });
+      expect(await enabledOf(actor.userId)).toBe(true);
+    }
+    expect(
+      await errorOf(() => s.users.updateUserStatus(driver, ids.sales2)),
+    ).toMatchObject({ error: 'ForbiddenException', status: 403 });
+  });
+
+  it('disabling ends the user sessions; enabling leaves them alone', async () => {
+    const keys = [
+      `auth:refreshToken:user:${ids.sales2}`,
+      `auth:accessToken:user:${ids.sales2}`,
+      `auth:otp:user:${ids.sales2}`,
+    ];
+    if (!(await enabledOf(ids.sales2))) {
+      await s.users.updateUserStatus(superAdmin, ids.sales2);
+    }
+    for (const key of keys) await redis.set(key, 'live');
+    await s.users.updateUserStatus(superAdmin, ids.sales2);
+    expect(await enabledOf(ids.sales2)).toBe(false);
+    for (const key of keys) expect(await redis.get(key)).toBeNull();
+
+    await redis.set(keys[0], 'new-login');
+    await s.users.updateUserStatus(superAdmin, ids.sales2);
+    expect(await enabledOf(ids.sales2)).toBe(true);
+    expect(await redis.get(keys[0])).toBe('new-login');
+  });
+
+  it('a company admin sees users of their own company only; others are not found', async () => {
+    expect((await s.users.getUserDetail(companyAdmin, ids.sales1)).id).toBe(
+      ids.sales1,
+    );
+    for (const target of [ids.sales3, ids.admin]) {
+      expect(
+        await errorOf(() => s.users.getUserDetail(companyAdmin, target)),
+      ).toMatchObject({ error: 'NotFoundException', status: 404 });
+    }
+    expect((await s.users.getUserDetail(superAdmin, ids.sales3)).id).toBe(
+      ids.sales3,
+    );
+    expect(
+      await errorOf(() => s.users.getUserDetail(driver, ids.sales1)),
+    ).toMatchObject({ error: 'ForbiddenException', status: 403 });
   });
 });
