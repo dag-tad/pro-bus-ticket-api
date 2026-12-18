@@ -723,10 +723,22 @@ describe('AuthService profile and lookups', () => {
 });
 
 describe('AuthService login', () => {
-  it('unknown phone and disabled account', async () => {
+  it('unknown phone and disabled account (F20: same reply as a wrong password)', async () => {
+    const invalid = {
+      thrown: {
+        error: 'UnauthorizedException',
+        status: 401,
+        message: 'Invalid phone number or password',
+      },
+    };
     expect(
       await settle(() => s.auth.login({ phone: '0999999999', password: 'x' })),
-    ).toMatchSnapshot();
+    ).toEqual(invalid);
+    // disabled account, wrong password: nothing tells it is disabled
+    expect(
+      await settle(() => s.auth.login({ phone: '0911000005', password: 'x' })),
+    ).toEqual(invalid);
+    // disabled account, right password: told it is blocked
     expect(
       await settle(() =>
         s.auth.login({ phone: '0911000005', password: PASSWORDS.current }),
@@ -747,9 +759,7 @@ describe('AuthService login', () => {
     expect(redis.store.get(`auth:refreshToken:user:${ids.companyAdmin}`)).toBe(
       result.refreshToken,
     );
-    expect(
-      redis.store.has(`auth:login-attempt-count:user:${ids.companyAdmin}`),
-    ).toBe(false);
+    expect(redis.store.has('auth:login-failures:phone:0911000001')).toBe(false);
   });
 
   it('success with 2FA: only an OTP token, no session (F17)', async () => {
@@ -880,22 +890,67 @@ describe('AuthService login', () => {
     }
   });
 
-  it('wrong passwords: temporary lock, then the account is blocked', async () => {
-    const attempt = () =>
-      settle(() => s.auth.login({ phone: '0911000007', password: 'wrong' }));
-    const lockKey = `auth:temporary-lock:user:${ids.lockme}`;
-    const outcomes: unknown[] = [];
-    for (let i = 0; i < 4; i++) outcomes.push(await attempt());
-    // the temporary lock expires (the fake redis has no expiry)
+  it('wrong passwords: 5 lock the number for a while, never the account (F20)', async () => {
+    const lockKey = 'auth:login-lock:phone:0911000007';
+    const failuresKey = 'auth:login-failures:phone:0911000007';
+    const attempt = (password = 'wrong') =>
+      settle(() => s.auth.login({ phone: '0911000007', password }));
+    const invalid = {
+      thrown: {
+        error: 'UnauthorizedException',
+        status: 401,
+        message: 'Invalid phone number or password',
+      },
+    };
+    const locked = {
+      thrown: {
+        error: 'HttpException',
+        status: 429,
+        message: 'Too many failed login attempts. Please try again later.',
+      },
+    };
+
+    // a success clears the count
+    for (let i = 0; i < 4; i++) expect(await attempt()).toEqual(invalid);
+    expect(redis.store.get(failuresKey)).toBe('4');
+    expect(await attempt(PASSWORDS.current)).toMatchObject({
+      value: { success: true },
+    });
+    expect(redis.store.has(failuresKey)).toBe(false);
+
+    // 5 in a row lock the number; the right password is refused too
+    for (let i = 0; i < 4; i++) expect(await attempt()).toEqual(invalid);
+    expect(await attempt()).toEqual(locked);
+    expect(redis.store.has(lockKey)).toBe(true);
+    expect(await attempt()).toEqual(locked);
+    expect(await attempt(PASSWORDS.current)).toEqual(locked);
+
+    // the account itself is untouched
+    const row = await prisma.user.findUniqueOrThrow({
+      where: { id: ids.lockme },
+      select: { enabled: true, lockedReason: true },
+    });
+    expect(row).toEqual({ enabled: true, lockedReason: null });
+
+    // the lock ends by itself (the fake redis has no expiry)
     redis.store.delete(lockKey);
-    for (let i = 0; i < 5; i++) outcomes.push(await attempt());
-    expect(outcomes).toMatchSnapshot();
-    expect(await visibleRow(ids.lockme)).toMatchSnapshot();
-    expect(
-      await settle(() =>
-        s.auth.login({ phone: '0911000007', password: PASSWORDS.current }),
-      ),
-    ).toMatchSnapshot();
+    expect(await attempt(PASSWORDS.current)).toMatchObject({
+      value: { success: true },
+    });
+  });
+
+  it('an unknown number is locked the same way (F20)', async () => {
+    const attempt = () =>
+      settle(() => s.auth.login({ phone: ' 0988000000 ', password: 'x' }));
+    const statuses: unknown[] = [];
+    for (let i = 0; i < 6; i++) {
+      statuses.push(
+        ((await attempt()) as { thrown: { status: number } }).thrown.status,
+      );
+    }
+    expect(statuses).toEqual([401, 401, 401, 401, 429, 429]);
+    expect(redis.store.has('auth:login-lock:phone:0988000000')).toBe(true);
+    redis.store.delete('auth:login-lock:phone:0988000000');
   });
 });
 

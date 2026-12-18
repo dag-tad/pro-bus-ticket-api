@@ -56,6 +56,26 @@ const RESET_REQUEST_REPLY =
   'If this phone number is registered, a one-time password has been sent to it.';
 const RESET_INVALID_CODE = 'The code is invalid or has expired.';
 
+/**
+ * Failed logins (audit F20): LOGIN_MAX_FAILURES wrong passwords for one phone
+ * number within LOGIN_FAILURE_WINDOW_S lock logins for that number for
+ * LOGIN_LOCK_S, registered or not. An account is never disabled for it.
+ */
+const LOGIN_MAX_FAILURES = 5;
+const LOGIN_FAILURE_WINDOW_S = 900;
+const LOGIN_LOCK_S = 900;
+const LOGIN_INVALID = 'Invalid phone number or password';
+const LOGIN_LOCKED = 'Too many failed login attempts. Please try again later.';
+const loginFailuresKey = (phone: string) =>
+  `auth:login-failures:phone:${phone}`;
+const loginLockKey = (phone: string) => `auth:login-lock:phone:${phone}`;
+
+/**
+ * Compared against when the phone number is unknown, so the reply takes as
+ * long as for a registered number.
+ */
+const UNKNOWN_USER_HASH = bcrypt.hashSync('unknown-user', 10);
+
 /** Login (2FA) code limits (audit F17). */
 const LOGIN_OTP_TTL_S = 300;
 const LOGIN_OTP_MAX_ATTEMPTS = 5;
@@ -123,104 +143,78 @@ export class AuthService {
     | { otpToken: string; success: boolean }
     | HttpException
   > {
+    const phone = String(loginDTO.phone ?? '').trim();
+
+    // A locked number is refused before the password is checked, even the
+    // right one; the lock ends by itself.
+    if (await this.redis.get(loginLockKey(phone))) {
+      throw new HttpException(LOGIN_LOCKED, HttpStatus.TOO_MANY_REQUESTS);
+    }
+
     const user = await this.prisma.user.findUnique({
       where: { phone: loginDTO.phone },
     });
 
-    if (!user) {
-      throw new UnauthorizedException('Incorrect credentials.');
+    const passwordMatched = user
+      ? await bcrypt.compare(
+          loginDTO.password,
+          // a null password fails the comparison, as it did under TypeORM
+          user.password as string,
+        )
+      : await bcrypt.compare(loginDTO.password, UNKNOWN_USER_HASH);
+
+    // Unknown number and wrong password get the same reply (F20).
+    if (!user || !passwordMatched) {
+      const failuresKey = loginFailuresKey(phone);
+      const failures = await this.redis.incr(failuresKey);
+      if (failures === 1) {
+        await this.redis.expire(failuresKey, LOGIN_FAILURE_WINDOW_S);
+      }
+      if (failures >= LOGIN_MAX_FAILURES) {
+        await this.redis.set(loginLockKey(phone), '1', 'EX', LOGIN_LOCK_S);
+        await this.redis.del(failuresKey);
+        throw new HttpException(LOGIN_LOCKED, HttpStatus.TOO_MANY_REQUESTS);
+      }
+      throw new UnauthorizedException(LOGIN_INVALID);
     }
 
+    await this.redis.del(loginFailuresKey(phone));
+
+    // Told only to someone who knows the password.
     if (!user.enabled) {
       throw new UnauthorizedException(
         'Your account has been blocked. Please contact the administrator.',
       );
     }
 
-    const loginAttemptKey = `auth:login-attempt-count:user:${user.id}`;
-    const temporaryLockKey = `auth:temporary-lock:user:${user.id}`;
-    const blockUserKey = `auth:block-user:user:${user.id}`;
+    if (user.enable2FA) {
+      // No session yet (F17): only a short-lived token that can do nothing
+      // but verify the code sent to the user's phone.
+      const otp = generateOtp();
+      await this.redis.set(loginOtpKey(user.id), otp, 'EX', LOGIN_OTP_TTL_S);
+      await this.redis.del(loginOtpAttemptsKey(user.id));
 
-    const temporaryLocked = (await this.redis.get(
-      temporaryLockKey,
-    )) as unknown as boolean;
-
-    const loginAttemptCount = await this.redis.incr(loginAttemptKey);
-    this.redis.expire(loginAttemptKey, 180);
-
-    if (temporaryLocked) {
-      throw new UnauthorizedException(
-        'You are temporarly locked. Please try again later.',
+      const sent = await sendSMS(
+        user.phone,
+        `Your one time password is ${otp}. Use this to login`,
       );
+      if (!sent) {
+        await this.redis.del(loginOtpKey(user.id));
+        throw new ServiceUnavailableException(
+          'The login code could not be sent. Please try again.',
+        );
+      }
+
+      return {
+        otpToken: this.jwtService.sign(
+          { sub: user.id, purpose: 'otp' },
+          { expiresIn: LOGIN_OTP_TTL_S },
+        ),
+        success: true,
+      };
     }
 
-    const passwordMatched = await bcrypt.compare(
-      loginDTO.password,
-      // a null password fails the comparison, as it did under TypeORM
-      user.password as string,
-    );
-
-    if (passwordMatched) {
-      if (user.enable2FA) {
-        // No session yet (F17): only a short-lived token that can do nothing
-        // but verify the code sent to the user's phone.
-        const otp = generateOtp();
-        await this.redis.set(loginOtpKey(user.id), otp, 'EX', LOGIN_OTP_TTL_S);
-        await this.redis.del(loginOtpAttemptsKey(user.id));
-
-        const sent = await sendSMS(
-          user.phone,
-          `Your one time password is ${otp}. Use this to login`,
-        );
-        if (!sent) {
-          await this.redis.del(loginOtpKey(user.id));
-          throw new ServiceUnavailableException(
-            'The login code could not be sent. Please try again.',
-          );
-        }
-
-        return {
-          otpToken: this.jwtService.sign(
-            { sub: user.id, purpose: 'otp' },
-            { expiresIn: LOGIN_OTP_TTL_S },
-          ),
-          success: true,
-        };
-      }
-
-      return { ...(await this.startSession(user)), success: true };
-    } else {
-      const userBlocked = (await this.redis.get(
-        blockUserKey,
-      )) as unknown as boolean;
-      if (loginAttemptCount === 3 && !temporaryLocked && !userBlocked) {
-        await this.redis.set(temporaryLockKey, 'true');
-        await this.redis.expire(temporaryLockKey, 60);
-
-        await this.redis.set(blockUserKey, 'true');
-
-        await this.redis.set(loginAttemptKey, 0);
-
-        throw new UnauthorizedException(
-          'You are temporarly locked. Please try again later.',
-        );
-      } else if (loginAttemptCount === 5 && userBlocked) {
-        await this.prisma.user.update({
-          where: { id: user.id },
-          data: { enabled: false, lockedReason: 'Too many login attempt' },
-        });
-
-        throw new UnauthorizedException(
-          'Your account has been blocked. Please contact the administrator.',
-        );
-      }
-
-      if (loginAttemptCount === 3) {
-        await this.redis.expire(loginAttemptKey, 500);
-      } else if (loginAttemptCount === 5) {
-      }
-      throw new UnauthorizedException('Invalid phone number or password');
-    }
+    return { ...(await this.startSession(user)), success: true };
   }
 
   /**
@@ -265,8 +259,7 @@ export class AuthService {
   }
 
   /**
-   * Issues an access and a refresh token, keeps the refresh token in Redis and
-   * clears the failed-login counters.
+   * Issues an access and a refresh token and keeps the refresh token in Redis.
    */
   private async startSession(
     user: User,
@@ -285,12 +278,6 @@ export class AuthService {
     );
 
     await this.redis.set(refreshKey(sub), refreshToken, 'EX', REFRESH_TTL_S);
-
-    await this.redis.del(
-      `auth:login-attempt-count:user:${sub}`,
-      `auth:temporary-lock:user:${sub}`,
-      `auth:block-user:user:${sub}`,
-    );
 
     return { accessToken, refreshToken };
   }
