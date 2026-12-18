@@ -1,4 +1,4 @@
-import { BadGatewayException, Injectable } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import {
   CancellationPolicyTierDTO,
   CreateCancellationPolicyDTO,
@@ -124,13 +124,8 @@ export class CancellationPolicyService {
   async createCancellationPolicy(
     data: CreateCancellationPolicyDTO & { companyId: string },
   ) {
-    try {
-      const { companyId, description, tiers } = data;
-      return await this.replaceCompanyPolicy(companyId, description, tiers);
-    } catch (error) {
-      console.log(JSON.stringify(error, null, 2));
-      throw new BadGatewayException('Internal server error. Please try again.');
-    }
+    const { companyId, description, tiers } = data;
+    return await this.replaceCompanyPolicy(companyId, description, tiers);
   }
 
   async updateCancellationPolicy(data: {
@@ -138,14 +133,10 @@ export class CancellationPolicyService {
     companyId: string;
     id: string;
   }) {
-    try {
-      // As before: "update" creates a new enabled policy for the company and
-      // disables the others; `id` is not used.
-      const { companyId, tiers } = data;
-      return await this.replaceCompanyPolicy(companyId, undefined, tiers);
-    } catch {
-      throw new BadGatewayException('Internal server error. Please try again.');
-    }
+    // As before: "update" creates a new enabled policy for the company and
+    // disables the others; `id` is not used.
+    const { companyId, tiers } = data;
+    return await this.replaceCompanyPolicy(companyId, undefined, tiers);
   }
 
   /** Disables the company's policies and creates a new enabled one, atomically. */

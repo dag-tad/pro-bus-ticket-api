@@ -3,7 +3,6 @@ import {
   Controller,
   Get,
   HttpException,
-  HttpStatus,
   Post,
   Req,
   Res,
@@ -79,30 +78,8 @@ export class AuthController {
     @Body() loginDTO: LoginDTO,
     @Res({ passthrough: true }) response: Response,
   ) {
-    // : Promise<
-    //   | { 'accessToken': string; 'refreshToken': string, success: boolean }
-    //   | { otpToken: string, success: boolean }
-    //   | HttpException
-    // >
+    // Refusals are thrown (401/429/503); a returned result is a success.
     const result = await this.authService.login(loginDTO);
-
-    if (result instanceof HttpException) {
-      return result;
-    }
-
-    if (!result.success) {
-      return new HttpException(
-        {
-          status: HttpStatus.NON_AUTHORITATIVE_INFORMATION,
-          message: 'Non-Authoritative Information',
-          data: {
-            message: 'change your password',
-            redirectTo: '/admin/change-password',
-          },
-        },
-        HttpStatus.NON_AUTHORITATIVE_INFORMATION,
-      );
-    }
 
     // 2FA (F17): only the OTP token, in the access_token cookie where the
     // frontend looks for it. It is refused everywhere but /auth/verify-otp,
@@ -162,26 +139,19 @@ export class AuthController {
     @Req() req,
     @CurrentUser() user: any,
     @Res({ passthrough: true }) response: Response,
-  ): Promise<{ message: string } | HttpException> {
-    try {
-      const { userId } = user;
+  ): Promise<{ message: string }> {
+    const { userId } = user;
 
-      const result = await this.authService.changePassword(
-        userId.toString(),
-        changePasswordDTO.currentPassword,
-        changePasswordDTO.newPassword,
-      );
+    // Refusals are thrown (F24).
+    const result = await this.authService.changePassword(
+      userId.toString(),
+      changePasswordDTO.currentPassword,
+      changePasswordDTO.newPassword,
+    );
 
-      if (result instanceof HttpException) {
-        return result;
-      }
-
-      // The old session has ended (F18): the caller continues on a new one.
-      setSessionCookies(response, result.tokens);
-      return { message: result.message };
-    } catch (error) {
-      return error as unknown as HttpException
-    }
+    // The old session has ended (F18): the caller continues on a new one.
+    setSessionCookies(response, result.tokens);
+    return { message: result.message };
   }
 
   @Post('logout')

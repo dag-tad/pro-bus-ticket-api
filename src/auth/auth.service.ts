@@ -141,7 +141,6 @@ export class AuthService {
   ): Promise<
     | { accessToken: string; refreshToken: string; success: boolean }
     | { otpToken: string; success: boolean }
-    | HttpException
   > {
     const phone = String(loginDTO.phone ?? '').trim();
 
@@ -381,14 +380,14 @@ export class AuthService {
     id: string,
     currentPassword: string,
     newPassword: string,
-  ): Promise<
-    | { message: string; tokens: { accessToken: string; refreshToken: string } }
-    | HttpException
-  > {
+  ): Promise<{
+    message: string;
+    tokens: { accessToken: string; refreshToken: string };
+  }> {
     const user = await this.prisma.user.findUnique({ where: { id } });
 
     if (!user) {
-      return new UnauthorizedException();
+      throw new UnauthorizedException();
     }
 
     // check if the user has been using the new password previously
@@ -398,7 +397,7 @@ export class AuthService {
       const match = await bcrypt.compare(newPassword, oldHash);
 
       if (match) {
-        return new BadRequestException('You cannot reuse an old password');
+        throw new BadRequestException('You cannot reuse an old password');
       }
     }
 
@@ -409,7 +408,7 @@ export class AuthService {
     );
 
     if (!passwordMatched) {
-      return new BadRequestException('Invalid current password');
+      throw new BadRequestException('Invalid current password');
     }
 
     const salt = await bcrypt.genSalt();

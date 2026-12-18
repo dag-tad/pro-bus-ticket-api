@@ -2,7 +2,6 @@ import {
   BadRequestException,
   ConflictException,
   Injectable,
-  InternalServerErrorException,
 } from '@nestjs/common';
 import { CreateTransportCompanyDTO } from 'src/dto/create-transport-company.dto';
 import * as fs from 'fs';
@@ -182,9 +181,9 @@ export class TransportCompanyService {
       });
 
       if (existingCompany) {
-        return new BadRequestException({
-          description: 'name and licence number must be unique',
-        });
+        throw new ConflictException(
+          'A company with this name or licence number already exists.',
+        );
       }
 
       const uploadedImage = file
@@ -260,12 +259,13 @@ export class TransportCompanyService {
 
       return result;
     } catch (error) {
+      // Never the raw error (F24): unexpected ones become a plain 500.
       const detail = uniqueViolationDetail(error, data);
       if (detail) {
-        return new ConflictException(detail);
+        throw new ConflictException(detail);
       }
 
-      return new InternalServerErrorException(error);
+      throw error;
     }
   }
 

@@ -28,7 +28,8 @@ import { CreateDriverDTO } from 'src/dto/create-driver.dto';
 import { CreateTransportCompanyDTO } from 'src/dto/create-transport-company.dto';
 import { DriverStatus } from 'src/enums/driver-status.enum';
 import { CompanyStatus } from 'src/enums/transport-company.enum';
-import type { User } from 'src/generated/prisma/client';
+import { Prisma, type User } from 'src/generated/prisma/client';
+import { prismaErrorToHttp } from 'src/common/prisma-exception.filter';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { Reflector } from '@nestjs/core';
 import { plainToInstance } from 'class-transformer';
@@ -489,7 +490,7 @@ describe('Driver writes', () => {
     ).toMatchSnapshot();
   });
 
-  it('createDriver: rejections are returned, not thrown', async () => {
+  it('createDriver: rejections are thrown with their status (F24)', async () => {
     const cases: [string, string, CreateDriverDTO][] = [
       [ids.companyAdmin, ids.company1, newDriver({ userId: ids.userDriver1 })],
       [randomUUID(), ids.company1, newDriver({ userId: ids.userDisabled })],
@@ -504,22 +505,31 @@ describe('Driver writes', () => {
     ];
     for (const [createdBy, companyId, dto] of cases) {
       expect(
-        norm(await s.drivers.createDriver(createdBy, companyId, dto)),
+        await errorOf(() => s.drivers.createDriver(createdBy, companyId, dto)),
       ).toMatchSnapshot();
     }
   });
 
-  it('createDriver: a database error is a returned 500', async () => {
+  it('createDriver: a database error is thrown as it is and rolls back (F24)', async () => {
     await prisma.user.update({
       where: { id: ids.userDisabled },
       data: { enabled: true },
     });
-    const result = await s.drivers.createDriver(
-      ids.companyAdmin,
-      ids.company1,
-      newDriver({ userId: ids.userDisabled, licenseNumber: 'L-1' }),
-    );
-    expect(norm(result)).toMatchSnapshot();
+    let thrown: unknown;
+    try {
+      await s.drivers.createDriver(
+        ids.companyAdmin,
+        ids.company1,
+        newDriver({ userId: ids.userDisabled, licenseNumber: 'L-1' }),
+      );
+    } catch (e) {
+      thrown = e;
+    }
+    // the duplicate licence number; the global filter makes it a 409
+    expect(thrown).toBeInstanceOf(Prisma.PrismaClientKnownRequestError);
+    const known = thrown as Prisma.PrismaClientKnownRequestError;
+    expect(known.code).toBe('P2002');
+    expect(prismaErrorToHttp(known)?.getStatus()).toBe(409);
     expect(
       await prisma.user.findUnique({
         where: { id: ids.userDisabled },
@@ -561,15 +571,18 @@ describe('Driver writes', () => {
         ),
       ),
     ).toMatchSnapshot();
+    // another company's driver: 404 (F24; was a returned 400)
     expect(
-      norm(
-        await s.driverController.updateStatus(
-          jwtUser(ids.company1),
-          ids.driver2,
-          { status: DriverStatus.INACTIVE },
-        ),
+      await errorOf(() =>
+        s.driverController.updateStatus(jwtUser(ids.company1), ids.driver2, {
+          status: DriverStatus.INACTIVE,
+        }),
       ),
-    ).toMatchSnapshot();
+    ).toMatchObject({
+      error: 'NotFoundException',
+      status: 404,
+      message: 'Driver not found.',
+    });
     expect(
       norm(
         await s.drivers.updateStatus({
@@ -672,25 +685,27 @@ describe('TransportCompany writes', () => {
     expect(fs.existsSync(file)).toBe(false);
   });
 
-  it('create: duplicates are returned, not thrown, and leave nothing behind', async () => {
+  it('create: duplicates are thrown as 409 and leave nothing behind (F24)', async () => {
     const count = () => prisma.transportCompany.count();
     const before = await count();
+    const duplicate = {
+      error: 'ConflictException',
+      status: 409,
+      message: 'A company with this name or licence number already exists.',
+    };
     expect(
-      norm(
-        await s.companies.create(
-          ids.admin,
-          newCompany({ licenseNumber: 'LIC-1' }),
-        ),
+      await errorOf(() =>
+        s.companies.create(ids.admin, newCompany({ licenseNumber: 'LIC-1' })),
       ),
-    ).toMatchSnapshot();
+    ).toEqual(duplicate);
     expect(
-      norm(
-        await s.companies.create(ids.admin, newCompany({ name: 'Sky Bus' })),
+      await errorOf(() =>
+        s.companies.create(ids.admin, newCompany({ name: 'Sky Bus' })),
       ),
-    ).toMatchSnapshot();
+    ).toEqual(duplicate);
     expect(
-      norm(
-        await s.companies.create(
+      await errorOf(() =>
+        s.companies.create(
           ids.admin,
           newCompany({
             licenseNumber: 'LIC-5',
@@ -699,7 +714,11 @@ describe('TransportCompany writes', () => {
           }),
         ),
       ),
-    ).toMatchSnapshot();
+    ).toEqual({
+      error: 'ConflictException',
+      status: 409,
+      message: 'Key (phone)=(0922000002) already exists.',
+    });
     expect(await count()).toBe(before);
     expect(mockedSendSMS).not.toHaveBeenCalled();
   });
@@ -771,13 +790,16 @@ describe('TransportCompany writes', () => {
 describe('Changes made during the Prisma port (step 4c)', () => {
   it('createDriver without a company id is rejected (TypeORM used the first ACTIVE company)', async () => {
     const before = await prisma.driver.count();
-    const result = await s.drivers.createDriver(
-      ids.admin,
-      undefined as unknown as string,
-      newDriver({ userId: ids.userPending, licenseNumber: 'L-77' }),
-    );
-    expect(norm(result)).toMatchObject({
-      name: 'BadRequestException',
+    expect(
+      await errorOf(() =>
+        s.drivers.createDriver(
+          ids.admin,
+          undefined as unknown as string,
+          newDriver({ userId: ids.userPending, licenseNumber: 'L-77' }),
+        ),
+      ),
+    ).toMatchObject({
+      error: 'NotFoundException',
       message: 'The selected company is not found or not active.',
     });
     expect(await prisma.driver.count()).toBe(before);

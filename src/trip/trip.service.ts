@@ -1,8 +1,8 @@
 import {
   BadRequestException,
-  ForbiddenException,
   Injectable,
   NotFoundException,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { CreateTripDTO } from 'src/dto/create-trip.dto';
 import { PaginationDto } from 'src/dto/pagination.dto';
@@ -284,7 +284,9 @@ export class TripService {
     });
 
     if (!user) {
-      throw new ForbiddenException(`Forbbiden or session timeout`);
+      throw new UnauthorizedException(
+        'Your session is no longer valid. Please log in again.',
+      );
     }
 
     const existingCompany = companyId
@@ -294,7 +296,7 @@ export class TripService {
       : null;
 
     if (!existingCompany) {
-      return new NotFoundException(`Company not found.`);
+      throw new NotFoundException(`Company not found.`);
     }
 
     // The bus, driver and route must belong to the trip's company (F16): another
@@ -307,7 +309,7 @@ export class TripService {
       : null;
 
     if (!existingBus) {
-      return new BadRequestException(`Bus with id = ${_trip.busId} not found`);
+      throw new NotFoundException(`Bus with id = ${_trip.busId} not found`);
     }
 
     const existingDriver = _trip.driverId
@@ -317,7 +319,7 @@ export class TripService {
       : null;
 
     if (!existingDriver) {
-      throw new BadRequestException(
+      throw new NotFoundException(
         `Driver with id = ${_trip.driverId} not found`,
       );
     }
@@ -329,10 +331,7 @@ export class TripService {
       : null;
 
     if (!existingRoute) {
-      // The message names the bus id, as before.
-      return new BadRequestException(
-        `Route with id = ${_trip.busId} not found`,
-      );
+      throw new NotFoundException(`Route with id = ${_trip.routeId} not found`);
     }
 
     // The counters are the number of seat rows created, not the model's

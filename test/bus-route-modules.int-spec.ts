@@ -24,6 +24,8 @@ import { BusStatus } from 'src/enums/bus-status.enum';
 import { BusClass } from 'src/enums/bus-class.enum';
 import { FuelType } from 'src/enums/fuel-type.enum';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { Prisma } from 'src/generated/prisma/client';
+import { prismaErrorToHttp } from 'src/common/prisma-exception.filter';
 import { Reflector } from '@nestjs/core';
 import { ACCESS_KEY } from 'src/decorators/access.decorator';
 import { BusController } from 'src/bus/bus.controller';
@@ -596,10 +598,10 @@ describe('RouteService writes', () => {
     ).toMatchSnapshot();
   });
 
-  it('create: rejections are returned, not thrown', async () => {
+  it('create: rejections are thrown with their status (F24)', async () => {
     expect(
-      norm(
-        await s.route.create({
+      await errorOf(() =>
+        s.route.create({
           userId: ids.admin,
           companyId: ids.company1,
           route: newRoute({
@@ -608,16 +610,24 @@ describe('RouteService writes', () => {
           }),
         }),
       ),
-    ).toMatchSnapshot();
+    ).toEqual({
+      error: 'ConflictException',
+      status: 409,
+      message: 'Route already exists',
+    });
     expect(
-      norm(
-        await s.route.create({
+      await errorOf(() =>
+        s.route.create({
           userId: randomUUID(),
           companyId: ids.company1,
           route: newRoute(),
         }),
       ),
-    ).toMatchSnapshot();
+    ).toEqual({
+      error: 'UnauthorizedException',
+      status: 401,
+      message: 'Your session is no longer valid. Please log in again.',
+    });
     expect(
       await s.route.create({
         userId: '',
@@ -627,19 +637,29 @@ describe('RouteService writes', () => {
     ).toBeUndefined();
   });
 
-  it('create: a database error is a 500', async () => {
-    expect(
-      await errorOf(() =>
-        s.route.create({
-          userId: ids.admin,
-          companyId: ids.company1,
-          route: newRoute({
-            origin: ids.cityHawassa,
-            originTerminalId: randomUUID(),
-          }),
+  it('create: a database error is thrown as it is; the filter makes it a 400 (F24)', async () => {
+    let thrown: unknown;
+    try {
+      await s.route.create({
+        userId: ids.admin,
+        companyId: ids.company1,
+        route: newRoute({
+          origin: ids.cityHawassa,
+          originTerminalId: randomUUID(),
         }),
-      ),
-    ).toMatchSnapshot();
+      });
+    } catch (e) {
+      thrown = e;
+    }
+    // an unknown terminal: foreign key violation
+    expect(thrown).toBeInstanceOf(Prisma.PrismaClientKnownRequestError);
+    const known = thrown as Prisma.PrismaClientKnownRequestError;
+    expect(known.code).toBe('P2003');
+    const http = prismaErrorToHttp(known)!;
+    expect([http.getStatus(), http.message]).toEqual([
+      400,
+      'A referenced record does not exist.',
+    ]);
   });
 
   it('update: returns the route; terminals and company are not changed', async () => {
@@ -658,25 +678,33 @@ describe('RouteService writes', () => {
     expect(norm(updated)).toMatchSnapshot();
   });
 
-  it('update: rejections are returned, not thrown', async () => {
+  it('update: rejections are thrown with their status (F24)', async () => {
     expect(
-      norm(
-        await s.route.update({
+      await errorOf(() =>
+        s.route.update({
           userId: ids.admin,
           id: randomUUID(),
           route: newRoute(),
         }),
       ),
-    ).toMatchSnapshot();
+    ).toEqual({
+      error: 'NotFoundException',
+      status: 404,
+      message: 'Route not found',
+    });
     expect(
-      norm(
-        await s.route.update({
+      await errorOf(() =>
+        s.route.update({
           userId: randomUUID(),
           id: ids.route2,
           route: newRoute(),
         }),
       ),
-    ).toMatchSnapshot();
+    ).toEqual({
+      error: 'UnauthorizedException',
+      status: 401,
+      message: 'Your session is no longer valid. Please log in again.',
+    });
     expect(
       await s.route.update({ userId: '', id: ids.route2, route: newRoute() }),
     ).toBeUndefined();
@@ -1045,15 +1073,15 @@ describe('F16d: a company admin reaches only their own company routes', () => {
   it('update and status of another company route change nothing', async () => {
     const before = await routeRow(ids.route2);
     expect(
-      norm(
-        await s.route.update({
+      await errorOf(() =>
+        s.route.update({
           userId: ids.admin,
           id: ids.route2,
           companyId: ids.company1,
           route: newRoute({ description: 'HIJACK', fare: 1 }),
         }),
       ),
-    ).toMatchObject({ message: 'Route not found' });
+    ).toMatchObject({ status: 404, message: 'Route not found' });
     expect(
       await errorOf(() =>
         s.route.toggleRouteStatus(ids.route2, ids.admin, ids.company1),
@@ -1065,8 +1093,8 @@ describe('F16d: a company admin reaches only their own company routes', () => {
   it('the duplicate check is per company: another company may run the same city pair', async () => {
     // company1 already has Addis -> Adama (route1).
     expect(
-      norm(
-        await s.route.create({
+      await errorOf(() =>
+        s.route.create({
           userId: ids.admin,
           companyId: ids.company1,
           route: newRoute({
@@ -1075,7 +1103,7 @@ describe('F16d: a company admin reaches only their own company routes', () => {
           }),
         }),
       ),
-    ).toMatchObject({ message: 'Route already exists' });
+    ).toMatchObject({ status: 409, message: 'Route already exists' });
     const created = (await s.route.create({
       userId: ids.admin,
       companyId: ids.company2,

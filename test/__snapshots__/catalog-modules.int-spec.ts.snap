@@ -1,13 +1,5 @@
 // Jest Snapshot v1, https://jestjs.io/docs/snapshot-testing
 
-exports[`CancellationPolicyService create: an invalid tier fails as 502 and leaves nothing behind 1`] = `
-{
-  "error": "BadGatewayException",
-  "message": "Internal server error. Please try again.",
-  "status": 502,
-}
-`;
-
 exports[`CancellationPolicyService create: disables the company policies and returns the new one with tiers 1`] = `
 {
   "companyId": "<company1>",

@@ -821,17 +821,19 @@ describe('F16e: a trip uses only its own company bus, driver and route', () => {
         companyId: ids.company1,
         trip: newTrip(over),
       });
-    // Bus and route refusals are returned, not thrown (kept as before, F24).
-    expect(norm(await create({ busId: ids.bus4 }))).toMatchObject({
-      message: `Bus with id = ${ids.bus4} not found`,
+    // Thrown as 404 since F24; the route message names the route id.
+    expect(await errorOf(() => create({ busId: ids.bus4 }))).toMatchObject({
+      status: 404,
+      message: 'Bus with id = <bus4> not found',
     });
-    expect(norm(await create({ routeId: ids.route2 }))).toMatchObject({
-      message: `Route with id = ${ids.bus5} not found`,
+    expect(await errorOf(() => create({ routeId: ids.route2 }))).toMatchObject({
+      status: 404,
+      message: 'Route with id = <route2> not found',
     });
     expect(
       await errorOf(() => create({ driverId: ids.driver2 })),
     ).toMatchObject({
-      status: 400,
+      status: 404,
       message: 'Driver with id = <driver2> not found',
     });
     expect(await prisma.trip.count()).toBe(before);
