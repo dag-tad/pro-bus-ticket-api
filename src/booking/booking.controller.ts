@@ -72,6 +72,15 @@ export class BookingController {
     return { data: result };
   }
 
+  @Get('status/:id')
+  @ApiOperation({
+    summary:
+      'Status of a booking by its id, for the page StarPay returns to (no personal data)',
+  })
+  async getBookingStatus(@Param('id', new ParseUUIDPipe()) id: string) {
+    return { data: await this.service.getBookingStatus(id) };
+  }
+
   @Get('/detail/:bookingNumber')
   @ApiOperation({
     summary: 'Look up a ticket by its number and the passenger phone',

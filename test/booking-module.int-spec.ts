@@ -17,7 +17,7 @@
 import { randomUUID } from 'crypto';
 import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { BookingService } from 'src/booking/booking.service';
+import { BookingService, returnUrlFor } from 'src/booking/booking.service';
 import { SeatInventoryService } from 'src/booking/seat-inventory.service';
 import { CreateBookingDTO } from 'src/dto/create-booking.dto';
 import { plainToInstance } from 'class-transformer';
@@ -369,7 +369,16 @@ describe('Booking flow', () => {
     expect(norm(result)).toMatchSnapshot();
 
     expect(mockedPost).toHaveBeenCalledTimes(1);
-    expect(norm(mockedPost.mock.calls[0])).toMatchSnapshot();
+    // the return address carries this booking's id (F25)
+    const bookingId = (result as { booking: { id: string } }).booking.id;
+    expect(
+      JSON.parse(
+        JSON.stringify(norm(mockedPost.mock.calls[0])).replace(
+          bookingId,
+          '<this booking>',
+        ),
+      ),
+    ).toMatchSnapshot();
 
     const bookingRow = await prisma.booking.findFirstOrThrow({
       where: { tripId: ids.tripA },
@@ -932,7 +941,17 @@ describe('F08: the StarPay order carries the configured return address and our b
       select: { bookingId: true },
     });
     expect(body.metadata).toEqual({ order_reference: stored.bookingId });
-    expect(body.redirectUrl).toBe(REDIRECT);
+    // F25: the configured address with the booking id
+    expect(body.redirectUrl).toBe(`${REDIRECT}?bookingId=${stored.bookingId}`);
+  });
+
+  it('returnUrlFor keeps the configured query and adds the booking id (F25)', () => {
+    expect(returnUrlFor('https://web.test/pay/return?lang=am', 'b-1')).toBe(
+      'https://web.test/pay/return?lang=am&bookingId=b-1',
+    );
+    expect(returnUrlFor('https://web.test/r?bookingId=old', 'b-2')).toBe(
+      'https://web.test/r?bookingId=b-2',
+    );
   });
 
   it('a missing or unusable STARPAY_REDIRECT_URL refuses the booking before anything is held', async () => {
@@ -1013,5 +1032,59 @@ describe('F09: a failed confirmation SMS does not affect the payment', () => {
         select: { status: true },
       }),
     ).toEqual({ status: 'confirmed' });
+  });
+});
+
+describe('F25: booking status for the payment-return page', () => {
+  it('status, expiry, amount, trip and seats; no personal data', async () => {
+    // the trip A booking made at the start of the suite (seats 1 and 2)
+    const row = await prisma.booking.findFirstOrThrow({
+      where: { tripId: ids.tripA },
+      orderBy: { createdAt: 'asc' },
+      select: { id: true, status: true, expiresAt: true, totalAmount: true },
+    });
+    const created = {
+      booking: { ...row, totalAmount: row.totalAmount.toFixed(2) },
+    };
+
+    const result = await s.getBookingStatus(created.booking.id);
+    expect(result).toMatchObject({
+      id: created.booking.id,
+      status: row.status,
+      expiresAt: row.expiresAt,
+      totalAmount: created.booking.totalAmount,
+      seats: ['1', '2'],
+    });
+    expect(Object.keys(result.trip).sort()).toEqual([
+      'arrivalTime',
+      'company',
+      'departureTime',
+      'destination',
+      'origin',
+    ]);
+    const text = JSON.stringify(result);
+    for (const secret of [
+      'Status One',
+      '0933000001',
+      'ticketNumber',
+      'phone',
+    ]) {
+      expect(text).not.toContain(secret);
+    }
+
+    // the state the callback or the expiry sets is what the page sees
+    await prisma.booking.update({
+      where: { id: created.booking.id },
+      data: { status: 'cancelled' },
+    });
+    expect((await s.getBookingStatus(created.booking.id)).status).toBe(
+      'cancelled',
+    );
+  });
+
+  it('an unknown id is 404', async () => {
+    expect(await errorOf(() => s.getBookingStatus(randomUUID()))).toMatchObject(
+      { status: 404, message: 'Booking not found.' },
+    );
   });
 });
