@@ -21,6 +21,7 @@ import {
 } from 'src/generated/prisma/enums';
 import { buildPaginatedResponse, toSkipTake } from 'src/common/pagination';
 import { resolveSort } from 'src/common/sorting';
+import { companyFilter } from 'src/common/company-scope';
 import {
   TransportCompanyRow,
   toTransportCompanyResponse,
@@ -208,9 +209,16 @@ export class BusService {
     return buildPaginatedResponse(data, totalItems, page, limit);
   }
 
-  async getBusById(id: string): Promise<BusDetailResponse | null> {
-    const bus = await this.prisma.bus.findUnique({
-      where: { id },
+  /**
+   * `companyId` is the caller's scope (F16): null for a super admin, the own
+   * company for company staff. Another company's bus is not found.
+   */
+  async getBusById(
+    id: string,
+    companyId: string | null = null,
+  ): Promise<BusDetailResponse | null> {
+    const bus = await this.prisma.bus.findFirst({
+      where: { id, ...companyFilter(companyId) },
       include: busDetailInclude,
     });
     return bus && withCompany(bus);
@@ -307,18 +315,18 @@ export class BusService {
       throw new ForbiddenException(`Forbbiden or session timeout`);
     }
 
-    const existingBus = await this.prisma.bus.findUnique({ where: { id } });
+    // `companyId` is the caller's scope (F16): another company's bus is not
+    // found, so a company admin cannot change it by sending its id.
+    const existingBus = await this.prisma.bus.findFirst({
+      where: { id, ...companyFilter(companyId) },
+    });
     if (!existingBus) {
       throw new NotFoundException(`Bus not found`);
     }
 
-    // Without a company id (a system user who sent none), TypeORM ignored the
-    // filter: the check accepted any company, and applyForAll updated the buses of
-    // every company. The bus's own company is used instead.
-    const scopeCompanyId = companyId || existingBus.companyId;
-    if (!(await this.findCompanyId(scopeCompanyId))) {
-      throw new NotFoundException(`Company not found.`);
-    }
+    // applyForAll stays inside the bus's own company (TypeORM, without a company
+    // id, updated this model's buses in every company).
+    const scopeCompanyId = existingBus.companyId;
 
     const layout = seatLayout === undefined ? undefined : json(seatLayout);
     await this.prisma.$transaction([
@@ -367,8 +375,11 @@ export class BusService {
 
     if (!_bus.busId) return undefined;
 
-    const source = await this.prisma.bus.findUnique({
-      where: { id: _bus.busId },
+    // The copy stays in the source's company (F16): a source bus of another
+    // company is not found. Without a company (a super admin who sent none) the
+    // copy goes to the source's company (it failed in the database before).
+    const source = await this.prisma.bus.findFirst({
+      where: { id: _bus.busId, ...companyFilter(company) },
     });
     if (!source) {
       throw new NotFoundException(`Source bus not found.`);
@@ -390,7 +401,7 @@ export class BusService {
         seatLayout:
           source.seatLayout === null ? Prisma.DbNull : json(source.seatLayout),
         status: toDbBusStatus(BusStatus.ACTIVE),
-        companyId: company as string,
+        companyId: company ?? source.companyId,
         createdById: userId,
       },
       select: { id: true },
@@ -477,13 +488,15 @@ export class BusService {
     id: string,
     userId: string,
     status: BusStatus,
+    companyId: string | null = null,
   ): Promise<BusRow | null> {
     if (!(await this.userExists(userId))) {
       throw new NotFoundException(`Invalid user`);
     }
 
-    const bus = await this.prisma.bus.findUnique({
-      where: { id },
+    // Scoped to the caller's company (F16).
+    const bus = await this.prisma.bus.findFirst({
+      where: { id, ...companyFilter(companyId) },
       select: { id: true },
     });
     if (!bus) {

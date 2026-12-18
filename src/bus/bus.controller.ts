@@ -38,6 +38,8 @@ import type { User } from 'src/generated/prisma/client';
 import { DuplicateBusDTO } from 'src/dto/duplicate-bus.dto';
 import { UpdateBusDTO } from 'src/dto/update-bus.dto';
 import { UpdateBusStatusDto } from 'src/dto/update-bus-status.dto';
+import { companyScopeOf } from 'src/common/company-scope';
+import type { ScopeActor } from 'src/common/company-scope';
 
 @ApiTags('bus')
 @ApiBearerAuth('accessToken')
@@ -63,8 +65,9 @@ export class BusController {
   @Get('detail/:id')
   async getBusById(
     @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: ScopeActor,
   ): Promise<{ data: BusDetailResponse }> {
-    const result = await this.busService.getBusById(id);
+    const result = await this.busService.getBusById(id, companyScopeOf(user));
 
     if (!result) {
       throw new NotFoundException(`Bus with id = ${id} not found.`);
@@ -73,14 +76,12 @@ export class BusController {
     return { data: result };
   }
 
+  // Bus models are shared by every company: only a super admin writes them (F16).
   @ApiOperation({ summary: 'Create bus model' })
   @ApiBody({
     type: CreateBusModelDTO,
   })
-  @RequireAccess(
-    [REALM.SYSTEM, REALM.TRANSPORT_COMPANY],
-    [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
-  )
+  @RequireAccess([REALM.SYSTEM], [ROLE.SUPER_ADMIN])
   @Post('model/create')
   async createBusModel(
     @CurrentUser('userId') id: string,
@@ -90,10 +91,7 @@ export class BusController {
   }
 
   @ApiOperation({ summary: 'Toggle bus model' })
-  @RequireAccess(
-    [REALM.SYSTEM, REALM.TRANSPORT_COMPANY],
-    [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
-  )
+  @RequireAccess([REALM.SYSTEM], [ROLE.SUPER_ADMIN])
   @Patch('model/toggle-status/:id')
   async toggleBusModelStatus(
     @Param('id', ParseUUIDPipe) id: string,
@@ -106,10 +104,7 @@ export class BusController {
   @ApiBody({
     type: CreateBusModelDTO,
   })
-  @RequireAccess(
-    [REALM.SYSTEM, REALM.TRANSPORT_COMPANY],
-    [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
-  )
+  @RequireAccess([REALM.SYSTEM], [ROLE.SUPER_ADMIN])
   @Patch('model/:id')
   async updateBusModel(
     @Param('id', ParseUUIDPipe) id: string,
@@ -210,14 +205,9 @@ export class BusController {
     @Body() data: UpdateBusDTO,
   ) {
     const _user = user as unknown as any;
-    let companyId: string | null = null
-    
-    if (user.companyId){
-      companyId = user.companyId
-    } else {
-      companyId = data.companyId!
-    }
-    
+    // The caller's scope (F16): a body companyId no longer widens it.
+    const companyId = companyScopeOf(user);
+
     return await this.busService.update({
       id,
       userId: _user.userId,
@@ -243,7 +233,7 @@ export class BusController {
     @Body() data: DuplicateBusDTO,
   ) {
     const _user = user as unknown as any;
-    const companyId = user.companyId ? user.companyId : data.companyId;
+    const companyId = companyScopeOf(user) ?? data.companyId;
     return await this.busService.duplicateBus({
       userId: _user.userId,
       bus: data,
@@ -267,11 +257,16 @@ export class BusController {
   })
   @Patch('status/:id')
   async toggleBus(
-    @CurrentUser('userId') userId: string,
+    @CurrentUser() user: ScopeActor & { userId: string },
     @Param('id', ParseUUIDPipe) id: string,
-    @Body() data: UpdateBusStatusDto
+    @Body() data: UpdateBusStatusDto,
   ): Promise<{ data: BusRow }> {
-    const result = await this.busService.toggleBusStatus(id, userId, data.status);
+    const result = await this.busService.toggleBusStatus(
+      id,
+      user.userId,
+      data.status,
+      companyScopeOf(user),
+    );
 
     if (!result) {
       throw new NotFoundException(`Bus with id = ${id} not found.`);
