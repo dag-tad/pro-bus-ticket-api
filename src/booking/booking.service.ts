@@ -123,13 +123,17 @@ type BookingTransitionFields = {
 };
 
 /** How a pending payment row ends when its booking's hold is released (F26). */
-type ClosedPaymentStatus =
+export type ClosedPaymentStatus =
   | typeof DbPaymentStatus.failed
   | typeof DbPaymentStatus.cancelled
   | typeof DbPaymentStatus.expired;
 
 /** A booking as read under a row lock. */
-type LockedBooking = { id: string; status: BookingStatus; tripId: string };
+export type LockedBooking = {
+  id: string;
+  status: BookingStatus;
+  tripId: string;
+};
 
 const dbBookingStatus = (status: BookingStatus) =>
   status as string as DbBookingStatus;
@@ -329,8 +333,9 @@ export class BookingService {
       plateNumber: trip.bus.plateNumber,
       busNumber: trip.bus.busNumber,
       tripStatus: trip.status,
-      // F27: the name the app reads (was `BookingStatus`).
-      bookingStatus: data.booking.status,
+      // F27: the name the app reads (was `BookingStatus`). A seat cancelled on
+      // its own (F29) shows as cancelled.
+      bookingStatus: data.cancelledAt ? 'cancelled' : data.booking.status,
       departure: trip.originCity.cityName,
       destination: trip.destinationCity.cityName,
       tripDuration: trip.estimatedDuration,
@@ -419,6 +424,8 @@ export class BookingService {
           passengerName: p.passenger.fullName,
           seat: p.seatNumber,
           ticketNumber: p.ticketNumber,
+          // F29: a seat cancelled on its own
+          cancelled: p.cancelledAt !== null,
         }))
         .sort((a, b) =>
           a.seat.localeCompare(b.seat, undefined, { numeric: true }),
@@ -830,6 +837,7 @@ export class BookingService {
             select: {
               seatNumber: true,
               ticketNumber: true,
+              cancelledAt: true,
               passenger: { select: { fullName: true, phoneNumber: true } },
             },
           },
@@ -862,6 +870,7 @@ export class BookingService {
           phone: p.passenger.phoneNumber,
           seat: p.seatNumber,
           ticketNumber: p.ticketNumber,
+          cancelled: p.cancelledAt !== null,
         }))
         .sort((a, b) =>
           a.seat.localeCompare(b.seat, undefined, { numeric: true }),
@@ -1272,7 +1281,8 @@ export class BookingService {
    * no longer held by the booking are left untouched and logged. Its pending
    * payment row ends as `paymentStatus` (F26).
    */
-  private async releaseBookingHold(
+  /** Also used by BookingCancellationService for unpaid bookings (F29). */
+  async releaseBookingHold(
     tx: Tx,
     booking: LockedBooking,
     to: BookingStatus.EXPIRED | BookingStatus.CANCELLED,

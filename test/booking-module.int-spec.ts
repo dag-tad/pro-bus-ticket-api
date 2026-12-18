@@ -27,6 +27,11 @@ import {
 import Redis from 'ioredis';
 import { FakeRedis } from './support/fake-redis';
 import {
+  BookingCancellationService,
+  refundRuleFor,
+} from 'src/booking/booking-cancellation.service';
+import { Prisma } from 'src/generated/prisma/client';
+import {
   BOOKING_REFERENCE_PATTERN,
   drawBookingReference,
 } from 'src/booking/booking-reference';
@@ -1615,11 +1620,13 @@ describe('F27: lookup by booking reference and phone; failed lookups are limited
         passengerName: 'Child Passenger',
         seat: '1',
         ticketNumber: childTicket,
+        cancelled: false,
       },
       {
         passengerName: 'Adult Passenger',
         seat: '2',
         ticketNumber: adultTicket,
+        cancelled: false,
       },
     ]);
     expect(byContact).toMatchObject({
@@ -1645,6 +1652,7 @@ describe('F27: lookup by booking reference and phone; failed lookups are limited
         passengerName: 'Adult Passenger',
         seat: '2',
         ticketNumber: adultTicket,
+        cancelled: false,
       },
     ]);
   });
@@ -2044,5 +2052,705 @@ describe('F28: guests book for themselves; signed-in passengers book for themsel
 
     // nobody else's bookings
     expect((await s.getMyBookings(disabled, {})).meta.totalItems).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------- F29
+
+describe('F29: cancellation by the booker; refunds collected at the company', () => {
+  const hour = 3_600_000;
+  const trips = {
+    far: randomUUID(), // 48 h away: policy tier 24 h → 80 %
+    near: randomUUID(), // 5 h away: policy tier 2.5 h → 50 %
+    late: randomUUID(), // 90 min away: no policy tier left → 0 %
+    noPolicy: randomUUID(), // 90 min away, company without a policy: BR02 → 50 %
+    gone: randomUUID(), // departed an hour ago
+  };
+  const booker = randomUUID();
+  const other = randomUUID();
+  const admin1 = randomUUID();
+  const sales1 = randomUUID();
+  const admin2 = randomUUID();
+  const asBooker = { userId: booker, realm: 'PASSANGER' };
+  const staff = (
+    userId: string,
+    companyId: string,
+    role = 'COMPANY_ADMIN',
+  ) => ({
+    userId,
+    role,
+    realm: 'TRANSPORT_COMPANY',
+    companyId,
+  });
+  const superAdmin = {
+    userId: ids.admin,
+    role: 'SUPER_ADMIN',
+    realm: 'SYSTEM',
+  };
+  let c: BookingCancellationService;
+  let orderCount = 0;
+
+  /** A paid (confirmed) booking by the signed-in booker; returns its row. */
+  const paidBooking = async (
+    tripId: string,
+    passengers: { fullName: string; phone?: string; seatNumber: string }[],
+  ) => {
+    const order = `ORD-F29-${++orderCount}`;
+    mockedPost.mockImplementationOnce(() =>
+      Promise.resolve({ data: { data: { order_id: order } } }),
+    );
+    await s.createBooking({ tripId, passengers } as CreateBookingDTO, asBooker);
+    await s.starpayCallback({ billRefNo: order, status: 'PAID' });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    mockedSendSMS.mockClear();
+    return prisma.booking.findFirstOrThrow({
+      where: { orderNumber: order },
+      include: { passengers: { orderBy: { seatNumber: 'asc' } } },
+    });
+  };
+
+  const seatsOf = (tripId: string) =>
+    prisma.tripSeat.findMany({
+      where: { tripId },
+      orderBy: { seatNumber: 'asc' },
+      select: { seatNumber: true, status: true },
+    });
+  const counters = (tripId: string) =>
+    prisma.trip.findUniqueOrThrow({
+      where: { id: tripId },
+      select: { availableSeats: true, bookedSeats: true },
+    });
+  const fareOf = (p: {
+    totalAmount: Prisma.Decimal;
+    platformFee: Prisma.Decimal;
+  }) => p.totalAmount.minus(p.platformFee);
+  const smsTo = () =>
+    mockedSendSMS.mock.calls.map(([to, message]) => [
+      String(to),
+      String(message),
+    ]);
+
+  beforeAll(async () => {
+    c = new BookingCancellationService(
+      prisma,
+      new SeatInventoryService(),
+      s,
+      redis as unknown as Redis,
+    );
+    const now = Date.now();
+    for (const [id, companyId, offset] of [
+      [trips.far, ids.company1, 48],
+      [trips.near, ids.company1, 5],
+      [trips.late, ids.company1, 1.5],
+      [trips.noPolicy, ids.company2, 1.5],
+      [trips.gone, ids.company1, -1],
+    ] as const) {
+      const dep = new Date(now + offset * hour);
+      const arr = new Date(now + (offset + 6) * hour);
+      await prisma.$executeRaw`
+        INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
+                           "originTerminalId", "destinationCityId", "destinationTerminalId",
+                           "estimatedDuration", "baseFare", "currentFare", "totalSeats",
+                           "availableSeats", "bookedSeats", status, "departureTime", "arrivalTime",
+                           "createdAt", "updatedAt")
+        VALUES (${id}::uuid, ${companyId}::uuid, ${ids.route1}::uuid, ${ids.bus1}::uuid,
+                ${ids.driver1}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
+                ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid, 360, 500, 500, 4, 4, 0,
+                'scheduled'::trips_status_enum, ${dep}::timestamp, ${arr}::timestamp,
+                ${day(5)}::timestamp, ${day(5)}::timestamp)`;
+      for (const seatNumber of ['1', '2', '3', '4']) {
+        await prisma.$executeRaw`
+          INSERT INTO trip_seats ("tripId", "seatNumber", "createdAt", "updatedAt")
+          VALUES (${id}::uuid, ${seatNumber}, ${day(5)}, ${day(5)})`;
+      }
+    }
+    await prisma.user.createMany({
+      data: [
+        [
+          booker,
+          'Bona',
+          'Booker',
+          '0978000001',
+          'PASSANGER',
+          'PASSANGER',
+          null,
+        ],
+        [
+          other,
+          'Other',
+          'Person',
+          '0978000002',
+          'PASSANGER',
+          'PASSANGER',
+          null,
+        ],
+        [
+          admin1,
+          'Admin',
+          'One',
+          '0978000011',
+          'COMPANY_ADMIN',
+          'TRANSPORT_COMPANY',
+          ids.company1,
+        ],
+        [
+          sales1,
+          'Sales',
+          'One',
+          '0978000012',
+          'SALES',
+          'TRANSPORT_COMPANY',
+          ids.company1,
+        ],
+        [
+          admin2,
+          'Admin',
+          'Two',
+          '0978000021',
+          'COMPANY_ADMIN',
+          'TRANSPORT_COMPANY',
+          ids.company2,
+        ],
+      ].map(([id, firstName, lastName, phone, role, realm, companyId]) => ({
+        id: id!,
+        firstName: firstName!,
+        lastName: lastName!,
+        phone: phone!,
+        role: role as 'PASSANGER',
+        realm: realm as 'PASSANGER',
+        companyId,
+      })),
+    });
+  });
+
+  it('refundRuleFor: the company tier for the hours left, else the BR02 bands', () => {
+    const tiers = [
+      {
+        id: 't24',
+        hoursBeforeDeparture: new Prisma.Decimal(24),
+        refundPercentage: new Prisma.Decimal(80),
+      },
+      {
+        id: 't2.5',
+        hoursBeforeDeparture: new Prisma.Decimal(2.5),
+        refundPercentage: new Prisma.Decimal(50),
+      },
+    ];
+    const rule = (h: number, t = tiers) => {
+      const r = refundRuleFor(h, t);
+      return [r.rule, r.refundPercentage.toString(), r.tierId];
+    };
+    expect(rule(48)).toEqual(['company_policy', '80', 't24']);
+    expect(rule(24)).toEqual(['company_policy', '80', 't24']);
+    expect(rule(23.9)).toEqual(['company_policy', '50', 't2.5']);
+    expect(rule(2.5)).toEqual(['company_policy', '50', 't2.5']);
+    expect(rule(2.4)).toEqual(['company_policy', '0', null]);
+    expect(rule(5, [])).toEqual(['BR02', '80', null]);
+    expect(rule(2, [])).toEqual(['BR02', '80', null]);
+    expect(rule(1.99, [])).toEqual(['BR02', '50', null]);
+    expect(rule(1, [])).toEqual(['BR02', '50', null]);
+    expect(rule(0.99, [])).toEqual(['BR02', '0', null]);
+  });
+
+  it('the booker cancels chosen seats, then the rest: 80 % of the fare, the fee kept, seats freed', async () => {
+    const booking = await paidBooking(trips.far, [
+      { fullName: 'Bona Booker', phone: '0978000001', seatNumber: '1' },
+      { fullName: 'Friend One', phone: '0978000101', seatNumber: '2' },
+      { fullName: 'Friend Two', seatNumber: '3' },
+    ]);
+    expect(await counters(trips.far)).toEqual({
+      availableSeats: 1,
+      bookedSeats: 3,
+    });
+
+    const first = await c.cancelOwnBooking(
+      booker,
+      booking.bookingReference.toLowerCase(),
+      ['2'],
+    );
+    const seat2 = booking.passengers[1];
+    expect(first).toEqual({
+      bookingReference: booking.bookingReference,
+      bookingStatus: 'confirmed',
+      cancelledSeats: ['2'],
+      refund: {
+        refundReference: expect.stringMatching(
+          /^RF-[A-HJKMNP-Z2-9]{8}$/,
+        ) as unknown as string,
+        status: 'pending',
+        refundPercentage: '80',
+        originalAmount: seat2.totalAmount.toFixed(2),
+        refundAmount: fareOf(seat2).times(0.8).toFixed(2),
+        collectFrom: 'Selam Bus',
+      },
+    });
+    const ref1 = first.refund!.refundReference;
+    expect(await seatsOf(trips.far)).toEqual([
+      { seatNumber: '1', status: 'BOOKED' },
+      { seatNumber: '2', status: 'AVAILABLE' },
+      { seatNumber: '3', status: 'BOOKED' },
+      { seatNumber: '4', status: 'AVAILABLE' },
+    ]);
+    expect(await counters(trips.far)).toEqual({
+      availableSeats: 2,
+      bookedSeats: 2,
+    });
+    const refund = await prisma.refund.findUniqueOrThrow({
+      where: { refundReference: ref1 },
+      include: { passengers: { select: { seatNumber: true } } },
+    });
+    expect(refund).toMatchObject({
+      bookingId: booking.id,
+      requestedById: booker,
+      reason: 'cancellation',
+      platformFeeRefunded: new Prisma.Decimal(0),
+      metadata: {
+        seats: ['2'],
+        refundPercentage: '80',
+        rule: 'company_policy',
+        channel: 'account',
+      },
+      passengers: [{ seatNumber: '2' }],
+    });
+    expect(refund.paymentId).toBe(
+      (
+        await prisma.payment.findFirstOrThrow({
+          where: { bookingId: booking.id },
+        })
+      ).id,
+    );
+    // the booker gets the refund details; the passenger with their own phone is told
+    expect(smsTo()).toEqual([
+      [
+        '0978000001',
+        `Booking ${booking.bookingReference}: seat(s) 2 cancelled. Refund ${fareOf(seat2).times(0.8).toFixed(2)} ETB: collect it from Selam Bus with refund ref. ${ref1} and this phone.`,
+      ],
+      [
+        '0978000101',
+        `Dear Friend One. Your ticket no. ${seat2.ticketNumber} for seat 2 (booking ${booking.bookingReference}) has been cancelled.`,
+      ],
+    ]);
+    // the cancelled seat shows as cancelled in the lookups
+    expect(
+      (
+        await s.getBookingDetailByBookingNumber(
+          seat2.ticketNumber!,
+          '0978000101',
+        )
+      ).bookingStatus,
+    ).toBe('cancelled');
+    expect(
+      (
+        await s.lookupBookingByReference(booking.bookingReference, '0978000001')
+      ).passengers.map((p) => [p.seat, p.cancelled]),
+    ).toEqual([
+      ['1', false],
+      ['2', true],
+      ['3', false],
+    ]);
+
+    // the same seat again; a seat not in the booking; another user
+    expect(
+      await errorOf(() =>
+        c.cancelOwnBooking(booker, booking.bookingReference, ['2']),
+      ),
+    ).toEqual({
+      error: 'BadRequestException',
+      status: 400,
+      message: 'Seat 2 is not an active seat of this booking.',
+    });
+    expect(
+      await errorOf(() =>
+        c.cancelOwnBooking(booker, booking.bookingReference, []),
+      ),
+    ).toMatchObject({
+      status: 400,
+      message: 'Choose at least one seat to cancel.',
+    });
+    expect(
+      await errorOf(() => c.cancelOwnBooking(other, booking.bookingReference)),
+    ).toEqual({
+      error: 'NotFoundException',
+      status: 404,
+      message: 'Booking not found.',
+    });
+
+    // the rest: the booking is cancelled
+    mockedSendSMS.mockClear();
+    const rest = await c.cancelOwnBooking(booker, booking.bookingReference);
+    expect(rest).toMatchObject({
+      bookingStatus: 'cancelled',
+      cancelledSeats: ['1', '3'],
+    });
+    expect(
+      await prisma.booking.findUniqueOrThrow({
+        where: { id: booking.id },
+        select: { status: true, cancellationReason: true },
+      }),
+    ).toEqual({
+      status: 'cancelled',
+      cancellationReason: 'Cancelled by the booker',
+    });
+    expect(await counters(trips.far)).toEqual({
+      availableSeats: 4,
+      bookedSeats: 0,
+    });
+    // a passenger without a phone of their own, or with the contact phone, gets no extra SMS
+    expect(smsTo().map(([to]) => to)).toEqual(['0978000001']);
+    expect(
+      await errorOf(() => c.cancelOwnBooking(booker, booking.bookingReference)),
+    ).toMatchObject({
+      status: 409,
+      message: 'This booking is already cancelled.',
+    });
+  });
+
+  it('by reference: a code to the contact phone, then the cancellation (5 h before: 50 %)', async () => {
+    const booking = await paidBooking(trips.near, [
+      { fullName: 'Bona Booker', seatNumber: '1' },
+    ]);
+    const reply = {
+      message:
+        'If the details match a booking, a code has been sent to its contact phone.',
+    };
+
+    // the wrong phone: the same reply, no SMS
+    expect(
+      await c.requestCancellationCode(booking.bookingReference, '0978000002'),
+    ).toEqual(reply);
+    expect(mockedSendSMS).not.toHaveBeenCalled();
+    redis.store.clear();
+
+    expect(
+      await c.requestCancellationCode(
+        booking.bookingReference,
+        '+251978000001',
+      ),
+    ).toEqual(reply);
+    const [[to, message]] = smsTo();
+    expect(to).toBe('0978000001');
+    const code = /is (\d{6})\./.exec(message)![1];
+    expect(message).toBe(
+      `Your code to cancel booking ${booking.bookingReference} is ${code}. It expires in 5 minutes.`,
+    );
+    expect(
+      await errorOf(() =>
+        c.requestCancellationCode(booking.bookingReference, '0978000001'),
+      ),
+    ).toMatchObject({
+      status: 429,
+    });
+
+    const invalid = {
+      error: 'UnauthorizedException',
+      status: 401,
+      message: 'The code is invalid or has expired.',
+    };
+    expect(
+      await errorOf(() =>
+        c.confirmCancellation(
+          booking.bookingReference,
+          '0978000001',
+          code === '000000' ? '111111' : '000000',
+        ),
+      ),
+    ).toEqual(invalid);
+    // the right code with a phone that is not the contact phone
+    expect(
+      await errorOf(() =>
+        c.confirmCancellation(booking.bookingReference, '0978000002', code),
+      ),
+    ).toEqual(invalid);
+
+    const result = await c.confirmCancellation(
+      booking.bookingReference,
+      '0978000001',
+      code,
+    );
+    expect(result.refund).toMatchObject({
+      refundPercentage: '50',
+      refundAmount: fareOf(booking.passengers[0]).times(0.5).toFixed(2),
+    });
+    // the code works once
+    expect(
+      await errorOf(() =>
+        c.confirmCancellation(booking.bookingReference, '0978000001', code),
+      ),
+    ).toEqual(invalid);
+    expect(
+      (
+        await prisma.refund.findFirstOrThrow({
+          where: { bookingId: booking.id },
+        })
+      ).metadata,
+    ).toMatchObject({ channel: 'sms_code' });
+  });
+
+  it('90 min before: the company policy gives nothing (closed at once); without a policy BR02 gives 50 %', async () => {
+    const late = await paidBooking(trips.late, [
+      { fullName: 'Bona Booker', seatNumber: '1' },
+    ]);
+    const none = await c.cancelOwnBooking(booker, late.bookingReference);
+    expect(none.refund).toMatchObject({
+      status: 'processed',
+      refundAmount: '0.00',
+      refundPercentage: '0',
+    });
+    expect(smsTo()).toEqual([
+      [
+        '0978000001',
+        `Booking ${late.bookingReference}: seat(s) 1 cancelled. No refund is due under the cancellation policy.`,
+      ],
+    ]);
+    expect(await seatsOf(trips.late)).toContainEqual({
+      seatNumber: '1',
+      status: 'AVAILABLE',
+    });
+
+    const br02 = await paidBooking(trips.noPolicy, [
+      { fullName: 'Bona Booker', seatNumber: '1' },
+    ]);
+    expect(br02.cancellationPolicyId).toBeNull();
+    const half = await c.cancelOwnBooking(booker, br02.bookingReference);
+    expect(half.refund).toMatchObject({
+      status: 'pending',
+      refundPercentage: '50',
+      refundAmount: fareOf(br02.passengers[0]).times(0.5).toFixed(2),
+      collectFrom: 'Sky Bus',
+    });
+    expect(
+      (await prisma.refund.findFirstOrThrow({ where: { bookingId: br02.id } }))
+        .metadata,
+    ).toMatchObject({ rule: 'BR02' });
+  });
+
+  it('an unpaid booking is cancelled whole, without a refund; only as a whole', async () => {
+    mockedPost.mockImplementationOnce(() =>
+      Promise.resolve({ data: { data: { order_id: 'ORD-F29-UNPAID' } } }),
+    );
+    const created = await s.createBooking(
+      {
+        tripId: trips.near,
+        passengers: [
+          { fullName: 'Bona Booker', seatNumber: '2' },
+          { fullName: 'Friend', seatNumber: '3' },
+        ],
+      } as CreateBookingDTO,
+      asBooker,
+    );
+    const ref = created.booking.bookingReference;
+    expect(
+      await errorOf(() => c.cancelOwnBooking(booker, ref, ['2'])),
+    ).toMatchObject({
+      status: 400,
+      message: 'An unpaid booking can only be cancelled as a whole.',
+    });
+    expect(await c.cancelOwnBooking(booker, ref)).toEqual({
+      bookingReference: ref,
+      bookingStatus: 'cancelled',
+      cancelledSeats: ['2', '3'],
+      refund: null,
+    });
+    expect(
+      await prisma.booking.findUniqueOrThrow({
+        where: { id: created.booking.id },
+        select: {
+          status: true,
+          payments: { select: { status: true } },
+          refunds: { select: { id: true } },
+        },
+      }),
+    ).toEqual({
+      status: 'cancelled',
+      payments: [{ status: 'cancelled' }],
+      refunds: [],
+    });
+    expect(await seatsOf(trips.near)).toEqual(
+      ['1', '2', '3', '4'].map((seatNumber) => ({
+        seatNumber,
+        status: 'AVAILABLE',
+      })),
+    );
+    expect(mockedSendSMS).not.toHaveBeenCalled();
+    // a PAID callback after that is flagged, as for an expired booking
+    expect(
+      await s.starpayCallback({ billRefNo: 'ORD-F29-UNPAID', status: 'PAID' }),
+    ).toEqual({
+      received: true,
+      outcome: 'review_required',
+    });
+  });
+
+  it('a departed or cancelled trip cannot be cancelled', async () => {
+    const booking = await paidBooking(trips.near, [
+      { fullName: 'Bona Booker', seatNumber: '4' },
+    ]);
+    await prisma.trip.update({
+      where: { id: trips.near },
+      data: { status: 'cancelled' },
+    });
+    expect(
+      await errorOf(() => c.cancelOwnBooking(booker, booking.bookingReference)),
+    ).toMatchObject({
+      status: 409,
+      message:
+        'The trip was cancelled or has ended; this booking can no longer be cancelled online.',
+    });
+    await prisma.trip.update({
+      where: { id: trips.near },
+      data: { status: 'scheduled', departureTime: new Date(Date.now() - hour) },
+    });
+    expect(
+      await errorOf(() => c.cancelOwnBooking(booker, booking.bookingReference)),
+    ).toMatchObject({
+      status: 409,
+      message:
+        'The trip has already departed; this booking can no longer be cancelled.',
+    });
+  });
+
+  it("company staff see their company's refunds; a super admin sees all", async () => {
+    const refs = async (actor: object, status?: string) =>
+      (await c.listRefunds(actor, { status, limit: 100 })).data.map(
+        (r) => r.trip.company,
+      );
+    expect(new Set(await refs(staff(admin1, ids.company1)))).toEqual(
+      new Set(['Selam Bus']),
+    );
+    expect(new Set(await refs(staff(sales1, ids.company1, 'SALES')))).toEqual(
+      new Set(['Selam Bus']),
+    );
+    expect(await refs(staff(admin2, ids.company2))).toEqual(['Sky Bus']);
+    expect(new Set(await refs(superAdmin))).toEqual(
+      new Set(['Selam Bus', 'Sky Bus']),
+    );
+    expect(
+      (
+        await c.listRefunds(staff(admin1, ids.company1), { status: 'pending' })
+      ).data.every((r) => r.status === 'pending'),
+    ).toBe(true);
+    expect(
+      await errorOf(() => c.listRefunds(superAdmin, { status: 'paid' })),
+    ).toMatchObject({
+      status: 400,
+    });
+  });
+
+  it('collecting a refund: the booker gets a code; staff record it with the reference, phone and code', async () => {
+    // the 80 % refund of seat 2 on the far trip; the booking is fully cancelled
+    const refund = await prisma.refund.findFirstOrThrow({
+      where: { status: 'pending', booking: { trip: { id: trips.far } } },
+      orderBy: { createdAt: 'asc' },
+      include: { booking: { select: { bookingReference: true } } },
+    });
+    const ref = refund.refundReference;
+    const notFound = {
+      error: 'NotFoundException',
+      status: 404,
+      message: 'Refund not found.',
+    };
+
+    // wrong phone, another company: the same 404, no SMS, and no cooldown
+    // used up for the staff who can collect it (no store reset in between)
+    expect(
+      await errorOf(() =>
+        c.requestCollectionCode(staff(admin1, ids.company1), ref, '0978000002'),
+      ),
+    ).toEqual(notFound);
+    expect(
+      await errorOf(() =>
+        c.requestCollectionCode(staff(admin2, ids.company2), ref, '0978000001'),
+      ),
+    ).toEqual(notFound);
+    expect(mockedSendSMS).not.toHaveBeenCalled();
+
+    expect(
+      await c.requestCollectionCode(
+        staff(sales1, ids.company1, 'SALES'),
+        ref,
+        '+251978000001',
+      ),
+    ).toEqual({
+      message: "A code has been sent to the booker's phone.",
+    });
+    const [[to, message]] = smsTo();
+    const code = /is (\d{6})\./.exec(message)![1];
+    expect([to, message]).toEqual([
+      '0978000001',
+      `Your code to collect refund ${ref} of ${refund.refundAmount.toFixed(2)} ETB from Selam Bus is ${code}. Give it to the staff only at the counter. It expires in 5 minutes.`,
+    ]);
+
+    expect(
+      await errorOf(() =>
+        c.markRefundPaid(
+          staff(admin1, ids.company1),
+          ref,
+          '0978000001',
+          code === '000000' ? '111111' : '000000',
+        ),
+      ),
+    ).toMatchObject({ status: 401 });
+    const paid = await c.markRefundPaid(
+      staff(admin1, ids.company1),
+      ref,
+      '0978000001',
+      code,
+    );
+    expect(paid).toMatchObject({
+      refundReference: ref,
+      status: 'processed',
+      refundAmount: refund.refundAmount.toFixed(2),
+      seats: ['2'],
+      booking: { bookingReference: refund.booking.bookingReference },
+    });
+    expect(
+      await prisma.refund.findUniqueOrThrow({
+        where: { id: refund.id },
+        select: { approvedBy: true, processedAt: true },
+      }),
+    ).toEqual({
+      approvedBy: admin1,
+      processedAt: expect.any(Date) as unknown as Date,
+    });
+    // the other refund of the booking (seats 1 and 3) is still pending
+    expect(
+      (
+        await prisma.payment.findFirstOrThrow({
+          where: { bookingId: refund.bookingId },
+        })
+      ).status,
+    ).toBe('partially_refunded');
+    // paid once only
+    expect(
+      await errorOf(() =>
+        c.markRefundPaid(staff(admin1, ids.company1), ref, '0978000001', code),
+      ),
+    ).toEqual(notFound);
+
+    // the second refund: now every seat is cancelled and every refund paid
+    const second = await prisma.refund.findFirstOrThrow({
+      where: { bookingId: refund.bookingId, status: 'pending' },
+    });
+    redis.store.clear();
+    mockedSendSMS.mockClear();
+    await c.requestCollectionCode(
+      staff(admin1, ids.company1),
+      second.refundReference,
+      '0978000001',
+    );
+    const code2 = /is (\d{6})\./.exec(smsTo()[0][1])![1];
+    await c.markRefundPaid(
+      staff(admin1, ids.company1),
+      second.refundReference,
+      '0978000001',
+      code2,
+    );
+    expect(
+      (
+        await prisma.payment.findFirstOrThrow({
+          where: { bookingId: refund.bookingId },
+        })
+      ).status,
+    ).toBe('refunded');
   });
 });
