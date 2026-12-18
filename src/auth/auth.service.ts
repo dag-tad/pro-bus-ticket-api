@@ -5,17 +5,18 @@ import {
   Inject,
   Injectable,
   NotFoundException,
+  ServiceUnavailableException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { LoginDTO } from '../dto/loing.dto';
 import * as bcrypt from 'bcrypt';
 import { JwtService } from '@nestjs/jwt';
-import axios from 'axios';
 import { randomInt, randomBytes, timingSafeEqual } from 'crypto';
 import { REDIS_CLIENT } from '../redis/redis.provider';
 import Redis from 'ioredis';
 import { PrismaService } from '../prisma/prisma.service';
 import { sendSMS } from '../util/send-message';
+import type { User } from '../generated/prisma/client';
 import {
   UserCompanyDetail,
   UserPublicRow,
@@ -54,6 +55,16 @@ const RESET_MAX_REQUESTS_PER_HOUR = 5;
 const RESET_REQUEST_REPLY =
   'If this phone number is registered, a one-time password has been sent to it.';
 const RESET_INVALID_CODE = 'The code is invalid or has expired.';
+
+/** Login (2FA) code limits (audit F17). */
+const LOGIN_OTP_TTL_S = 300;
+const LOGIN_OTP_MAX_ATTEMPTS = 5;
+const LOGIN_INVALID_CODE = 'The code is invalid or has expired.';
+
+/** Redis keys of a pending 2FA login. */
+const loginOtpKey = (userId: string) => `auth:otp:user:${userId}`;
+const loginOtpAttemptsKey = (userId: string) =>
+  `auth:otp-attempts:user:${userId}`;
 
 /** Constant-time comparison of two codes. */
 function sameCode(expected: string, given: string): boolean {
@@ -96,7 +107,7 @@ export class AuthService {
     loginDTO: LoginDTO,
   ): Promise<
     | { accessToken: string; refreshToken: string; success: boolean }
-    | { success: boolean }
+    | { otpToken: string; success: boolean }
     | HttpException
   > {
     const user = await this.prisma.user.findUnique({
@@ -137,85 +148,34 @@ export class AuthService {
     );
 
     if (passwordMatched) {
-      const sub = user.id;
-      const payload = accessTokenClaims(user);
-
-      const jti = randomBytes(64).toString('hex');
-
-      const refreshToken = this.jwtService.sign(
-        {
-          sub,
-          jti,
-          purpose: 'refreshToken',
-        },
-        { expiresIn: '7d', secret: process.env.JWT_REFRESH_SECRET },
-      );
-
-      const loginToken = this.jwtService.sign(
-        {
-          sub,
-          ...payload,
-          purpose: 'accessToken',
-        },
-        { expiresIn: '10m' },
-      );
-
-      // save refreshToken on redis.
-      await this.redis.set(
-        `auth:refreshToken:user:${sub}`,
-        refreshToken,
-        'EX',
-        604800,
-      );
-
       if (user.enable2FA) {
+        // No session yet (F17): only a short-lived token that can do nothing
+        // but verify the code sent to the user's phone.
         const otp = generateOtp();
+        await this.redis.set(loginOtpKey(user.id), otp, 'EX', LOGIN_OTP_TTL_S);
+        await this.redis.del(loginOtpAttemptsKey(user.id));
 
-        // save accessToken on redis
-        await this.redis.set(
-          `auth:accessToken:user:${sub}`,
-          loginToken,
-          'EX',
-          500,
+        const sent = await sendSMS(
+          user.phone,
+          `Your one time password is ${otp}. Use this to login`,
         );
-        // save otp on redis
-        await this.redis.set(`auth:otp:user:${sub}`, otp, 'EX', 300);
-        const url = process.env.SMS_URL!;
-        const sender_short_code = process.env.SMS_SHORT_CODE!;
-        const message = `Your one time password is ${otp}. Use this to login`;
-        await axios.post(
-          url,
-          {
-            sender: sender_short_code,
-            to: user.phone,
-            message,
-          },
-          {
-            headers: {
-              Authorization: process.env.SMS_AUTHORIZATION,
-            },
-          },
-        );
+        if (!sent) {
+          await this.redis.del(loginOtpKey(user.id));
+          throw new ServiceUnavailableException(
+            'The login code could not be sent. Please try again.',
+          );
+        }
 
         return {
-          accessToken: this.jwtService.sign(
-            { sub, purpose: 'otp' },
-            { expiresIn: '3m' },
+          otpToken: this.jwtService.sign(
+            { sub: user.id, purpose: 'otp' },
+            { expiresIn: LOGIN_OTP_TTL_S },
           ),
-          refreshToken: refreshToken,
           success: true,
         };
       }
 
-      await this.redis.del(loginAttemptKey);
-      await this.redis.del(temporaryLockKey);
-      await this.redis.del(blockUserKey);
-
-      return {
-        accessToken: loginToken,
-        refreshToken: refreshToken,
-        success: true,
-      };
+      return { ...(await this.startSession(user)), success: true };
     } else {
       const userBlocked = (await this.redis.get(
         blockUserKey,
@@ -250,37 +210,88 @@ export class AuthService {
     }
   }
 
+  /**
+   * Second login step (F17): the code sent at login, at most
+   * LOGIN_OTP_MAX_ATTEMPTS tries, single use. Starts the session.
+   */
   async verifyOTP(
     userId: string,
-    otp: number,
-  ): Promise<{ accessToken: string; refreshToken: string } | HttpException> {
-    const savedOtp = await this.redis.get(`auth:otp:user:${userId}`);
-    const refreshToken = await this.redis.get(
-      `auth:refreshToken:user:${userId}`,
-    );
+    otp: string,
+  ): Promise<{ accessToken: string; refreshToken: string }> {
+    const codeKey = loginOtpKey(userId);
+    const attemptsKey = loginOtpAttemptsKey(userId);
+
+    const savedOtp = await this.redis.get(codeKey);
     if (!savedOtp) {
-      return new UnauthorizedException();
+      throw new UnauthorizedException(LOGIN_INVALID_CODE);
     }
 
-    if (Number(savedOtp) !== otp) {
-      return new UnauthorizedException();
+    const attempts = await this.redis.incr(attemptsKey);
+    await this.redis.expire(attemptsKey, LOGIN_OTP_TTL_S);
+
+    if (attempts > LOGIN_OTP_MAX_ATTEMPTS || !sameCode(savedOtp, otp)) {
+      if (attempts >= LOGIN_OTP_MAX_ATTEMPTS) {
+        await this.redis.del(codeKey, attemptsKey);
+      }
+      throw new UnauthorizedException(LOGIN_INVALID_CODE);
     }
 
-    const savedAccessToken = await this.redis.get(
-      `auth:accessToken:user:${userId}`,
+    // Single use: only the request that removes the code goes on.
+    const removed = await this.redis.del(codeKey);
+    await this.redis.del(attemptsKey);
+    if (removed !== 1) {
+      throw new UnauthorizedException(LOGIN_INVALID_CODE);
+    }
+
+    const user = await this.prisma.user.findUnique({ where: { id: userId } });
+    if (!user || !user.enabled) {
+      throw new UnauthorizedException(LOGIN_INVALID_CODE);
+    }
+
+    return this.startSession(user);
+  }
+
+  /**
+   * Issues an access and a refresh token, keeps the refresh token in Redis and
+   * clears the failed-login counters.
+   */
+  private async startSession(
+    user: User,
+  ): Promise<{ accessToken: string; refreshToken: string }> {
+    const sub = user.id;
+
+    const refreshToken = this.jwtService.sign(
+      {
+        sub,
+        jti: randomBytes(64).toString('hex'),
+        purpose: 'refreshToken',
+      },
+      { expiresIn: '7d', secret: process.env.JWT_REFRESH_SECRET },
     );
 
-    if (!savedAccessToken) {
-      return new UnauthorizedException();
-    }
+    const accessToken = this.jwtService.sign(
+      {
+        sub,
+        ...accessTokenClaims(user),
+        purpose: 'accessToken',
+      },
+      { expiresIn: '10m' },
+    );
 
-    await this.redis.del(`auth:otp:user:${userId}`);
-    await this.redis.del(`auth:accessToken:user:${userId}`);
+    await this.redis.set(
+      `auth:refreshToken:user:${sub}`,
+      refreshToken,
+      'EX',
+      604800,
+    );
 
-    return {
-      accessToken: savedAccessToken as string,
-      refreshToken: refreshToken as string,
-    };
+    await this.redis.del(
+      `auth:login-attempt-count:user:${sub}`,
+      `auth:temporary-lock:user:${sub}`,
+      `auth:block-user:user:${sub}`,
+    );
+
+    return { accessToken, refreshToken };
   }
 
   async findOne(email: string): Promise<UserPublicRow> {

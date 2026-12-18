@@ -26,7 +26,9 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       userId: payload.sub,
       role: payload.role,
       realm: payload.realm,
-      companyId: payload.companyId
+      companyId: payload.companyId,
+      // checked by AccessTokenJWTGuard and OTPVerifyJWTGuard (F17)
+      purpose: payload.purpose,
     };
   }
 }

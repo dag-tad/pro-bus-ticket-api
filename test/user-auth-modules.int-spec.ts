@@ -29,6 +29,13 @@ import { ROLE } from 'src/enums/role.enum';
 import { REALM } from 'src/enums/realm.enum';
 import { Gender } from 'src/enums/gender.enum';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
+import { ExecutionContext } from '@nestjs/common';
+import { VerifyOtpDTO } from 'src/dto/verify-otp.dto';
+import { JwtStrategy } from 'src/auth/jwt-strategy';
+import { AccessTokenJWTGuard } from 'src/auth/guard/access-token-jwt.guard';
+import { OTPVerifyJWTGuard } from 'src/auth/guard/otp-verify-jwt.guard';
 import {
   resetSchemaFromMigrations,
   testDatabaseUrl,
@@ -744,40 +751,132 @@ describe('AuthService login', () => {
     ).toBe(false);
   });
 
-  it('success with 2FA, then verifyOTP', async () => {
+  it('success with 2FA: only an OTP token, no session (F17)', async () => {
+    redis.store.delete(`auth:refreshToken:user:${ids.twofa}`);
+    mockedSendSMS.mockClear();
     const result = (await s.auth.login({
       phone: '0911000006',
       password: PASSWORDS.current,
-    })) as { accessToken: string; refreshToken: string; success: boolean };
-    expect(mockedAxiosPost).toHaveBeenCalledTimes(1);
-    const [url, body] = mockedAxiosPost.mock.calls[0] as [
-      string,
-      { sender: string; to: string; message: string },
-    ];
-    expect({
-      url,
-      body: { ...body, message: maskOtp(body.message) },
-      success: result.success,
-      accessToken: token(result.accessToken),
-      refreshToken: token(result.refreshToken),
-    }).toMatchSnapshot();
+    })) as Record<string, unknown>;
+    expect(Object.keys(result).sort()).toEqual(['otpToken', 'success']);
+    expect(token(result.otpToken)).toEqual({
+      sub: '<twofa>',
+      purpose: 'otp',
+      lifetime: 300,
+    });
+    expect(mockedSendSMS).toHaveBeenCalledTimes(1);
+    const [to, message] = mockedSendSMS.mock.calls[0] as [string, string];
+    expect({ to, message: maskOtp(message) }).toEqual({
+      to: '0911000006',
+      message: 'Your one time password is <otp>. Use this to login',
+    });
+    // the code is in the message and in redis; no refresh token yet
+    expect(message).toContain(redis.store.get(`auth:otp:user:${ids.twofa}`));
+    expect(redis.store.has(`auth:refreshToken:user:${ids.twofa}`)).toBe(false);
+    expect(redis.store.has(`auth:accessToken:user:${ids.twofa}`)).toBe(false);
+  });
 
-    const otp = Number(redis.store.get(`auth:otp:user:${ids.twofa}`));
-    const stored = redis.store.get(`auth:accessToken:user:${ids.twofa}`);
+  it('2FA: the SMS fails, the login fails and no code is kept (F17)', async () => {
+    mockedSendSMS.mockResolvedValueOnce(false);
     expect(
-      await settle(() => s.auth.verifyOTP(ids.twofa, otp === 1 ? 2 : 1)),
-    ).toMatchSnapshot();
-    const verified = (await s.auth.verifyOTP(ids.twofa, otp)) as {
-      accessToken: string;
-      refreshToken: string;
-    };
-    expect(verified.accessToken).toBe(stored);
-    expect(verified.refreshToken).toBe(result.refreshToken);
-    expect(token(verified.accessToken)).toMatchSnapshot();
+      await errorOf(() =>
+        s.auth.login({ phone: '0911000006', password: PASSWORDS.current }),
+      ),
+    ).toEqual({
+      error: 'ServiceUnavailableException',
+      status: 503,
+      message: 'The login code could not be sent. Please try again.',
+    });
     expect(redis.store.has(`auth:otp:user:${ids.twofa}`)).toBe(false);
-    expect(
-      await settle(() => s.auth.verifyOTP(ids.twofa, otp)),
-    ).toMatchSnapshot();
+  });
+
+  it('verifyOTP: wrong code, right code starts the session, single use (F17)', async () => {
+    await s.auth.login({ phone: '0911000006', password: PASSWORDS.current });
+    const otp = redis.store.get(`auth:otp:user:${ids.twofa}`)!;
+    const wrong = otp === '000000' ? '000001' : '000000';
+    const invalid = {
+      error: 'UnauthorizedException',
+      status: 401,
+      message: 'The code is invalid or has expired.',
+    };
+    expect(await errorOf(() => s.auth.verifyOTP(ids.twofa, wrong))).toEqual(
+      invalid,
+    );
+
+    const tokens = await s.auth.verifyOTP(ids.twofa, otp);
+    expect(Object.keys(tokens).sort()).toEqual(['accessToken', 'refreshToken']);
+    expect(token(tokens.accessToken)).toMatchObject({
+      sub: '<twofa>',
+      purpose: 'accessToken',
+      role: 'SALES',
+      lifetime: 600,
+    });
+    expect(token(tokens.refreshToken)).toMatchObject({
+      sub: '<twofa>',
+      purpose: 'refreshToken',
+      lifetime: 604800,
+    });
+    expect(redis.store.get(`auth:refreshToken:user:${ids.twofa}`)).toBe(
+      tokens.refreshToken,
+    );
+    for (const key of [
+      `auth:otp:user:${ids.twofa}`,
+      `auth:otp-attempts:user:${ids.twofa}`,
+      `auth:login-attempt-count:user:${ids.twofa}`,
+    ]) {
+      expect(redis.store.has(key)).toBe(false);
+    }
+    // the same code a second time
+    expect(await errorOf(() => s.auth.verifyOTP(ids.twofa, otp))).toEqual(
+      invalid,
+    );
+  });
+
+  it('verifyOTP: 5 wrong codes cancel the login (F17)', async () => {
+    await s.auth.login({ phone: '0911000006', password: PASSWORDS.current });
+    const otp = redis.store.get(`auth:otp:user:${ids.twofa}`)!;
+    const wrong = otp === '000000' ? '000001' : '000000';
+    for (let i = 0; i < 5; i++) {
+      expect(await errorOf(() => s.auth.verifyOTP(ids.twofa, wrong))).toEqual(
+        expect.objectContaining({ status: 401 }),
+      );
+    }
+    expect(redis.store.has(`auth:otp:user:${ids.twofa}`)).toBe(false);
+    expect(redis.store.has(`auth:otp-attempts:user:${ids.twofa}`)).toBe(false);
+    // the right code no longer works
+    expect(await errorOf(() => s.auth.verifyOTP(ids.twofa, otp))).toEqual(
+      expect.objectContaining({ status: 401 }),
+    );
+    // a new login sends a new code with a fresh count
+    await s.auth.login({ phone: '0911000006', password: PASSWORDS.current });
+    const next = redis.store.get(`auth:otp:user:${ids.twofa}`)!;
+    await expect(s.auth.verifyOTP(ids.twofa, next)).resolves.toHaveProperty(
+      'accessToken',
+    );
+  });
+
+  it('verifyOTP: a code with a leading zero; an account disabled meanwhile (F17)', async () => {
+    redis.store.set(`auth:otp:user:${ids.twofa}`, '012345');
+    await expect(s.auth.verifyOTP(ids.twofa, '012345')).resolves.toHaveProperty(
+      'accessToken',
+    );
+
+    await s.auth.login({ phone: '0911000006', password: PASSWORDS.current });
+    const otp = redis.store.get(`auth:otp:user:${ids.twofa}`)!;
+    await prisma.user.update({
+      where: { id: ids.twofa },
+      data: { enabled: false },
+    });
+    try {
+      expect(await errorOf(() => s.auth.verifyOTP(ids.twofa, otp))).toEqual(
+        expect.objectContaining({ status: 401 }),
+      );
+    } finally {
+      await prisma.user.update({
+        where: { id: ids.twofa },
+        data: { enabled: true },
+      });
+    }
   });
 
   it('wrong passwords: temporary lock, then the account is blocked', async () => {
@@ -1525,5 +1624,72 @@ describe('F16a: user status and detail stay within the admin company', () => {
     expect(
       await errorOf(() => s.users.getUserDetail(driver, ids.sales1)),
     ).toMatchObject({ error: 'ForbiddenException', status: 403 });
+  });
+});
+
+describe('2FA tokens and guards (F17)', () => {
+  const ctx = {} as ExecutionContext;
+
+  it('the JWT strategy keeps the purpose', async () => {
+    const strategy = new JwtStrategy({
+      get: () => 'test-access-secret',
+    } as unknown as ConfigService);
+    await expect(
+      strategy.validate({
+        sub: 'u1',
+        role: 'SALES',
+        realm: 'TRANSPORT_COMPANY',
+        companyId: 'c1',
+        purpose: 'otp',
+      }),
+    ).resolves.toEqual({
+      userId: 'u1',
+      role: 'SALES',
+      realm: 'TRANSPORT_COMPANY',
+      companyId: 'c1',
+      purpose: 'otp',
+    });
+  });
+
+  it('an OTP token is not an access token, and the reverse', () => {
+    const access = new AccessTokenJWTGuard();
+    const otp = new OTPVerifyJWTGuard();
+    const otpUser = { userId: 'u1', purpose: 'otp' };
+    const accessUser = { userId: 'u1', role: 'SALES', purpose: 'accessToken' };
+
+    expect(() =>
+      access.handleRequest<unknown>(null, otpUser, null, ctx),
+    ).toThrow('Unauthorized');
+    expect(access.handleRequest<unknown>(null, accessUser, null, ctx)).toBe(
+      accessUser,
+    );
+
+    expect(otp.handleRequest<unknown>(null, otpUser, null, ctx)).toBe(otpUser);
+    expect(() =>
+      otp.handleRequest<unknown>(null, accessUser, null, ctx),
+    ).toThrow('Invalid OTP token');
+    expect(() => otp.handleRequest<unknown>(null, false, null, ctx)).toThrow(
+      'Unauthorized',
+    );
+  });
+
+  it('VerifyOtpDTO: six digits as text; a number keeps its leading zeros', async () => {
+    const check = async (otp: unknown) => {
+      const dto = plainToInstance(
+        VerifyOtpDTO,
+        { otp },
+        { enableImplicitConversion: true },
+      );
+      const errors = await validate(dto);
+      return errors.length ? 'invalid' : dto.otp;
+    };
+    expect(await check('012345')).toBe('012345');
+    expect(await check(12345)).toBe('012345');
+    expect(await check(987654)).toBe('987654');
+    expect(await check('12345')).toBe('invalid');
+    expect(await check('1234567')).toBe('invalid');
+    expect(await check('12a456')).toBe('invalid');
+    expect(await check(1234567)).toBe('invalid');
+    expect(await check(undefined)).toBe('invalid');
   });
 });

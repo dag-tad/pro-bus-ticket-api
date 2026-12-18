@@ -29,7 +29,7 @@ export class OTPVerifyJWTGuard extends AuthGuard('jwt') {
       throw new UnauthorizedException('Invalid OTP token');
     }
 
-    if (user.sub) {
+    if (user.userId) {
       return user;
     }
 

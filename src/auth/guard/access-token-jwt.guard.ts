@@ -24,15 +24,11 @@ export class AccessTokenJWTGuard extends AuthGuard('jwt') {
     if (err || !user) {
       throw err || new UnauthorizedException();
     }
-    // if (user.purpose !== 'accessToken') {
-    //   throw new UnauthorizedException();
-    // }
+    // A login OTP token (2FA pending) is not an access token (F17).
+    if (user.purpose !== 'accessToken') {
+      throw new UnauthorizedException();
+    }
 
     return user;
-    // if (user.sub) {
-    //   return user;
-    // }
-
-    // throw err || new UnauthorizedException();
   }
 }
