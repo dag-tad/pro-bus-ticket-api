@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Injectable,
   InternalServerErrorException,
+  NotFoundException,
 } from '@nestjs/common';
 import { CreateDriverDTO } from 'src/dto/create-driver.dto';
 import { PaginationDto } from 'src/dto/pagination.dto';
@@ -11,6 +12,7 @@ import { PrismaService } from 'src/prisma/prisma.service';
 import { Prisma } from 'src/generated/prisma/client';
 import { DriverStatus as DbDriverStatus } from 'src/generated/prisma/enums';
 import { buildPaginatedResponse, toSkipTake } from 'src/common/pagination';
+import { companyFilter } from 'src/common/company-scope';
 import {
   toTransportCompanyResponse,
   userPublicSelect,
@@ -191,9 +193,13 @@ export class DriverService {
     return buildPaginatedResponse(data, totalItems, page, limit);
   }
 
-  async getDriverById(id: string): Promise<DriverDetail | null> {
-    return this.prisma.driver.findUnique({
-      where: { id },
+  /** `companyId` is the caller's scope (F16): null for a super admin. */
+  async getDriverById(
+    id: string,
+    companyId: string | null = null,
+  ): Promise<DriverDetail | null> {
+    return this.prisma.driver.findFirst({
+      where: { id, ...companyFilter(companyId) },
       select: driverDetailSelect,
     });
   }
@@ -293,12 +299,40 @@ export class DriverService {
     }
   }
 
+  /**
+   * The driver and the bus must be in the caller's scope (F16; null for a super
+   * admin) and belong to the same company: another company's driver or bus is
+   * not found.
+   */
   async assignDriverToBus(data: {
     driverId: string;
     busId: string;
     userId?: string;
+    companyId?: string | null;
   }) {
     const { driverId, busId } = data;
+    const scope = companyFilter(data.companyId ?? null);
+    const [driver, bus] = await Promise.all([
+      this.prisma.driver.findFirst({
+        where: { id: driverId, ...scope },
+        select: { companyId: true },
+      }),
+      this.prisma.bus.findFirst({
+        where: { id: busId, ...scope },
+        select: { companyId: true },
+      }),
+    ]);
+    if (!driver) {
+      throw new NotFoundException('Driver not found.');
+    }
+    if (!bus) {
+      throw new NotFoundException('Bus not found.');
+    }
+    if (driver.companyId !== bus.companyId) {
+      throw new BadRequestException(
+        'The driver and the bus belong to different companies.',
+      );
+    }
     const now = new Date();
 
     return this.prisma.$transaction(async (tx) => {
