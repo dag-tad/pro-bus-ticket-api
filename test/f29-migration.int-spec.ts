@@ -92,10 +92,11 @@ beforeAll(async () => {
   await db.query('DROP SCHEMA IF EXISTS public CASCADE');
   await db.query('CREATE SCHEMA public');
 
-  // Every migration before F26.
+  // Every migration before F29.
   dir = mkdtempSync(resolve(tmpdir(), 'f29-'));
   const earlier = readdirSync(resolve(prismaDir, 'migrations')).filter(
-    (name) => name !== MIGRATION,
+    // the migrations dated before this one (and the lock file)
+    (name) => !/^\d/.test(name) || name < MIGRATION,
   );
   for (const name of earlier) {
     cpSync(

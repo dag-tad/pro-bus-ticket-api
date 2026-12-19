@@ -38,6 +38,7 @@ exports[`Booking flow PAID callback: confirmation SMS and the ticket lookup 3`] 
   "id": "<uuid>",
   "passengerName": "First Seat",
   "plateNumber": "AA-1",
+  "qrToken": "<qr token>",
   "seat": "1",
   "tripDuration": 360,
   "tripStatus": "scheduled",
@@ -631,14 +632,18 @@ exports[`F27: lookup by booking reference and phone; failed lookups are limited 
   "destination": "Adama",
   "passengers": [
     {
+      "boarded": false,
       "cancelled": false,
       "passengerName": "Child Passenger",
+      "qrToken": "<qr token>",
       "seat": "1",
       "ticketNumber": "<ticket>",
     },
     {
+      "boarded": false,
       "cancelled": false,
       "passengerName": "Adult Passenger",
+      "qrToken": "<qr token>",
       "seat": "2",
       "ticketNumber": "<ticket>",
     },
@@ -658,9 +663,11 @@ exports[`F28: guests book for themselves; signed-in passengers book for themselv
   "id": "<uuid>",
   "passengers": [
     {
+      "boarded": false,
       "cancelled": false,
       "passengerName": "Hana Bekele",
       "phone": "0977000001",
+      "qrToken": "<qr token>",
       "seat": "3",
       "ticketNumber": "<ticket>",
     },
