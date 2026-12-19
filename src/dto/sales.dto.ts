@@ -1,6 +1,8 @@
 import { ApiProperty } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import {
+  ArrayMaxSize,
+  IsArray,
   IsIn,
   IsInt,
   IsNotEmpty,
@@ -15,7 +17,7 @@ import {
   ETHIOPIAN_MOBILE,
   ETHIOPIAN_MOBILE_MESSAGE,
 } from 'src/common/ethiopian-phone';
-import { CreateBookingDTO } from './create-booking.dto';
+import { CreateBookingDTO, MAX_SEATS_PER_BOOKING } from './create-booking.dto';
 
 export const SALES_PAYMENTS = ['starpay', 'cash'] as const;
 
@@ -75,6 +77,50 @@ export class SalesTripQueryDto {
   @Min(1)
   @Max(100)
   limit?: number = 20;
+}
+
+/** A sales cancellation, step 1 (F31, SP05): the booking reference. */
+export class SalesCancelRequestDto {
+  @ApiProperty({ example: 'BT-7KQ2M9XA' })
+  @IsString()
+  @IsNotEmpty()
+  reference: string;
+}
+
+/** Step 2: the code the booker received, and optionally the seats. */
+export class SalesCancelConfirmDto extends SalesCancelRequestDto {
+  @ApiProperty({
+    description: 'The code the booker received by SMS',
+    example: '123456',
+  })
+  @IsString()
+  @IsNotEmpty()
+  otp: string;
+
+  @ApiProperty({
+    description:
+      'Seat numbers to cancel; omit to cancel every remaining seat of the booking',
+    required: false,
+    example: ['12'],
+  })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(MAX_SEATS_PER_BOOKING)
+  @IsString({ each: true })
+  seats?: string[];
+}
+
+/** The dashboard period: days (UTC), both included; default today. */
+export class SalesDashboardQueryDto {
+  @ApiProperty({ required: false, example: '2026-12-01' })
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'from must be YYYY-MM-DD' })
+  from?: string;
+
+  @ApiProperty({ required: false, example: '2026-12-31' })
+  @IsOptional()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'to must be YYYY-MM-DD' })
+  to?: string;
 }
 
 export class SalesPageQueryDto {

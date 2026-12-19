@@ -1,11 +1,20 @@
-import { ForbiddenException, Injectable } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+} from '@nestjs/common';
 import { Prisma } from 'src/generated/prisma/client';
-import { TripStatus as DbTripStatus } from 'src/generated/prisma/enums';
+import {
+  BookingStatus as DbBookingStatus,
+  PaymentMethod as DbPaymentMethod,
+  TripStatus as DbTripStatus,
+} from 'src/generated/prisma/enums';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { formatDecimal } from 'src/prisma/decimal';
 import { buildPaginatedResponse, toSkipTake } from 'src/common/pagination';
 import { SalesBookingDto } from 'src/dto/sales.dto';
 import { BookingService } from './booking.service';
+import { BookingCancellationService } from './booking-cancellation.service';
 
 export type SalesActor = {
   userId?: string;
@@ -33,6 +42,7 @@ export class SalesService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly bookings: BookingService,
+    private readonly cancellations: BookingCancellationService,
   ) {}
 
   /** The sales person and their company; a sales user without one is 403. */
@@ -122,6 +132,104 @@ export class SalesService {
       companyId,
       payment,
     });
+  }
+
+  /** Step 1 of a sales cancellation (SP05): a code to the booker. */
+  async requestCancellationCode(actor: SalesActor, reference: string) {
+    return this.cancellations.requestSalesCancellationCode(
+      this.seller(actor),
+      reference,
+    );
+  }
+
+  /** Step 2: the booker's code; the refund follows the F29 policy. */
+  async confirmCancellation(
+    actor: SalesActor,
+    reference: string,
+    code: string,
+    seats?: string[],
+  ) {
+    return this.cancellations.confirmSalesCancellation(
+      this.seller(actor),
+      reference,
+      code,
+      seats,
+    );
+  }
+
+  /**
+   * The sales person's dashboard (SP02, user decision: the fare only): for the
+   * bookings they made in the period (by booking date, UTC days), the tickets
+   * sold and their fare, without the service fee, by payment; tickets of
+   * those bookings that were cancelled since; bookings still waiting for
+   * payment.
+   */
+  async dashboard(actor: SalesActor, query: { from?: string; to?: string }) {
+    const { userId, companyId } = this.seller(actor);
+    const today = new Date().toISOString().slice(0, 10);
+    const from = query.from ?? query.to ?? today;
+    const to = query.to ?? query.from ?? today;
+    const start = new Date(`${from}T00:00:00.000Z`);
+    const end = new Date(`${to}T23:59:59.999Z`);
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+      throw new BadRequestException('from and to must be real dates.');
+    }
+    if (start > end) {
+      throw new BadRequestException('from must not be after to.');
+    }
+
+    const made: Prisma.BookingWhereInput = {
+      createdById: userId,
+      trip: { companyId },
+      createdAt: { gte: start, lte: end },
+    };
+    const paid: Prisma.BookingWhereInput = {
+      ...made,
+      status: { in: [DbBookingStatus.confirmed, DbBookingStatus.completed] },
+    };
+    const sold = (byPayment: Prisma.BookingWhereInput = {}) =>
+      this.prisma.bookingPassenger.aggregate({
+        where: { cancelledAt: null, booking: { ...paid, ...byPayment } },
+        _count: { _all: true },
+        _sum: { totalAmount: true, platformFee: true },
+      });
+    const cash: Prisma.BookingWhereInput = {
+      payments: { some: { paymentMethod: DbPaymentMethod.cash } },
+    };
+    const notCash: Prisma.BookingWhereInput = {
+      payments: { none: { paymentMethod: DbPaymentMethod.cash } },
+    };
+
+    const [all, byCash, byStarpay, cancelledTickets, pendingBookings] =
+      await Promise.all([
+        sold(),
+        sold(cash),
+        sold(notCash),
+        this.prisma.bookingPassenger.count({
+          where: { cancelledAt: { not: null }, booking: made },
+        }),
+        this.prisma.booking.count({
+          where: { ...made, status: DbBookingStatus.pending },
+        }),
+      ]);
+    const fare = (row: typeof all) =>
+      formatDecimal(
+        new Prisma.Decimal(row._sum.totalAmount ?? 0).minus(
+          row._sum.platformFee ?? 0,
+        ),
+      );
+    return {
+      from,
+      to,
+      ticketsSold: all._count._all,
+      fareTotal: fare(all),
+      byPayment: {
+        cash: { tickets: byCash._count._all, fare: fare(byCash) },
+        starpay: { tickets: byStarpay._count._all, fare: fare(byStarpay) },
+      },
+      cancelledTickets,
+      pendingBookings,
+    };
   }
 
   /** The bookings the sales person made, newest first. */

@@ -51,6 +51,10 @@ export const CANCEL_REQUEST_REPLY =
 const INVALID_CODE = 'The code is invalid or has expired.';
 const REFUND_NOT_FOUND = 'Refund not found.';
 const CANCELLED_BY_BOOKER = 'Cancelled by the booker';
+const CANCELLED_BY_SALES =
+  "Cancelled by company sales staff with the booker's code";
+export const SALES_CANCEL_CODE_SENT =
+  "A code has been sent to the booking's contact phone.";
 
 type RefundRule = {
   refundPercentage: Prisma.Decimal;
@@ -142,6 +146,7 @@ export class BookingCancellationService {
   private readonly logger = new Logger(BookingCancellationService.name);
   private readonly cancelCodes: SmsCodes;
   private readonly collectCodes: SmsCodes;
+  private readonly salesCancelCodes: SmsCodes;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -151,6 +156,7 @@ export class BookingCancellationService {
   ) {
     this.cancelCodes = new SmsCodes(redis, 'booking:cancel');
     this.collectCodes = new SmsCodes(redis, 'refund:collect');
+    this.salesCancelCodes = new SmsCodes(redis, 'booking:sales-cancel');
   }
 
   // ---------------------------------------------------------------- booker
@@ -218,6 +224,71 @@ export class BookingCancellationService {
       throw new UnauthorizedException(INVALID_CODE);
     }
     return this.cancel(booking.id, seats, 'sms_code');
+  }
+
+  // ---------------------------------------------------------------- sales
+
+  /**
+   * F31 (SP05, user decisions): a sales person cancels a paid booking on one
+   * of their company's trips once the booker gives them the code sent to the
+   * booking's contact phone. Step 1: the code.
+   */
+  async requestSalesCancellationCode(
+    seller: { userId: string; companyId: string },
+    reference: string,
+  ): Promise<{ message: string }> {
+    const ref = normalizeReference(reference);
+    // Looked up first, so a reference outside the company cannot use up the
+    // cooldown of a real booking.
+    const booking = await this.findSellerBooking(seller.companyId, ref);
+    await this.salesCancelCodes.allowRequest(ref);
+    const code = await this.salesCancelCodes.issue(ref);
+    // sendSMS never throws (F09) and logs its own failures.
+    void sendSMS(
+      booking.contactPhone!,
+      `${booking.trip.company.name} staff asked to cancel your booking ${ref}. If you agree, give them this code: ${code}. It expires in 5 minutes.`,
+    );
+    return { message: SALES_CANCEL_CODE_SENT };
+  }
+
+  /** Step 2: the booker's code, then the cancellation and its refund. */
+  async confirmSalesCancellation(
+    seller: { userId: string; companyId: string },
+    reference: string,
+    code: string,
+    seats?: string[],
+  ): Promise<CancellationResult> {
+    const ref = normalizeReference(reference);
+    const booking = await this.findSellerBooking(seller.companyId, ref);
+    if (!(await this.salesCancelCodes.consume(ref, code))) {
+      throw new UnauthorizedException(INVALID_CODE);
+    }
+    return this.cancel(booking.id, seats, 'sales', seller.userId);
+  }
+
+  /**
+   * A booking on the company's trips (404 otherwise) that is paid and not
+   * cancelled (409 otherwise).
+   */
+  private async findSellerBooking(companyId: string, ref: string) {
+    const booking = await this.prisma.booking.findFirst({
+      where: { bookingReference: ref, trip: { companyId } },
+      select: {
+        id: true,
+        status: true,
+        contactPhone: true,
+        trip: { select: { company: { select: { name: true } } } },
+      },
+    });
+    if (!booking) {
+      throw new NotFoundException('Booking not found.');
+    }
+    if (booking.status !== DbBookingStatus.confirmed || !booking.contactPhone) {
+      throw new ConflictException(
+        'Only a paid booking that is not cancelled can be cancelled here.',
+      );
+    }
+    return booking;
   }
 
   // ---------------------------------------------------------------- company
@@ -393,9 +464,12 @@ export class BookingCancellationService {
   private async cancel(
     bookingId: string,
     seats: string[] | undefined,
-    channel: 'account' | 'sms_code',
+    channel: 'account' | 'sms_code' | 'sales',
+    cancelledById?: string,
   ): Promise<CancellationResult> {
     const notifications: Notification[] = [];
+    const reason =
+      channel === 'sales' ? CANCELLED_BY_SALES : CANCELLED_BY_BOOKER;
 
     const result = await this.prisma.$transaction(async (tx) => {
       const [locked] = await tx.$queryRaw<LockedBooking[]>`
@@ -578,7 +652,7 @@ export class BookingCancellationService {
           bookingId: locked.id,
           requestedById: booking.bookerId,
           reason: RefundReason.cancellation,
-          reasonDescription: CANCELLED_BY_BOOKER,
+          reasonDescription: reason,
           originalAmount,
           refundAmount,
           platformFeeRefunded: 0,
@@ -592,6 +666,8 @@ export class BookingCancellationService {
             rule: rule.rule,
             tierId: rule.tierId,
             channel,
+            // F31: the sales person who cancelled
+            ...(cancelledById ? { cancelledById } : {}),
           },
         },
         select: { id: true, refundReference: true, status: true },
@@ -618,7 +694,7 @@ export class BookingCancellationService {
           data: {
             status: DbBookingStatus.cancelled,
             cancellationTime: now,
-            cancellationReason: CANCELLED_BY_BOOKER,
+            cancellationReason: reason,
           },
         });
         if (moved.count !== 1) {
