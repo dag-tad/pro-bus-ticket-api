@@ -23,6 +23,7 @@ import {
 } from 'src/prisma/selects';
 import { formatDecimal } from 'src/prisma/decimal';
 import { buildPaginatedResponse, toSkipTake } from 'src/common/pagination';
+import { companyFilter } from 'src/common/company-scope';
 
 /** Relations returned by the trip list (TypeORM's leftJoinAndSelect set). */
 const tripListInclude = {
@@ -249,22 +250,24 @@ export class TripService {
     return buildPaginatedResponse(busses, totalItems, page, limit);
   }
 
+  /** Trip counts by status: one company, or every company when null (F35). */
   async getStats(
-    companyId: string,
+    companyId: string | null,
   ): Promise<{ status: string; count: number }[]> {
+    const scope = companyFilter(companyId);
     const statuses = Object.values(TripStatus);
 
     // Count for each status individually
     const counts = await Promise.all(
       statuses.map(async (status) => {
         const count = await this.prisma.trip.count({
-          where: { companyId, status: status as string as DbTripStatus },
+          where: { ...scope, status: status as string as DbTripStatus },
         });
         return { status, count };
       }),
     );
 
-    const totalTrips = await this.prisma.trip.count({ where: { companyId } });
+    const totalTrips = await this.prisma.trip.count({ where: scope });
 
     return [{ status: 'total_trips', count: totalTrips }, ...counts];
   }

@@ -839,3 +839,24 @@ describe('F16e: a trip uses only its own company bus, driver and route', () => {
     expect(await prisma.trip.count()).toBe(before);
   });
 });
+
+describe('F35: trip stats per company, or for every company (super admin)', () => {
+  it('counts one company’s trips by status, or every trip when the scope is null', async () => {
+    const counts = async (companyId: string | null) =>
+      Object.fromEntries(
+        (await s.getStats(companyId)).map((row) => [row.status, row.count]),
+      );
+    const company1 = await counts(ids.company1);
+    const all = await counts(null);
+    expect(company1.total_trips).toBe(
+      await prisma.trip.count({ where: { companyId: ids.company1 } }),
+    );
+    expect(all.total_trips).toBe(await prisma.trip.count());
+    expect(all.total_trips).toBeGreaterThan(company1.total_trips);
+    expect(company1.scheduled).toBe(
+      await prisma.trip.count({
+        where: { companyId: ids.company1, status: 'scheduled' },
+      }),
+    );
+  });
+});
