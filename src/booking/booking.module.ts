@@ -8,10 +8,17 @@ import { BookingCancellationService } from './booking-cancellation.service';
 import { RefundController } from './refund.controller';
 import { BoardingController } from './boarding.controller';
 import { BoardingService } from './boarding.service';
+import { SalesController } from './sales.controller';
+import { SalesService } from './sales.service';
 
 @Module({
   exports: [BookingService],
-  controllers: [BookingController, RefundController, BoardingController],
+  controllers: [
+    BookingController,
+    RefundController,
+    BoardingController,
+    SalesController,
+  ],
   providers: [
     BookingService,
     SeatInventoryService,
@@ -19,6 +26,7 @@ import { BoardingService } from './boarding.service';
     BookingLookupLimiter,
     BookingCancellationService,
     BoardingService,
+    SalesService,
   ],
 })
 export class BookingModule {}
