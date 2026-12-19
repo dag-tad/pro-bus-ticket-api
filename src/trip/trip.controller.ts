@@ -17,6 +17,7 @@ import { RequireAccess } from 'src/decorators/access.decorator';
 import { REALM } from 'src/enums/realm.enum';
 import { ROLE } from 'src/enums/role.enum';
 import { CreateTripDTO } from 'src/dto/create-trip.dto';
+import { companyScopeOf } from 'src/common/company-scope';
 
 @ApiTags('trip')
 @ApiBearerAuth('accessToken')
@@ -54,6 +55,20 @@ export class TripController {
     return await this.service.findAllBusses(options, companyId);
   }
 
+  // F35: `stats` must be declared before `:id`, or `GET /trip/stats` is
+  // routed to `:id` and its ParseUUIDPipe rejects "stats" with 400.
+  @ApiOperation({ summary: 'fetch trip stat' })
+  @RequireAccess(
+    [REALM.SYSTEM, REALM.TRANSPORT_COMPANY],
+    [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
+  )
+  @Get('stats')
+  async getStats(@CurrentUser() user: User) {
+    // F35: a super admin (no company) sees every company's trips; passing
+    // their null companyId to Prisma was a 500.
+    return await this.service.getStats(companyScopeOf(user));
+  }
+
   @ApiOperation({ summary: 'fetch trip detail' })
   @RequireAccess(
     [REALM.SYSTEM, REALM.TRANSPORT_COMPANY],
@@ -65,19 +80,6 @@ export class TripController {
     const companyId = user.companyId ? _user.companyId : _user.companyId;
 
     return await this.service.getDetail(id, companyId!);
-  }
-
-  @ApiOperation({ summary: 'fetch trip stat' })
-  @RequireAccess(
-    [REALM.SYSTEM, REALM.TRANSPORT_COMPANY],
-    [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
-  )
-  @Get('stats')
-  async getStats(@CurrentUser() user: User) {
-    const _user = user as unknown as any;
-    const companyId = user.companyId ? _user.companyId : _user.companyId;
-
-    return await this.service.getStats(companyId!);
   }
 
   @Post('create')
