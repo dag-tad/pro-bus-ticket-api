@@ -104,7 +104,8 @@ beforeAll(async () => {
   // Every migration before F26.
   dir = mkdtempSync(resolve(tmpdir(), 'f26-'));
   const earlier = readdirSync(resolve(prismaDir, 'migrations')).filter(
-    (name) => name !== MIGRATION,
+    // the migrations dated before this one (and the lock file)
+    (name) => !/^\d/.test(name) || name < MIGRATION,
   );
   for (const name of earlier) {
     cpSync(

@@ -32,6 +32,11 @@ import {
 } from 'src/booking/booking-cancellation.service';
 import { Prisma } from 'src/generated/prisma/client';
 import {
+  BOARDING_LOCKED,
+  BoardingService,
+  maskTicketNumber,
+} from 'src/booking/boarding.service';
+import {
   BOOKING_REFERENCE_PATTERN,
   drawBookingReference,
 } from 'src/booking/booking-reference';
@@ -143,6 +148,8 @@ function normalizeValue(value: unknown): unknown {
   if (typeof value === 'string') {
     if (labelById.has(value)) return labelById.get(value);
     if (BOOKING_REFERENCE_PATTERN.test(value)) return '<booking ref>';
+    // F30: random QR tokens
+    if (/^[0-9a-f]{64}$/.test(value)) return '<qr token>';
     if (UUID_RE.test(value)) return '<uuid>';
     if (ISO_RE.test(value)) return seededDates.has(value) ? value : '<date>';
   }
@@ -1621,12 +1628,16 @@ describe('F27: lookup by booking reference and phone; failed lookups are limited
         seat: '1',
         ticketNumber: childTicket,
         cancelled: false,
+        boarded: false,
+        qrToken: expect.stringMatching(/^[0-9a-f]{64}$/) as unknown as string,
       },
       {
         passengerName: 'Adult Passenger',
         seat: '2',
         ticketNumber: adultTicket,
         cancelled: false,
+        boarded: false,
+        qrToken: expect.stringMatching(/^[0-9a-f]{64}$/) as unknown as string,
       },
     ]);
     expect(byContact).toMatchObject({
@@ -1653,8 +1664,12 @@ describe('F27: lookup by booking reference and phone; failed lookups are limited
         seat: '2',
         ticketNumber: adultTicket,
         cancelled: false,
+        boarded: false,
+        qrToken: expect.stringMatching(/^[0-9a-f]{64}$/) as unknown as string,
       },
     ]);
+    // F30: each passenger gets the same token from either phone
+    expect(byAdult.passengers[0].qrToken).toBe(byContact.passengers[1].qrToken);
   });
 
   it('a wrong phone, an unknown or malformed reference are the same 404; missing values are 400', async () => {
@@ -2752,5 +2767,542 @@ describe('F29: cancellation by the booker; refunds collected at the company', ()
         })
       ).status,
     ).toBe('refunded');
+  });
+});
+
+describe('F30: boarding by QR token or ticket number; crew access; trip completion', () => {
+  const hour = 3_600_000;
+  const trips = {
+    soon: randomUUID(), // departs in 3 h
+    departed: randomUUID(), // departed 1 h ago: credentials still valid
+    old: randomUUID(), // departed 3 h ago: credentials expired
+    other: randomUUID(), // company 2
+  };
+  const rider = randomUUID();
+  const conductor = randomUUID();
+  const idleConductor = randomUUID();
+  const sales = randomUUID();
+  const conductor2 = randomUUID();
+  const admin1 = randomUUID();
+  const admin2 = randomUUID();
+  const asRider = { userId: rider, realm: 'PASSANGER' };
+  const crew = (userId: string, role: string, companyId = ids.company1) => ({
+    userId,
+    role,
+    realm: 'TRANSPORT_COMPANY',
+    companyId,
+  });
+  const driver = crew(ids.userDriver, 'DRIVER');
+  const cond = crew(conductor, 'CONDUCTOR');
+  const idle = crew(idleConductor, 'CONDUCTOR');
+  const adm1 = crew(admin1, 'COMPANY_ADMIN');
+  const adm2 = crew(admin2, 'COMPANY_ADMIN', ids.company2);
+  let b: BoardingService;
+  /** Status and message of the error the call throws. */
+  const failure = async (fn: () => Promise<unknown>) => {
+    const e = (await errorOf(fn)) as { status?: number; message?: string };
+    return { status: e.status, message: e.message };
+  };
+  let orderCount = 0;
+
+  const paidBooking = async (
+    tripId: string,
+    passengers: { fullName: string; phone?: string; seatNumber: string }[],
+  ) => {
+    const order = `ORD-F30-${++orderCount}`;
+    mockedPost.mockImplementationOnce(() =>
+      Promise.resolve({ data: { data: { order_id: order } } }),
+    );
+    await s.createBooking({ tripId, passengers } as CreateBookingDTO, asRider);
+    await s.starpayCallback({ billRefNo: order, status: 'PAID' });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    mockedSendSMS.mockClear();
+    return prisma.booking.findFirstOrThrow({
+      where: { orderNumber: order },
+      include: { passengers: { orderBy: { seatNumber: 'asc' } } },
+    });
+  };
+
+  beforeAll(async () => {
+    b = new BoardingService(prisma, redis as unknown as Redis);
+    const now = Date.now();
+    for (const [id, companyId, offset] of [
+      [trips.soon, ids.company1, 3],
+      [trips.departed, ids.company1, -1],
+      [trips.old, ids.company1, -3],
+      [trips.other, ids.company2, 3],
+    ] as const) {
+      const dep = new Date(now + offset * hour);
+      const arr = new Date(now + (offset + 6) * hour);
+      await prisma.$executeRaw`
+        INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
+                           "originTerminalId", "destinationCityId", "destinationTerminalId",
+                           "estimatedDuration", "baseFare", "currentFare", "totalSeats",
+                           "availableSeats", "bookedSeats", status, "departureTime", "arrivalTime",
+                           "createdAt", "updatedAt")
+        VALUES (${id}::uuid, ${companyId}::uuid, ${ids.route1}::uuid, ${ids.bus1}::uuid,
+                ${ids.driver1}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
+                ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid, 360, 500, 500, 4, 4, 0,
+                'scheduled'::trips_status_enum, ${dep}::timestamp, ${arr}::timestamp,
+                ${day(5)}::timestamp, ${day(5)}::timestamp)`;
+      for (const seatNumber of ['1', '2', '3', '4']) {
+        await prisma.$executeRaw`
+          INSERT INTO trip_seats ("tripId", "seatNumber", "createdAt", "updatedAt")
+          VALUES (${id}::uuid, ${seatNumber}, ${day(5)}, ${day(5)})`;
+      }
+    }
+    const users: [string, string, string, string, string | null][] = [
+      [rider, 'Rita', '0978000301', 'PASSANGER', null],
+      [conductor, 'Cona', '0978000311', 'CONDUCTOR', ids.company1],
+      [idleConductor, 'Idle', '0978000312', 'CONDUCTOR', ids.company1],
+      [sales, 'Sami', '0978000313', 'SALES', ids.company1],
+      [admin1, 'Adam', '0978000314', 'COMPANY_ADMIN', ids.company1],
+      [conductor2, 'Cora', '0978000321', 'CONDUCTOR', ids.company2],
+      [admin2, 'Abel', '0978000322', 'COMPANY_ADMIN', ids.company2],
+    ];
+    await prisma.user.createMany({
+      data: users.map(([id, firstName, phone, role, companyId]) => ({
+        id,
+        firstName,
+        lastName: 'Crew',
+        phone,
+        role: role as 'PASSANGER',
+        realm: (role === 'PASSANGER'
+          ? 'PASSANGER'
+          : 'TRANSPORT_COMPANY') as 'PASSANGER',
+        companyId,
+      })),
+    });
+  });
+
+  it('a paid seat gets its own QR token; lookups show it until the seat is cancelled', async () => {
+    const booking = await paidBooking(trips.soon, [
+      { fullName: 'Rita Crew', phone: '0978000301', seatNumber: '1' },
+      { fullName: 'Guest Two', seatNumber: '2' },
+    ]);
+    const [p1, p2] = booking.passengers;
+    expect(p1.boardingToken).toMatch(/^[0-9a-f]{64}$/);
+    expect(p2.boardingToken).toMatch(/^[0-9a-f]{64}$/);
+    expect(p1.boardingToken).not.toBe(p2.boardingToken);
+
+    const byTicket = await s.getBookingDetailByBookingNumber(
+      p1.ticketNumber!,
+      '0978000301',
+    );
+    expect(byTicket.qrToken).toBe(p1.boardingToken);
+    const byRef = await s.lookupBookingByReference(
+      booking.bookingReference,
+      '0978000301',
+    );
+    expect(byRef.passengers.map((p) => [p.seat, p.qrToken, p.boarded])).toEqual(
+      [
+        ['1', p1.boardingToken, false],
+        ['2', p2.boardingToken, false],
+      ],
+    );
+
+    const c = new BookingCancellationService(
+      prisma,
+      new SeatInventoryService(),
+      s,
+      redis as unknown as Redis,
+    );
+    await c.cancelOwnBooking(rider, booking.bookingReference, ['2']);
+    const mine = await s.getMyBookings(rider, { page: 1, limit: 10 });
+    const row = mine.data.find(
+      (x) => x.bookingReference === booking.bookingReference,
+    )!;
+    expect(row.passengers.map((p) => [p.seat, p.qrToken, p.cancelled])).toEqual(
+      [
+        ['1', p1.boardingToken, false],
+        ['2', null, true],
+      ],
+    );
+  });
+
+  it('the company admin assigns a conductor of the company; anyone else is refused', async () => {
+    expect(await b.assignConductor(adm1, trips.soon, conductor)).toEqual({
+      tripId: trips.soon,
+      conductor: { id: conductor, name: 'Cona Crew' },
+    });
+    const notConductor = {
+      status: 400,
+      message:
+        'The conductor must be an enabled conductor or checker of your company.',
+    };
+    expect(
+      await failure(() => b.assignConductor(adm1, trips.soon, sales)),
+    ).toEqual(notConductor);
+    expect(
+      await failure(() => b.assignConductor(adm1, trips.soon, conductor2)),
+    ).toEqual(notConductor);
+    expect(
+      await failure(() => b.assignConductor(adm2, trips.soon, conductor2)),
+    ).toEqual({ status: 404, message: 'Trip not found.' });
+    for (const tripId of [trips.departed, trips.old]) {
+      await b.assignConductor(adm1, tripId, conductor);
+    }
+
+    expect(await b.assignConductor(adm1, trips.soon, null)).toEqual({
+      tripId: trips.soon,
+      conductor: null,
+    });
+    await b.assignConductor(adm1, trips.soon, conductor);
+  });
+
+  it('only the assigned crew and the company admin see the trip', async () => {
+    const notFound = { status: 404, message: 'Trip not found.' };
+    expect(await failure(() => b.getManifest(idle, trips.soon, {}))).toEqual(
+      notFound,
+    );
+    expect(await failure(() => b.getManifest(adm2, trips.soon, {}))).toEqual(
+      notFound,
+    );
+    expect(
+      await failure(() =>
+        b.getManifest(
+          crew(conductor, 'CONDUCTOR', ids.company2),
+          trips.soon,
+          {},
+        ),
+      ),
+    ).toEqual(notFound);
+    expect(
+      await failure(() => b.getManifest(crew(sales, 'SALES'), trips.soon, {})),
+    ).toEqual(notFound);
+    for (const actor of [driver, cond, adm1]) {
+      expect((await b.getManifest(actor, trips.soon, {})).trip.id).toBe(
+        trips.soon,
+      );
+    }
+
+    const mine = await b.listCrewTrips(cond, {});
+    expect(mine.data.map((t) => t.id).sort()).toEqual(
+      [trips.soon, trips.departed, trips.old].sort(),
+    );
+    expect((await b.listCrewTrips(idle, {})).data).toEqual([]);
+  });
+
+  it('the manifest lists paid seats with the last two digits of each ticket number', async () => {
+    const manifest = await b.getManifest(cond, trips.soon, {});
+    const seat1 = await prisma.bookingPassenger.findFirstOrThrow({
+      where: { tripId: trips.soon, seatNumber: '1' },
+      include: { booking: true },
+    });
+    expect(manifest.passengers).toBe(1);
+    expect(manifest.boarded).toBe(0);
+    expect(manifest.data).toEqual([
+      {
+        seat: '1',
+        passengerName: 'Rita Crew',
+        bookingType: seat1.booking.bookingType,
+        bookedBy:
+          seat1.booking.bookingType === 'proxy'
+            ? seat1.booking.contactName
+            : null,
+        ticketNumber: `••••${seat1.ticketNumber!.slice(-2)}`,
+        boarded: false,
+        boardedAt: null,
+      },
+    ]);
+    expect(maskTicketNumber('123456')).toBe('••••56');
+    expect(maskTicketNumber(null)).toBeNull();
+  });
+
+  it('verify, then board by ticket number or QR token: once, and never a cancelled seat', async () => {
+    await prisma.trip.update({
+      where: { id: trips.departed },
+      data: { departureTime: new Date(Date.now() + hour) },
+    });
+    const booking = await paidBooking(trips.departed, [
+      { fullName: 'Rita Crew', phone: '0978000301', seatNumber: '1' },
+      { fullName: 'Guest Two', seatNumber: '2' },
+      { fullName: 'Guest Three', seatNumber: '3' },
+    ]);
+    // booked while the trip was in the future; now it has departed
+    await prisma.trip.update({
+      where: { id: trips.departed },
+      data: { departureTime: new Date(Date.now() - hour) },
+    });
+    const [p1, p2, p3] = booking.passengers;
+
+    const check = await b.verify(cond, trips.departed, {
+      ticketNumber: p1.ticketNumber!,
+    });
+    expect(check).toMatchObject({
+      seat: '1',
+      passengerName: 'Rita Crew',
+      boarded: false,
+      canBoard: true,
+      reason: null,
+    });
+    expect(
+      (
+        await prisma.bookingPassenger.findUniqueOrThrow({
+          where: { id: p1.id },
+        })
+      ).isBoarded,
+    ).toBe(false);
+
+    const boarded = await b.board(cond, trips.departed, {
+      ticketNumber: p1.ticketNumber!,
+    });
+    expect(boarded).toMatchObject({ seat: '1', boarded: true });
+    const row = await prisma.bookingPassenger.findUniqueOrThrow({
+      where: { id: p1.id },
+    });
+    expect(row).toMatchObject({ isBoarded: true, boardedById: conductor });
+    expect(row.boardedAt).toBeInstanceOf(Date);
+
+    // the same passenger again, by number or by QR
+    for (const credential of [
+      { ticketNumber: p1.ticketNumber! },
+      { qrToken: p1.boardingToken! },
+    ]) {
+      expect(
+        await failure(() => b.board(driver, trips.departed, credential)),
+      ).toEqual({
+        status: 409,
+        message: `This passenger already boarded at ${row.boardedAt!.toISOString()}.`,
+      });
+    }
+
+    // QR, upper case as some scanners give it
+    expect(
+      await b.board(adm1, trips.departed, {
+        qrToken: p2.boardingToken!.toUpperCase(),
+      }),
+    ).toMatchObject({ seat: '2', boarded: true });
+
+    // QR of another trip
+    const elsewhere = await prisma.bookingPassenger.findFirstOrThrow({
+      where: { tripId: trips.soon, seatNumber: '1' },
+    });
+    expect(
+      await failure(() =>
+        b.verify(cond, trips.departed, { qrToken: elsewhere.boardingToken! }),
+      ),
+    ).toEqual({ status: 409, message: 'This ticket is for another trip.' });
+
+    // a boarded seat cannot be cancelled
+    const c = new BookingCancellationService(
+      prisma,
+      new SeatInventoryService(),
+      s,
+      redis as unknown as Redis,
+    );
+    await prisma.trip.update({
+      where: { id: trips.departed },
+      data: { departureTime: new Date(Date.now() + hour) },
+    });
+    expect(
+      await failure(() =>
+        c.cancelOwnBooking(rider, booking.bookingReference, ['1']),
+      ),
+    ).toEqual({
+      status: 409,
+      message:
+        'Already boarded: seat(s) 1. A boarded seat can no longer be cancelled.',
+    });
+    expect(
+      await failure(() => c.cancelOwnBooking(rider, booking.bookingReference)),
+    ).toEqual({
+      status: 409,
+      message:
+        'Already boarded: seat(s) 1, 2. A boarded seat can no longer be cancelled.',
+    });
+    await c.cancelOwnBooking(rider, booking.bookingReference, ['3']);
+    await prisma.trip.update({
+      where: { id: trips.departed },
+      data: { departureTime: new Date(Date.now() - hour) },
+    });
+    expect(
+      await b.verify(cond, trips.departed, { ticketNumber: p3.ticketNumber! }),
+    ).toMatchObject({
+      canBoard: false,
+      reason:
+        'This ticket is not valid: the booking is not paid or was cancelled.',
+    });
+    expect(
+      await failure(() =>
+        b.board(cond, trips.departed, { qrToken: p3.boardingToken! }),
+      ),
+    ).toEqual({
+      status: 409,
+      message:
+        'This ticket is not valid: the booking is not paid or was cancelled.',
+    });
+
+    const manifest = await b.getManifest(cond, trips.departed, {});
+    expect([manifest.passengers, manifest.boarded]).toEqual([2, 2]);
+  });
+
+  it('two crew members boarding the same passenger at once: exactly one succeeds', async () => {
+    await prisma.trip.update({
+      where: { id: trips.departed },
+      data: { departureTime: new Date(Date.now() + hour) },
+    });
+    const booking = await paidBooking(trips.departed, [
+      { fullName: 'Rita Crew', phone: '0978000301', seatNumber: '4' },
+    ]);
+    const [p] = booking.passengers;
+    const results = await Promise.allSettled([
+      b.board(cond, trips.departed, { ticketNumber: p.ticketNumber! }),
+      b.board(driver, trips.departed, { qrToken: p.boardingToken! }),
+    ]);
+    expect(results.map((r) => r.status).sort()).toEqual([
+      'fulfilled',
+      'rejected',
+    ]);
+    const rejected = results.find((r) => r.status === 'rejected');
+    expect((rejected!.reason as Error).message).toMatch(/already boarded/);
+  });
+
+  it('unknown ticket numbers lock the crew member out of lookups on the trip', async () => {
+    redis.store.clear();
+    const known = new Set(
+      (
+        await prisma.bookingPassenger.findMany({
+          where: { tripId: trips.departed },
+          select: { ticketNumber: true },
+        })
+      ).map((x) => x.ticketNumber),
+    );
+    const unknown = Array.from({ length: 40 }, (_, i) =>
+      String(100000 + i * 7919).slice(0, 6),
+    ).filter((n) => !known.has(n));
+    for (let i = 0; i < 9; i++) {
+      expect(
+        await failure(() =>
+          b.verify(cond, trips.departed, { ticketNumber: unknown[i] }),
+        ),
+      ).toEqual({ status: 404, message: 'No ticket of this trip matches.' });
+    }
+    expect(
+      await failure(() =>
+        b.verify(cond, trips.departed, { ticketNumber: unknown[9] }),
+      ),
+    ).toEqual({ status: 429, message: BOARDING_LOCKED });
+    const any = [...known][0]!;
+    expect(
+      await failure(() => b.board(cond, trips.departed, { ticketNumber: any })),
+    ).toEqual({ status: 429, message: BOARDING_LOCKED });
+    // another crew member is not locked
+    expect(
+      (await b.verify(driver, trips.departed, { ticketNumber: any })).seat,
+    ).toBeDefined();
+    expect(
+      await failure(() =>
+        b.verify(driver, trips.departed, {
+          ticketNumber: any,
+          qrToken: 'a'.repeat(64),
+        }),
+      ),
+    ).toEqual({
+      status: 400,
+      message: 'Give either qrToken or ticketNumber, not both.',
+    });
+    redis.store.clear();
+  });
+
+  it('a credential expires two hours after departure', async () => {
+    await prisma.trip.update({
+      where: { id: trips.old },
+      data: { departureTime: new Date(Date.now() + hour) },
+    });
+    const booking = await paidBooking(trips.old, [
+      { fullName: 'Rita Crew', phone: '0978000301', seatNumber: '1' },
+    ]);
+    await prisma.trip.update({
+      where: { id: trips.old },
+      data: { departureTime: new Date(Date.now() - 3 * hour) },
+    });
+    const [p] = booking.passengers;
+    expect(
+      await b.verify(cond, trips.old, { ticketNumber: p.ticketNumber! }),
+    ).toMatchObject({
+      canBoard: false,
+      reason: 'The ticket expired two hours after departure.',
+    });
+    expect(
+      await failure(() =>
+        b.board(cond, trips.old, { ticketNumber: p.ticketNumber! }),
+      ),
+    ).toEqual({
+      status: 409,
+      message: 'The ticket expired two hours after departure.',
+    });
+  });
+
+  it('completing the trip: only after departure, once; bookings completed, credentials end', async () => {
+    expect(await failure(() => b.completeTrip(cond, trips.soon))).toEqual({
+      status: 409,
+      message: 'The trip has not departed yet.',
+    });
+    await prisma.trip.update({
+      where: { id: trips.departed },
+      data: { departureTime: new Date(Date.now() - hour) },
+    });
+    expect(await failure(() => b.completeTrip(idle, trips.departed))).toEqual({
+      status: 404,
+      message: 'Trip not found.',
+    });
+
+    const done = await b.completeTrip(driver, trips.departed);
+    expect(done).toMatchObject({
+      tripId: trips.departed,
+      status: 'completed',
+      bookingsCompleted: 2,
+      boarded: 3,
+      notBoarded: 0,
+    });
+    const trip = await prisma.trip.findUniqueOrThrow({
+      where: { id: trips.departed },
+    });
+    expect(trip).toMatchObject({
+      status: 'completed',
+      completedById: ids.userDriver,
+    });
+    expect(
+      await prisma.booking.findMany({
+        where: { tripId: trips.departed },
+        select: { status: true },
+      }),
+    ).toEqual(
+      expect.arrayContaining([{ status: 'completed' }]) as unknown as {
+        status: string;
+      }[],
+    );
+    expect(
+      await prisma.booking.count({
+        where: { tripId: trips.departed, status: 'confirmed' },
+      }),
+    ).toBe(0);
+
+    expect(await failure(() => b.completeTrip(cond, trips.departed))).toEqual({
+      status: 409,
+      message: 'The trip is already completed.',
+    });
+    const seat = await prisma.bookingPassenger.findFirstOrThrow({
+      where: { tripId: trips.departed, seatNumber: '1' },
+    });
+    expect(
+      await failure(() =>
+        b.board(cond, trips.departed, { ticketNumber: seat.ticketNumber! }),
+      ),
+    ).toEqual({
+      status: 409,
+      message: 'The trip is completed; the ticket is no longer valid.',
+    });
+    expect(
+      await failure(() => b.assignConductor(adm1, trips.departed, null)),
+    ).toEqual({
+      status: 409,
+      message:
+        'The trip is cancelled or completed; its crew can no longer change.',
+    });
+    expect(
+      (await b.listCrewTrips(cond, {})).data.map((t) => t.id),
+    ).not.toContain(trips.departed);
   });
 });

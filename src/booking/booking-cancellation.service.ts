@@ -430,6 +430,7 @@ export class BookingCancellationService {
               totalAmount: true,
               platformFee: true,
               cancelledAt: true,
+              isBoarded: true,
               passenger: { select: { fullName: true, phoneNumber: true } },
             },
           },
@@ -475,6 +476,16 @@ export class BookingCancellationService {
       const selected = requested
         ? active.filter((p) => requested.includes(p.seatNumber))
         : active;
+      // F30: a passenger who has boarded keeps the seat.
+      const boarded = selected
+        .filter((p) => p.isBoarded)
+        .map((p) => p.seatNumber)
+        .sort(bySeat);
+      if (boarded.length > 0) {
+        throw new ConflictException(
+          `Already boarded: seat(s) ${boarded.join(', ')}. A boarded seat can no longer be cancelled.`,
+        );
+      }
       const cancelledSeats = selected.map((p) => p.seatNumber).sort(bySeat);
 
       // Unpaid: the whole booking, no refund.
@@ -587,7 +598,11 @@ export class BookingCancellationService {
       });
 
       const marked = await tx.bookingPassenger.updateMany({
-        where: { id: { in: selected.map((p) => p.id) }, cancelledAt: null },
+        where: {
+          id: { in: selected.map((p) => p.id) },
+          cancelledAt: null,
+          isBoarded: false,
+        },
         data: { cancelledAt: now, refundId: refund.id },
       });
       if (marked.count !== selected.length) {

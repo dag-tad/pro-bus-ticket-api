@@ -45,6 +45,7 @@ import {
 import { toTierResponse } from 'src/cancellation-policy/cancellation-policy.service';
 import { LockedSeat, SeatInventoryService, Tx } from './seat-inventory.service';
 import { drawTicketNumber, pickTicketNumbers } from './ticket-number';
+import { activeQrToken, drawBoardingToken } from './boarding-token';
 import { ServiceFee, bookingAmounts, seatAmounts } from './booking-amounts';
 import {
   BOOKING_REFERENCE_PATTERN,
@@ -344,6 +345,8 @@ export class BookingService {
       fare: formatDecimal(trip.baseFare),
       esitmatedDurateion: trip.estimatedDuration,
       seat: data.seatNumber,
+      // F30: what the QR code carries, while the seat can still board
+      qrToken: activeQrToken(data.booking.status, data),
     };
   }
 
@@ -426,6 +429,9 @@ export class BookingService {
           ticketNumber: p.ticketNumber,
           // F29: a seat cancelled on its own
           cancelled: p.cancelledAt !== null,
+          // F30
+          boarded: p.isBoarded,
+          qrToken: activeQrToken(booking.status, p),
         }))
         .sort((a, b) =>
           a.seat.localeCompare(b.seat, undefined, { numeric: true }),
@@ -838,6 +844,8 @@ export class BookingService {
               seatNumber: true,
               ticketNumber: true,
               cancelledAt: true,
+              isBoarded: true,
+              boardingToken: true,
               passenger: { select: { fullName: true, phoneNumber: true } },
             },
           },
@@ -871,6 +879,8 @@ export class BookingService {
           seat: p.seatNumber,
           ticketNumber: p.ticketNumber,
           cancelled: p.cancelledAt !== null,
+          boarded: p.isBoarded,
+          qrToken: activeQrToken(row.status, p),
         }))
         .sort((a, b) =>
           a.seat.localeCompare(b.seat, undefined, { numeric: true }),
@@ -1172,7 +1182,8 @@ export class BookingService {
 
       await tx.bookingPassenger.update({
         where: { id: bookingPassenger.id },
-        data: { ticketNumber },
+        // F30: and its own QR credential
+        data: { ticketNumber, boardingToken: drawBoardingToken() },
       });
 
       // F26: a passenger without a phone of their own is told through the

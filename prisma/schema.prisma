@@ -21,27 +21,31 @@ datasource db {
 }
 
 model BookingPassenger {
-  id           String    @id(map: "PK_cc75ac043d2aee4cca8907ae5d7") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
-  bookingId    String    @db.Uuid
-  passengerId  String    @db.Uuid
-  tripSeatId   String    @db.Uuid
-  tripId       String    @db.Uuid
-  seatNumber   String    @db.VarChar
-  platformFee  Decimal   @default(0) @db.Decimal(10, 2)
-  totalAmount  Decimal   @db.Decimal(10, 2)
-  isBoarded    Boolean   @default(false)
-  boardedAt    DateTime? @db.Timestamptz(6)
-  ticketNumber String?   @db.VarChar
-  qrCodeUrl    String?   @db.VarChar
-  cancelledAt  DateTime? @db.Timestamptz(6)
-  refundId     String?   @db.Uuid
-  createdAt    DateTime  @default(now()) @db.Timestamptz(6)
-  updatedAt    DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
-  passenger    Passenger @relation(fields: [passengerId], references: [id], onUpdate: NoAction, map: "FK_1ec6ea01f1fbc347e9064d573ec")
-  tripSeat     TripSeat  @relation(fields: [tripSeatId], references: [id], onUpdate: NoAction, map: "FK_782612622c2bb96d299d7ec31ac")
-  booking      Booking   @relation(fields: [bookingId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "FK_89cc361c56db5ac3af384794cc9")
-  trip         Trip      @relation(fields: [tripId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_booking_passengers_tripId")
-  refund       Refund?   @relation(fields: [refundId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_booking_passengers_refundId")
+  id            String    @id(map: "PK_cc75ac043d2aee4cca8907ae5d7") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  bookingId     String    @db.Uuid
+  passengerId   String    @db.Uuid
+  tripSeatId    String    @db.Uuid
+  tripId        String    @db.Uuid
+  seatNumber    String    @db.VarChar
+  platformFee   Decimal   @default(0) @db.Decimal(10, 2)
+  totalAmount   Decimal   @db.Decimal(10, 2)
+  isBoarded     Boolean   @default(false)
+  boardedAt     DateTime? @db.Timestamptz(6)
+  ticketNumber  String?   @db.VarChar
+  qrCodeUrl     String?   @db.VarChar
+  cancelledAt   DateTime? @db.Timestamptz(6)
+  refundId      String?   @db.Uuid
+  /// F30: random QR credential of this seat (null until paid).
+  boardingToken String?   @unique(map: "UQ_booking_passengers_boardingToken") @db.VarChar(64)
+  boardedById   String?   @db.Uuid
+  createdAt     DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt     DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
+  passenger     Passenger @relation(fields: [passengerId], references: [id], onUpdate: NoAction, map: "FK_1ec6ea01f1fbc347e9064d573ec")
+  tripSeat      TripSeat  @relation(fields: [tripSeatId], references: [id], onUpdate: NoAction, map: "FK_782612622c2bb96d299d7ec31ac")
+  booking       Booking   @relation(fields: [bookingId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "FK_89cc361c56db5ac3af384794cc9")
+  trip          Trip      @relation(fields: [tripId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_booking_passengers_tripId")
+  refund        Refund?   @relation(fields: [refundId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_booking_passengers_refundId")
+  boardedBy     User?     @relation("BookingPassengerBoardedBy", fields: [boardedById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_booking_passengers_boardedById")
 
   @@unique([bookingId, passengerId], map: "IDX_03f930c5658548b60c31092868")
   @@unique([bookingId, tripSeatId], map: "IDX_1c94bd46b98b147fc88c729319")
@@ -604,6 +608,10 @@ model Trip {
   isDynamicPricing         Boolean                  @default(false)
   departureTime            DateTime                 @db.Timestamp(6)
   arrivalTime              DateTime                 @db.Timestamp(6)
+  /// F30: the conductor the company admin assigned to the trip.
+  conductorId              String?                  @db.Uuid
+  completedAt              DateTime?                @db.Timestamptz(6)
+  completedById            String?                  @db.Uuid
   createdAt                DateTime                 @default(now()) @db.Timestamp(6)
   updatedAt                DateTime                 @default(now()) @updatedAt @db.Timestamp(6)
   bookings                 Booking[]
@@ -619,7 +627,11 @@ model Trip {
   originCity               City                     @relation("TripOriginCity", fields: [originCityId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_bb4d5563a6a7cba5640c10ee6ee")
   originTerminal           Terminal                 @relation("TripOriginTerminal", fields: [originTerminalId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_eaee6e71cfe37fde5f7f31a37e9")
   driver                   Driver                   @relation(fields: [driverId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_fc5a8911f85074a660a4304baa1")
+  conductor                User?                    @relation("TripConductor", fields: [conductorId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_trips_conductorId")
+  completedBy              User?                    @relation("TripCompletedBy", fields: [completedById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_trips_completedById")
 
+  @@index([conductorId], map: "IDX_trips_conductorId")
+  @@index([driverId], map: "IDX_trips_driverId")
   @@map("trips")
 }
 
@@ -668,6 +680,9 @@ model User {
   createdCompanies    TransportCompany[] @relation("CompanyCreatedBy")
   createdBy           User?              @relation("UserCreatedBy", fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_51d635f1d983d505fb5a2f44c52")
   createdUsers        User[]             @relation("UserCreatedBy")
+  boardedPassengers   BookingPassenger[] @relation("BookingPassengerBoardedBy")
+  conductedTrips      Trip[]             @relation("TripConductor")
+  completedTrips      Trip[]             @relation("TripCompletedBy")
   company             TransportCompany?  @relation("UserCompany", fields: [companyId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_6f9395c9037632a31107c8a9e58")
 
   @@map("users")
