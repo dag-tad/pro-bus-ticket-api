@@ -18,7 +18,11 @@
 import { randomUUID } from 'crypto';
 import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { BookingService, returnUrlFor } from 'src/booking/booking.service';
+import {
+  BookingService,
+  returnUrlFor,
+  tripBookingProblem,
+} from 'src/booking/booking.service';
 import { SeatInventoryService } from 'src/booking/seat-inventory.service';
 import {
   BookingLookupLimiter,
@@ -120,12 +124,12 @@ const labelById = new Map<string, string>(
 const day = (n: number) => new Date(Date.UTC(2026, 0, n, 8, 30, 0));
 const at = (iso: string) => new Date(`${iso}Z`);
 const TRIP_TIMES = [
-  '2026-03-10T08:00:00',
-  '2026-03-10T14:00:00',
-  '2026-03-11T08:00:00',
-  '2026-03-11T14:00:00',
-  '2026-03-10T23:00:00',
-  '2026-03-11T05:00:00',
+  '2099-03-10T08:00:00',
+  '2099-03-10T14:00:00',
+  '2099-03-11T08:00:00',
+  '2099-03-11T14:00:00',
+  '2099-03-10T23:00:00',
+  '2099-03-11T05:00:00',
 ];
 const seededDates = new Set([
   ...[1, 2, 3, 4, 5, 20, 21].map((n) => day(n).toISOString()),
@@ -354,12 +358,12 @@ const sortSeats = (trip: Row) => ({
 // ---------------------------------------------------------------- reads
 
 describe('Booking reads', () => {
-  it('searchTrips: trips between two cities on a date, any status', async () => {
+  it('searchTrips: bookable trips between two cities on a date (F34: not the cancelled one)', async () => {
     const result = norm(
       await s.searchTrips({
         departureCityId: ids.cityAddis,
         arrivalCityId: ids.cityAdama,
-        departureDate: '2026-03-10',
+        departureDate: '2099-03-10',
       } as never),
     ) as Row[];
     expect(result.map((t) => t.id)).toMatchSnapshot();
@@ -695,7 +699,7 @@ describe('F13: public trip and policy reads show only public fields', () => {
     const [found] = (await s.searchTrips({
       departureCityId: ids.cityAddis,
       arrivalCityId: ids.cityAdama,
-      departureDate: '2026-03-10',
+      departureDate: '2099-03-10',
     } as never)) as Row[];
     expectPublicTrip(found);
     expectPublicTrip((await s.getTripDetail(ids.tripB)) as Row);
@@ -1173,8 +1177,8 @@ describe('F26: booking reference, contact person as booker and payer, payment ro
       VALUES (${tripE}::uuid, ${ids.company1}::uuid, ${ids.route1}::uuid, ${ids.bus1}::uuid,
               ${ids.driver1}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
               ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid, 360, 400, 400, 4, 4, 0,
-              'scheduled'::trips_status_enum, ${at('2026-04-01T08:00:00')}::timestamp,
-              ${at('2026-04-01T14:00:00')}::timestamp, ${day(5)}::timestamp, ${day(5)}::timestamp)`;
+              'scheduled'::trips_status_enum, ${at('2099-04-01T08:00:00')}::timestamp,
+              ${at('2099-04-01T14:00:00')}::timestamp, ${day(5)}::timestamp, ${day(5)}::timestamp)`;
     for (const seatNumber of ['1', '2', '3', '4']) {
       await prisma.$executeRaw`
         INSERT INTO trip_seats ("tripId", "seatNumber", "createdAt", "updatedAt")
@@ -1848,8 +1852,8 @@ describe('F28: guests book for themselves; signed-in passengers book for themsel
       VALUES (${tripF}::uuid, ${ids.company1}::uuid, ${ids.route1}::uuid, ${ids.bus1}::uuid,
               ${ids.driver1}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
               ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid, 360, 400, 400, 8, 8, 0,
-              'scheduled'::trips_status_enum, ${at('2026-05-01T08:00:00')}::timestamp,
-              ${at('2026-05-01T14:00:00')}::timestamp, ${day(5)}::timestamp, ${day(5)}::timestamp)`;
+              'scheduled'::trips_status_enum, ${at('2099-05-01T08:00:00')}::timestamp,
+              ${at('2099-05-01T14:00:00')}::timestamp, ${day(5)}::timestamp, ${day(5)}::timestamp)`;
     for (const seatNumber of ['1', '2', '3', '4', '5', '6', '7', '8']) {
       await prisma.$executeRaw`
         INSERT INTO trip_seats ("tripId", "seatNumber", "createdAt", "updatedAt")
@@ -3537,7 +3541,12 @@ describe('F31: sales staff sell their company trips, by StarPay or cash', () => 
         sales.createBooking(asSeller, sale(trips.theirs, 'cash', ['1'])),
       ),
     ).toEqual({ status: 404, message: 'Invalid trip' });
-    // A departed trip is still sellable here: that is F34 (all bookings).
+    // F34: nor a departed trip
+    expect(
+      await failure(() =>
+        sales.createBooking(asSeller, sale(trips.gone, 'cash', ['1'])),
+      ),
+    ).toEqual({ status: 409, message: 'This trip has already departed.' });
     expect(
       await failure(() =>
         sales.createBooking(
@@ -3786,6 +3795,184 @@ describe('F31: sales staff sell their company trips, by StarPay or cash', () => 
         starpay: { tickets: 1, fare: '500.00' },
       },
       cancelledTickets: 1,
+    });
+  });
+});
+
+describe('F34: only open trips of ACTIVE companies, before departure, are found and booked', () => {
+  const hour = 3_600_000;
+  const company3 = randomUUID();
+  const trips = {
+    open: randomUUID(),
+    departed: randomUUID(),
+    cancelled: randomUUID(),
+    pendingCompany: randomUUID(),
+  };
+  let tripDay = '';
+  const failure = async (fn: () => Promise<unknown>) => {
+    const e = (await errorOf(fn)) as { status?: number; message?: string };
+    return { status: e.status, message: e.message };
+  };
+  const book = (tripId: string) =>
+    s.createBooking({
+      tripId,
+      contactPersonName: 'Late Guest',
+      contactPersonPhone: '0978000501',
+      passengers: [{ fullName: 'Late Guest', seatNumber: '1', idNumber: '' }],
+    });
+
+  beforeAll(async () => {
+    await prisma.$executeRaw`
+      INSERT INTO transport_companies (id, "licenseNumber", name, "phoneNumber", region, city,
+                                       status, "commissionValue", "createdAt", "updatedAt")
+      VALUES (${company3}::uuid, 'LIC-3', 'Pending Bus', '0911111113', 'Addis Ababa', 'Addis Ababa',
+              'PENDING', 7.5, ${day(1)}, ${day(1)})`;
+    // times relative to now, so the trips mean the same whenever this runs
+    const now = Date.now();
+    for (const [id, companyId, offset, status] of [
+      [trips.open, ids.company1, 3, 'scheduled'],
+      [trips.departed, ids.company1, -1, 'scheduled'],
+      [trips.cancelled, ids.company1, 3, 'cancelled'],
+      [trips.pendingCompany, company3, 3, 'scheduled'],
+    ] as const) {
+      const dep = new Date(now + offset * hour);
+      if (id === trips.open) tripDay = dep.toISOString().slice(0, 10);
+      const arr = new Date(now + (offset + 6) * hour);
+      await prisma.$executeRaw`
+        INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
+                           "originTerminalId", "destinationCityId", "destinationTerminalId",
+                           "estimatedDuration", "baseFare", "currentFare", "totalSeats",
+                           "availableSeats", "bookedSeats", status, "departureTime", "arrivalTime",
+                           "createdAt", "updatedAt")
+        VALUES (${id}::uuid, ${companyId}::uuid, ${ids.route1}::uuid, ${ids.bus1}::uuid,
+                ${ids.driver1}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
+                ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid, 360, 500, 500, 2, 2, 0,
+                ${status}::trips_status_enum, ${dep}::timestamp, ${arr}::timestamp,
+                ${day(5)}::timestamp, ${day(5)}::timestamp)`;
+      for (const seatNumber of ['1', '2']) {
+        await prisma.$executeRaw`
+          INSERT INTO trip_seats ("tripId", "seatNumber", "createdAt", "updatedAt")
+          VALUES (${id}::uuid, ${seatNumber}, ${day(5)}, ${day(5)})`;
+      }
+    }
+  });
+
+  it('tripBookingProblem: cancelled or completed, departed, or a company that is not ACTIVE', () => {
+    const now = new Date('2026-06-01T10:00:00Z');
+    const trip = (status: string, dep: string, companyStatus = 'ACTIVE') =>
+      tripBookingProblem(
+        { status, departureTime: new Date(dep), companyStatus },
+        now,
+      );
+    expect(trip('scheduled', '2026-06-01T10:00:01Z')).toBeNull();
+    expect(trip('delayed', '2026-06-01T12:00:00Z')).toBeNull();
+    expect(trip('scheduled', '2026-06-01T10:00:00Z')).toBe(
+      'This trip has already departed.',
+    );
+    expect(trip('cancelled', '2026-06-02T10:00:00Z')).toBe(
+      'This trip is no longer available for booking',
+    );
+    expect(trip('completed', '2026-05-01T10:00:00Z')).toBe(
+      'This trip is no longer available for booking',
+    );
+    for (const companyStatus of [
+      'PENDING',
+      'SUSPENDED',
+      'INACTIVE',
+      'REJECTED',
+    ]) {
+      expect(trip('scheduled', '2026-06-02T10:00:00Z', companyStatus)).toBe(
+        'This company is not taking bookings right now.',
+      );
+    }
+  });
+
+  it('search shows only the open trip of an ACTIVE company that has not departed', async () => {
+    const found = (
+      (await s.searchTrips({
+        departureCityId: ids.cityAddis,
+        arrivalCityId: ids.cityAdama,
+        departureDate: tripDay,
+      } as never)) as Row[]
+    ).map((t) => t.id);
+    expect(found).toContain(trips.open);
+    expect(found).not.toContain(trips.departed);
+    expect(found).not.toContain(trips.cancelled);
+    expect(found).not.toContain(trips.pendingCompany);
+  });
+
+  it('the trip page still loads, marked with the reason; booking is refused with it', async () => {
+    for (const [id, bookable, reason, status] of [
+      [trips.open, true, null, 201],
+      [trips.departed, false, 'This trip has already departed.', 409],
+      [
+        trips.cancelled,
+        false,
+        'This trip is no longer available for booking',
+        409,
+      ],
+      [
+        trips.pendingCompany,
+        false,
+        'This company is not taking bookings right now.',
+        409,
+      ],
+    ] as const) {
+      expect(await s.getTripDetail(id)).toMatchObject({
+        id,
+        bookable,
+        notBookableReason: reason,
+      });
+      if (status === 409) {
+        mockedPost.mockClear();
+        expect(await failure(() => book(id))).toEqual({
+          status: 409,
+          message: reason,
+        });
+        expect(mockedPost).not.toHaveBeenCalled();
+        expect(await prisma.booking.count({ where: { tripId: id } })).toBe(0);
+      } else {
+        mockedPost.mockImplementationOnce(() =>
+          Promise.resolve({ data: { data: { order_id: 'ORD-F34-1' } } }),
+        );
+        expect((await book(id)).booking.status).toBe('pending');
+      }
+    }
+  });
+
+  it('sales staff: no trips of a company that is not ACTIVE', async () => {
+    const seller = {
+      userId: ids.userDriver,
+      role: 'SALES',
+      realm: 'TRANSPORT_COMPANY',
+      companyId: company3,
+    };
+    const sales = new SalesService(
+      prisma,
+      s,
+      new BookingCancellationService(
+        prisma,
+        new SeatInventoryService(),
+        s,
+        redis as unknown as Redis,
+      ),
+    );
+    expect((await sales.listTrips(seller, {})).data).toEqual([]);
+    expect(
+      await failure(() =>
+        sales.createBooking(seller, {
+          tripId: trips.pendingCompany,
+          payment: 'cash',
+          contactPersonName: 'Late Guest',
+          contactPersonPhone: '0978000501',
+          passengers: [
+            { fullName: 'Late Guest', seatNumber: '2', idNumber: '' },
+          ],
+        }),
+      ),
+    ).toEqual({
+      status: 409,
+      message: 'This company is not taking bookings right now.',
     });
   });
 });

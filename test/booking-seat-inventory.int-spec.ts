@@ -68,6 +68,7 @@ let service: BookingService;
 let orderCounter = 0;
 let cityA: string;
 let cityB: string;
+let companyId: string;
 
 function buildService(inventory: SeatInventoryService): BookingService {
   return new BookingService(
@@ -133,6 +134,13 @@ beforeEach(async () => {
   });
   cityA = a.id;
   cityB = b.id;
+  // F34: only trips of an ACTIVE company can be booked
+  companyId = randomUUID();
+  await prisma.$executeRaw`
+    INSERT INTO transport_companies (id, "licenseNumber", name, "phoneNumber", region, city,
+                                     status, "commissionValue", "createdAt", "updatedAt")
+    VALUES (${companyId}::uuid, 'LIC-SEATS', 'Seat Bus', '0911111111', 'Addis Ababa',
+            'Addis Ababa', 'ACTIVE', 7.5, NOW(), NOW())`;
 
   jest.clearAllMocks();
   mockedDraw.mockImplementation(realTicketNumbers.drawTicketNumber);
@@ -149,7 +157,7 @@ beforeEach(async () => {
 
 const SEATS = ['10', '11', '12', '13', '3', '4'];
 
-/** A trip with its seats. Bus, route, driver, terminals and company are not seeded (see beforeAll). */
+/** A trip with its seats. Bus, route, driver and terminals are not seeded (see beforeAll); the company is (F34). */
 async function createTrip(seatNumbers: string[] = SEATS): Promise<string> {
   const id = randomUUID();
   await prisma.$transaction([
@@ -170,7 +178,7 @@ async function createTrip(seatNumbers: string[] = SEATS): Promise<string> {
         routeId: randomUUID(),
         driverId: randomUUID(),
         busId: randomUUID(),
-        companyId: randomUUID(),
+        companyId,
       },
     }),
     prisma.tripSeat.createMany({

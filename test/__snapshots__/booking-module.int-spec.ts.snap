@@ -26,12 +26,12 @@ exports[`Booking flow PAID callback: confirmation SMS and the ticket lookup 2`] 
 
 exports[`Booking flow PAID callback: confirmation SMS and the ticket lookup 3`] = `
 {
-  "arrivalAt": "2026-03-10T14:00:00.000Z",
+  "arrivalAt": "2099-03-10T14:00:00.000Z",
   "bookingStatus": "confirmed",
   "busNumber": "101",
   "company": "Selam Bus",
   "departure": "Addis Ababa",
-  "departureAt": "2026-03-10T08:00:00.000Z",
+  "departureAt": "2099-03-10T08:00:00.000Z",
   "destination": "Adama",
   "esitmatedDurateion": 360,
   "fare": "350.50",
@@ -341,9 +341,10 @@ exports[`Booking reads getCancellationPolicyByCompanyId: a policy with tiers; no
 
 exports[`Booking reads getTripDetail: trip with relations and seat states; not found 1`] = `
 {
-  "arrivalTime": "2026-03-11T14:00:00.000Z",
+  "arrivalTime": "2099-03-11T14:00:00.000Z",
   "availableSeats": 4,
   "baseFare": "300.00",
+  "bookable": true,
   "bookedSeats": 0,
   "bus": {
     "busNumber": "101",
@@ -413,7 +414,7 @@ exports[`Booking reads getTripDetail: trip with relations and seat states; not f
   "companyId": "<company1>",
   "createdAt": "2026-01-02T08:30:00.000Z",
   "currentFare": "300.00",
-  "departureTime": "2026-03-11T08:00:00.000Z",
+  "departureTime": "2099-03-11T08:00:00.000Z",
   "destinationCity": {
     "cityName": "Adama",
     "createdAt": "2026-01-02T08:30:00.000Z",
@@ -490,17 +491,16 @@ exports[`Booking reads getTripDetail: trip with relations and seat states; not f
 }
 `;
 
-exports[`Booking reads searchTrips: trips between two cities on a date, any status 1`] = `
+exports[`Booking reads searchTrips: bookable trips between two cities on a date (F34: not the cancelled one) 1`] = `
 [
   "<tripA>",
-  "<tripC>",
   "<tripD>",
 ]
 `;
 
-exports[`Booking reads searchTrips: trips between two cities on a date, any status 2`] = `
+exports[`Booking reads searchTrips: bookable trips between two cities on a date (F34: not the cancelled one) 2`] = `
 {
-  "arrivalTime": "2026-03-10T14:00:00.000Z",
+  "arrivalTime": "2099-03-10T14:00:00.000Z",
   "availableSeats": 4,
   "baseFare": "350.50",
   "bookedSeats": 0,
@@ -572,7 +572,7 @@ exports[`Booking reads searchTrips: trips between two cities on a date, any stat
   "companyId": "<company1>",
   "createdAt": "2026-01-01T08:30:00.000Z",
   "currentFare": "333.33",
-  "departureTime": "2026-03-10T08:00:00.000Z",
+  "departureTime": "2099-03-10T08:00:00.000Z",
   "destinationCity": {
     "cityName": "Adama",
     "createdAt": "2026-01-02T08:30:00.000Z",
