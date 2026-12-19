@@ -685,7 +685,9 @@ describe('F13: public trip and policy reads show only public fields', () => {
     ]);
     expect(bus.model).not.toHaveProperty('createdById');
     expect(JSON.stringify(trip)).not.toMatch(
-      /password|licen[cs]e|commission|AA-1/i,
+      // the plate as a whole JSON string, so a random uuid with "aa-1" in it
+      // cannot match
+      /password|licen[cs]e|commission|"AA-1"/i,
     );
   };
 
@@ -3351,7 +3353,16 @@ describe('F31: sales staff sell their company trips, by StarPay or cash', () => 
   };
 
   beforeAll(async () => {
-    sales = new SalesService(prisma, s);
+    sales = new SalesService(
+      prisma,
+      s,
+      new BookingCancellationService(
+        prisma,
+        new SeatInventoryService(),
+        s,
+        redis as unknown as Redis,
+      ),
+    );
     const now = Date.now();
     for (const [id, companyId, offset] of [
       [trips.mine, ids.company1, 24],
@@ -3613,5 +3624,168 @@ describe('F31: sales staff sell their company trips, by StarPay or cash', () => 
       ],
     });
     expect((await sales.listMyBookings(asSeller2, {})).data).toEqual([]);
+  });
+
+  it('dashboard: tickets sold and their fare (no service fee) by payment, for the period', async () => {
+    const today = new Date().toISOString().slice(0, 10);
+    expect(await sales.dashboard(asSeller, {})).toEqual({
+      from: today,
+      to: today,
+      ticketsSold: 3,
+      fareTotal: '1500.00',
+      byPayment: {
+        cash: { tickets: 1, fare: '500.00' },
+        starpay: { tickets: 2, fare: '1000.00' },
+      },
+      cancelledTickets: 0,
+      pendingBookings: 0,
+    });
+    expect(
+      await sales.dashboard(asSeller, { from: '2020-01-01', to: '2020-01-31' }),
+    ).toMatchObject({ ticketsSold: 0, fareTotal: '0.00' });
+    expect(await sales.dashboard(asSeller2, {})).toMatchObject({
+      ticketsSold: 0,
+      fareTotal: '0.00',
+    });
+    expect(
+      await failure(() =>
+        sales.dashboard(asSeller, { from: '2026-12-02', to: '2026-12-01' }),
+      ),
+    ).toEqual({ status: 400, message: 'from must not be after to.' });
+  });
+
+  it("cancellation: any paid booking of the company, with the code sent to the booking's contact phone", async () => {
+    redis.store.clear();
+    const [starpaySale] = (
+      await sales.listMyBookings(asSeller, {})
+    ).data.filter((b) => b.payment === 'starpay');
+    const ref = starpaySale.bookingReference;
+
+    // another company's sales person: the same 404 as an unknown reference
+    for (const [actor, reference] of [
+      [asSeller2, ref],
+      [asSeller, 'BT-ZZZZZZZZ'],
+    ] as const) {
+      expect(
+        await failure(() => sales.requestCancellationCode(actor, reference)),
+      ).toEqual({ status: 404, message: 'Booking not found.' });
+    }
+
+    mockedSendSMS.mockClear();
+    expect(
+      await sales.requestCancellationCode(asSeller, ref.toLowerCase()),
+    ).toEqual({
+      message: "A code has been sent to the booking's contact phone.",
+    });
+    const [[to, message]] = mockedSendSMS.mock.calls.map(([a, b]) => [
+      String(a),
+      String(b),
+    ]);
+    const code = /code: (\d{6})\./.exec(message)![1];
+    expect([to, message]).toEqual([
+      '0978000401',
+      `Selam Bus staff asked to cancel your booking ${ref}. If you agree, give them this code: ${code}. It expires in 5 minutes.`,
+    ]);
+    expect(
+      await failure(() => sales.requestCancellationCode(asSeller, ref)),
+    ).toMatchObject({ status: 429 });
+    expect(
+      await failure(() =>
+        sales.confirmCancellation(asSeller2, ref, code, ['2']),
+      ),
+    ).toEqual({ status: 404, message: 'Booking not found.' });
+    expect(
+      await failure(() =>
+        sales.confirmCancellation(
+          asSeller,
+          ref,
+          code === '000000' ? '111111' : '000000',
+          ['2'],
+        ),
+      ),
+    ).toEqual({ status: 401, message: 'The code is invalid or has expired.' });
+
+    const done = await sales.confirmCancellation(asSeller, ref, code, ['2']);
+    expect(done).toMatchObject({
+      bookingReference: ref,
+      bookingStatus: 'confirmed',
+      cancelledSeats: ['2'],
+      refund: { status: expect.any(String) as unknown as string },
+    });
+    const pct = new Prisma.Decimal(done.refund!.refundPercentage);
+    expect(done.refund!.refundAmount).toBe(
+      new Prisma.Decimal(500).times(pct).dividedBy(100).toFixed(2),
+    );
+    const refund = await prisma.refund.findFirstOrThrow({
+      where: { refundReference: done.refund!.refundReference },
+    });
+    expect(refund).toMatchObject({
+      reasonDescription:
+        "Cancelled by company sales staff with the booker's code",
+      metadata: { channel: 'sales', cancelledById: seller, seats: ['2'] },
+    });
+    // the code is single use
+    expect(
+      await failure(() => sales.confirmCancellation(asSeller, ref, code)),
+    ).toEqual({ status: 401, message: 'The code is invalid or has expired.' });
+  });
+
+  it('cancellation: a booking made online is cancelled too; a cancelled one is 409', async () => {
+    redis.store.clear();
+    mockedPost.mockImplementationOnce(() =>
+      Promise.resolve({ data: { data: { order_id: 'ORD-F31-ONLINE' } } }),
+    );
+    const online = await s.createBooking({
+      tripId: trips.mine,
+      contactPersonName: 'Online Guest',
+      contactPersonPhone: '0978000499',
+      passengers: [{ fullName: 'Online Guest', seatNumber: '4', idNumber: '' }],
+    });
+    await s.starpayCallback({ billRefNo: 'ORD-F31-ONLINE', status: 'PAID' });
+    const ref = online.booking.bookingReference;
+
+    mockedSendSMS.mockClear();
+    await sales.requestCancellationCode(asSeller, ref);
+    const [[to, message]] = mockedSendSMS.mock.calls.map(([a, b]) => [
+      String(a),
+      String(b),
+    ]);
+    expect(to).toBe('0978000499');
+    const code = /code: (\d{6})\./.exec(message)![1];
+    expect(await sales.confirmCancellation(asSeller, ref, code)).toMatchObject({
+      bookingStatus: 'cancelled',
+      cancelledSeats: ['4'],
+    });
+    expect(
+      await prisma.booking.findUniqueOrThrow({
+        where: { id: online.booking.id },
+        select: { status: true, cancellationReason: true, createdById: true },
+      }),
+    ).toEqual({
+      status: 'cancelled',
+      cancellationReason:
+        "Cancelled by company sales staff with the booker's code",
+      createdById: null,
+    });
+    expect(
+      await failure(() => sales.requestCancellationCode(asSeller, ref)),
+    ).toEqual({
+      status: 409,
+      message:
+        'Only a paid booking that is not cancelled can be cancelled here.',
+    });
+    redis.store.clear();
+  });
+
+  it('dashboard after cancellations: a cancelled ticket leaves the totals', async () => {
+    expect(await sales.dashboard(asSeller, {})).toMatchObject({
+      ticketsSold: 2,
+      fareTotal: '1000.00',
+      byPayment: {
+        cash: { tickets: 1, fare: '500.00' },
+        starpay: { tickets: 1, fare: '500.00' },
+      },
+      cancelledTickets: 1,
+    });
   });
 });
