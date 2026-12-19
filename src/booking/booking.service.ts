@@ -25,11 +25,13 @@ import { Prisma } from 'src/generated/prisma/client';
 import {
   BookingStatus as DbBookingStatus,
   BookingType as DbBookingType,
+  CompanyStatus as DbCompanyStatus,
   PaymentChannel as DbPaymentChannel,
   PaymentMethod as DbPaymentMethod,
   PaymentStatus as DbPaymentStatus,
   Realm,
   Role,
+  TripStatus as DbTripStatus,
 } from 'src/generated/prisma/enums';
 import {
   normalizeEthiopianPhone,
@@ -141,6 +143,40 @@ export type CashSaleResult = {
   };
 };
 
+/**
+ * Why a trip cannot be booked now (audit F34, user decisions), or null: it is
+ * cancelled or completed, it has departed (booking is open until departure,
+ * online and at the counter), or its company is not ACTIVE. Subscription dates
+ * are not checked until Q13 is decided.
+ */
+export function tripBookingProblem(
+  trip: { status: string; departureTime: Date; companyStatus: string },
+  now: Date = new Date(),
+): string | null {
+  if (
+    trip.status === (TripStatus.CANCELLED as string) ||
+    trip.status === (TripStatus.COMPLETED as string)
+  ) {
+    return 'This trip is no longer available for booking';
+  }
+  if (trip.departureTime.getTime() <= now.getTime()) {
+    return 'This trip has already departed.';
+  }
+  if (trip.companyStatus !== (DbCompanyStatus.ACTIVE as string)) {
+    return 'This company is not taking bookings right now.';
+  }
+  return null;
+}
+
+/** The trips search shows (F34): open, not departed, of an ACTIVE company. */
+function bookableTripsWhere(now: Date): Prisma.TripWhereInput {
+  return {
+    status: { notIn: [DbTripStatus.cancelled, DbTripStatus.completed] },
+    departureTime: { gt: now },
+    company: { status: DbCompanyStatus.ACTIVE },
+  };
+}
+
 /** Realms that book as a signed-in passenger; anyone else books as a guest. */
 const PASSENGER_REALMS: string[] = [REALM.PASSANGER, REALM.PROXY_BOOKER];
 
@@ -238,7 +274,11 @@ export class BookingService {
       where: {
         originCityId: departureCityId,
         destinationCityId: arrivalCityId,
-        departureTime: { gte: startOfDay, lte: endOfDay },
+        AND: [
+          { departureTime: { gte: startOfDay, lte: endOfDay } },
+          // F34: only trips that can still be booked
+          bookableTripsWhere(new Date()),
+        ],
       },
       include: tripPublicInclude,
       omit: tripPublicOmit,
@@ -269,7 +309,22 @@ export class BookingService {
       throw new NotFoundException('Invalid trip selected.');
     }
 
-    return formatPublicTrip(trip);
+    // F34 (user decision): the page still loads for a trip that can no longer
+    // be booked, marked so; booking it is refused.
+    const company = await this.prisma.transportCompany.findUnique({
+      where: { id: trip.companyId },
+      select: { status: true },
+    });
+    const problem = tripBookingProblem({
+      status: trip.status,
+      departureTime: trip.departureTime,
+      companyStatus: company?.status ?? '',
+    });
+    return {
+      ...formatPublicTrip(trip),
+      bookable: problem === null,
+      notBookableReason: problem,
+    };
   }
 
   /**
@@ -607,7 +662,11 @@ export class BookingService {
     const trip = data.tripId
       ? await this.prisma.trip.findUnique({
           where: { id: data.tripId },
-          include: { originCity: true, destinationCity: true },
+          include: {
+            originCity: true,
+            destinationCity: true,
+            company: { select: { status: true } },
+          },
         })
       : null;
 
@@ -616,7 +675,11 @@ export class BookingService {
       throw new NotFoundException(`Invalid trip`);
     }
 
-    this.assertTripBookable(trip.status as string as TripStatus);
+    this.assertTripBookable({
+      status: trip.status,
+      departureTime: trip.departureTime,
+      companyStatus: trip.company.status,
+    });
 
     const policy = await this.prisma.cancellationPolicy.findFirst({
       where: { companyId: trip.companyId, enabled: true },
@@ -661,14 +724,23 @@ export class BookingService {
         // status inside the transaction and never write that stale row back.
         const currentTrip = await tx.trip.findUnique({
           where: { id: trip.id },
-          select: { id: true, status: true },
+          select: {
+            id: true,
+            status: true,
+            departureTime: true,
+            company: { select: { status: true } },
+          },
         });
 
         if (!currentTrip) {
           throw new NotFoundException(`Invalid trip`);
         }
 
-        this.assertTripBookable(currentTrip.status as string as TripStatus);
+        this.assertTripBookable({
+          status: currentTrip.status,
+          departureTime: currentTrip.departureTime,
+          companyStatus: currentTrip.company.status,
+        });
 
         const requestedPassengers = [...data.passengers].sort((a, b) =>
           a.seatNumber.localeCompare(b.seatNumber),
@@ -1591,11 +1663,13 @@ export class BookingService {
     );
   }
 
-  private assertTripBookable(status: TripStatus) {
-    if (status === TripStatus.CANCELLED || status === TripStatus.COMPLETED) {
-      throw new ConflictException(
-        'This trip is no longer available for booking',
-      );
-    }
+  /** F34: 409 with the reason when the trip cannot be booked now. */
+  private assertTripBookable(trip: {
+    status: string;
+    departureTime: Date;
+    companyStatus: string;
+  }) {
+    const problem = tripBookingProblem(trip);
+    if (problem) throw new ConflictException(problem);
   }
 }

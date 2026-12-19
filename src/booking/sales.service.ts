@@ -6,6 +6,7 @@ import {
 import { Prisma } from 'src/generated/prisma/client';
 import {
   BookingStatus as DbBookingStatus,
+  CompanyStatus as DbCompanyStatus,
   PaymentMethod as DbPaymentMethod,
   TripStatus as DbTripStatus,
 } from 'src/generated/prisma/enums';
@@ -77,6 +78,8 @@ export class SalesService {
     const where: Prisma.TripWhereInput = {
       companyId,
       status: { in: OPEN_TRIP_STATUSES },
+      // F34: a company that is not ACTIVE takes no bookings
+      company: { status: DbCompanyStatus.ACTIVE },
       AND: [{ departureTime: { gt: now } }, { departureTime: departure }],
       ...(query.originCityId ? { originCityId: query.originCityId } : {}),
       ...(query.destinationCityId
