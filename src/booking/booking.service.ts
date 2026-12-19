@@ -25,6 +25,8 @@ import { Prisma } from 'src/generated/prisma/client';
 import {
   BookingStatus as DbBookingStatus,
   BookingType as DbBookingType,
+  PaymentChannel as DbPaymentChannel,
+  PaymentMethod as DbPaymentMethod,
   PaymentStatus as DbPaymentStatus,
   Realm,
   Role,
@@ -105,6 +107,39 @@ type PendingNotification = { phone: string; message: string };
 
 /** The signed-in user making a booking, from the access token (F28). */
 export type BookingActor = { userId?: string; realm?: string };
+
+/**
+ * A counter sale by company sales staff (F31, user decisions): the customer is
+ * the contact (booker and payer) and pays by StarPay, which pushes a USSD
+ * prompt to the customer's phone, or in cash, which confirms at once.
+ */
+export type SalesContext = {
+  salesUserId: string;
+  companyId: string;
+  payment: 'starpay' | 'cash';
+};
+
+/** A booking paid online: StarPay's order reply plus our booking (F25). */
+export type OnlineBookingResult = StarPayCreateOrderResponse & {
+  booking: {
+    id: string;
+    bookingReference: string;
+    status: BookingStatus;
+    expiresAt: Date;
+    totalAmount: string;
+  };
+};
+
+/** A cash sale, confirmed at the counter (F31). */
+export type CashSaleResult = {
+  booking: {
+    id: string;
+    bookingReference: string;
+    status: BookingStatus;
+    totalAmount: string;
+    payment: 'cash';
+  };
+};
 
 /** Realms that book as a signed-in passenger; anyone else books as a guest. */
 const PASSENGER_REALMS: string[] = [REALM.PASSANGER, REALM.PROXY_BOOKER];
@@ -460,11 +495,26 @@ export class BookingService {
    * F28 (user decisions): a signed-in passenger is the booker and payer, with
    * the account's name and phone as the contact; the booking is `self` when its
    * only passenger is that user (their phone, or none), otherwise `proxy`. A
-   * guest (or staff, until F31) books with the contact details given; every
-   * passenger must have the contact phone or none, since only registered users
-   * may book for other people (BR08, PB01).
+   * guest books with the contact details given; every passenger must have the
+   * contact phone or none, since only registered users may book for other
+   * people (BR08, PB01). A sale (F31) books for the customer given, on the
+   * sales person's own company's trips, and passengers may have their own phones.
    */
-  async createBooking(data: CreateBookingDTO, actor?: BookingActor | null) {
+  async createBooking(
+    data: CreateBookingDTO,
+    actor?: BookingActor | null,
+  ): Promise<OnlineBookingResult>;
+  async createBooking(
+    data: CreateBookingDTO,
+    actor: BookingActor | null,
+    sale: SalesContext,
+  ): Promise<OnlineBookingResult | CashSaleResult>;
+  async createBooking(
+    data: CreateBookingDTO,
+    actor?: BookingActor | null,
+    sale?: SalesContext | null,
+  ): Promise<OnlineBookingResult | CashSaleResult> {
+    const cash = sale?.payment === 'cash';
     if (!data.passengers || data.passengers.length === 0) {
       throw new BadRequestException('At least one passenger is required');
     }
@@ -519,13 +569,13 @@ export class BookingService {
     const forOthers = passengerPhones.some(
       (phone) => phone !== null && phone !== contactPhone,
     );
-    if (!account && forOthers) {
+    if (!account && !sale && forOthers) {
       throw new BadRequestException(
         "Sign in to book for other people. Without an account, each passenger's phone must be the contact phone or left empty.",
       );
     }
     const bookingType =
-      account && (data.passengers.length > 1 || forOthers)
+      (account || sale) && (data.passengers.length > 1 || forOthers)
         ? BookingType.PROXY
         : BookingType.SELF;
 
@@ -543,8 +593,9 @@ export class BookingService {
 
     // Checked before anything is held: without it StarPay has nowhere to send
     // the passenger back to.
-    const redirectUrl = starPayRedirectUrl();
-    if (!redirectUrl) {
+    // A cash sale (F31) has no online payment.
+    const redirectUrl = cash ? null : starPayRedirectUrl();
+    if (!cash && !redirectUrl) {
       this.logger.error(
         'STARPAY_REDIRECT_URL is missing or not an http(s) URL; bookings are refused',
       );
@@ -560,7 +611,8 @@ export class BookingService {
         })
       : null;
 
-    if (!trip) {
+    // F31: sales staff sell only their own company's trips.
+    if (!trip || (sale && trip.companyId !== sale.companyId)) {
       throw new NotFoundException(`Invalid trip`);
     }
 
@@ -598,6 +650,7 @@ export class BookingService {
 
     const now = new Date();
     const expiresAt = new Date(now.getTime() + 10 * 60 * 1000); // 10 minutes from now
+    const notifications: PendingNotification[] = [];
 
     // ---------------------------------------------------
     // Transaction 1: hold the seats. Short; no external calls inside.
@@ -648,6 +701,7 @@ export class BookingService {
             expiresAt,
             tripId: trip.id,
             cancellationPolicyId: policyId,
+            createdById: sale?.salesUserId ?? null,
           },
           select: { id: true },
         });
@@ -704,14 +758,49 @@ export class BookingService {
             platformFee: amounts.platformFee,
             netAmount: amounts.total.minus(amounts.platformFee),
             paymentInitiatedAt: now,
-            paymentMetadata: { gateway: 'starpay' },
+            paymentMetadata: { gateway: cash ? 'cash' : 'starpay' },
+            // F31: a counter sale
+            ...(sale ? { paymentChannel: DbPaymentChannel.agent } : {}),
+            ...(cash ? { paymentMethod: DbPaymentMethod.cash } : {}),
           },
         });
+
+        // F31: cash was received at the counter: confirm in this transaction,
+        // as a PAID callback would (tickets, QR tokens, SMS after commit).
+        if (cash) {
+          const outcome = await this.applyPaidCallback(
+            tx,
+            {
+              id: savedBooking.id,
+              status: BookingStatus.PENDING,
+              tripId: trip.id,
+            },
+            notifications,
+          );
+          if (outcome !== 'confirmed') {
+            throw new ConflictException(
+              'The booking could not be confirmed. Please try again.',
+            );
+          }
+        }
 
         return { bookingId: savedBooking.id, bookingReference };
       },
       TX_OPTIONS,
     );
+
+    if (cash) {
+      this.sendNotifications(notifications, `cash booking ${bookingId}`);
+      return {
+        booking: {
+          id: bookingId,
+          bookingReference,
+          status: BookingStatus.CONFIRMED,
+          totalAmount: formatDecimal(amounts.total),
+          payment: 'cash' as const,
+        },
+      };
+    }
 
     // ---------------------------------------------------
     // Create the StarPay order after the seats are committed as held.
@@ -729,7 +818,7 @@ export class BookingService {
           items: _items,
           callbackURL: `${process.env.STARPAY_CALLBACK}/booking/payment-callback`,
           expiredAt: expiresAt,
-          redirectUrl: returnUrlFor(redirectUrl, bookingId),
+          redirectUrl: returnUrlFor(redirectUrl!, bookingId),
           // Our booking id, so a StarPay order or payment can be matched to
           // its booking even if the order id was never saved (F08).
           metadata: { order_reference: bookingId },
@@ -1025,17 +1114,27 @@ export class BookingService {
       );
     }
 
-    // Side effects only after the transaction has committed. sendSMS never
-    // throws (F09); a failure is logged here with the order for follow-up.
+    // Side effects only after the transaction has committed.
+    this.sendNotifications(notifications, `order ${billRefNo}`);
+
+    return { received: true, outcome };
+  }
+
+  /**
+   * Sends confirmation SMS after their transaction has committed. sendSMS
+   * never throws (F09); a failure is logged with `label` for follow-up.
+   */
+  private sendNotifications(
+    notifications: PendingNotification[],
+    label: string,
+  ): void {
     for (const notification of notifications) {
       void sendSMS(notification.phone, notification.message).then((sent) => {
         if (!sent) {
-          this.logger.error(`Confirmation SMS failed for order ${billRefNo}`);
+          this.logger.error(`Confirmation SMS failed for ${label}`);
         }
       });
     }
-
-    return { received: true, outcome };
   }
 
   // ---------------------------------------------------------

@@ -41,6 +41,8 @@ import {
   drawBookingReference,
 } from 'src/booking/booking-reference';
 import { CreateBookingDTO } from 'src/dto/create-booking.dto';
+import { SalesBookingDto } from 'src/dto/sales.dto';
+import { SalesService } from 'src/booking/sales.service';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { PrismaService } from 'src/prisma/prisma.service';
@@ -3304,5 +3306,312 @@ describe('F30: boarding by QR token or ticket number; crew access; trip completi
     expect(
       (await b.listCrewTrips(cond, {})).data.map((t) => t.id),
     ).not.toContain(trips.departed);
+  });
+});
+
+describe('F31: sales staff sell their company trips, by StarPay or cash', () => {
+  const hour = 3_600_000;
+  const trips = {
+    mine: randomUUID(),
+    theirs: randomUUID(),
+    gone: randomUUID(),
+  };
+  const seller = randomUUID();
+  const seller2 = randomUUID();
+  const asSeller = {
+    userId: seller,
+    role: 'SALES',
+    realm: 'TRANSPORT_COMPANY',
+    companyId: ids.company1,
+  };
+  const asSeller2 = { ...asSeller, userId: seller2, companyId: ids.company2 };
+  let sales: SalesService;
+  let tripDay = '';
+
+  const sale = (
+    tripId: string,
+    payment: 'starpay' | 'cash',
+    seats: string[],
+  ): SalesBookingDto => ({
+    tripId,
+    payment,
+    contactPersonName: 'Counter Customer',
+    contactPersonPhone: '+251978000401',
+    passengers: seats.map((seatNumber, i) => ({
+      fullName: `Walk In ${seatNumber}`,
+      // the first has no phone of their own; the others have their own
+      ...(i === 0 ? {} : { phone: `09780004${10 + i}` }),
+      seatNumber,
+      idNumber: '',
+    })),
+  });
+  const failure = async (fn: () => Promise<unknown>) => {
+    const e = (await errorOf(fn)) as { status?: number; message?: string };
+    return { status: e.status, message: e.message };
+  };
+
+  beforeAll(async () => {
+    sales = new SalesService(prisma, s);
+    const now = Date.now();
+    for (const [id, companyId, offset] of [
+      [trips.mine, ids.company1, 24],
+      [trips.theirs, ids.company2, 24],
+      [trips.gone, ids.company1, -2],
+    ] as const) {
+      const dep = new Date(now + offset * hour);
+      if (id === trips.mine) tripDay = dep.toISOString().slice(0, 10);
+      const arr = new Date(now + (offset + 6) * hour);
+      await prisma.$executeRaw`
+        INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
+                           "originTerminalId", "destinationCityId", "destinationTerminalId",
+                           "estimatedDuration", "baseFare", "currentFare", "totalSeats",
+                           "availableSeats", "bookedSeats", status, "departureTime", "arrivalTime",
+                           "createdAt", "updatedAt")
+        VALUES (${id}::uuid, ${companyId}::uuid, ${ids.route1}::uuid, ${ids.bus1}::uuid,
+                ${ids.driver1}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
+                ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid, 360, 500, 500, 6, 6, 0,
+                'scheduled'::trips_status_enum, ${dep}::timestamp, ${arr}::timestamp,
+                ${day(5)}::timestamp, ${day(5)}::timestamp)`;
+      for (const seatNumber of ['1', '2', '3', '4', '5', '6']) {
+        await prisma.$executeRaw`
+          INSERT INTO trip_seats ("tripId", "seatNumber", "createdAt", "updatedAt")
+          VALUES (${id}::uuid, ${seatNumber}, ${day(5)}, ${day(5)})`;
+      }
+    }
+    await prisma.user.createMany({
+      data: [
+        [seller, '0978000431', ids.company1],
+        [seller2, '0978000432', ids.company2],
+      ].map(([id, phone, companyId]) => ({
+        id: id,
+        firstName: 'Sales',
+        lastName: 'Person',
+        phone: phone,
+        role: 'SALES' as const,
+        realm: 'TRANSPORT_COMPANY' as const,
+        companyId,
+      })),
+    });
+  });
+
+  it('StarPay: seats held, the order carries the customer phone for the USSD push; the callback confirms', async () => {
+    mockedPost.mockClear();
+    mockedPost.mockImplementationOnce(() =>
+      Promise.resolve({ data: { data: { order_id: 'ORD-F31-1' } } }),
+    );
+    const result = await sales.createBooking(
+      asSeller,
+      sale(trips.mine, 'starpay', ['1', '2']),
+    );
+    expect(result.booking.status).toBe('pending');
+
+    const [, body] = mockedPost.mock.calls[0] as [
+      string,
+      { customerName: string; customerPhoneNumber: string; amount: number },
+    ];
+    expect([body.customerName, body.customerPhoneNumber]).toEqual([
+      'Counter Customer',
+      '0978000401',
+    ]);
+
+    const booking = await prisma.booking.findUniqueOrThrow({
+      where: { id: result.booking.id },
+      include: { payments: true, booker: true },
+    });
+    expect(booking).toMatchObject({
+      status: 'pending',
+      createdById: seller,
+      bookingType: 'proxy',
+      contactName: 'Counter Customer',
+      contactPhone: '0978000401',
+      orderNumber: 'ORD-F31-1',
+    });
+    expect(booking.booker!.phone).toBe('0978000401');
+    expect(booking.payments).toMatchObject([
+      {
+        status: 'pending',
+        paymentChannel: 'agent',
+        paymentMethod: null,
+        payerId: booking.bookerId,
+      },
+    ]);
+
+    mockedSendSMS.mockClear();
+    await s.starpayCallback({ billRefNo: 'ORD-F31-1', status: 'PAID' });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(
+      (await prisma.booking.findUniqueOrThrow({ where: { id: booking.id } }))
+        .status,
+    ).toBe('confirmed');
+    // seat 1 has no phone: its ticket goes to the customer; seat 2 to its own
+    // phone; the customer also gets the booker confirmation
+    expect(mockedSendSMS.mock.calls.map(([to]) => String(to)).sort()).toEqual([
+      '0978000401',
+      '0978000401',
+      '0978000411',
+    ]);
+  });
+
+  it('cash: confirmed at once with tickets and QR tokens, recorded as cash at the counter; no StarPay call', async () => {
+    mockedPost.mockClear();
+    mockedSendSMS.mockClear();
+    const result = await sales.createBooking(
+      asSeller,
+      sale(trips.mine, 'cash', ['3']),
+    );
+    expect(result).toEqual({
+      booking: {
+        id: expect.any(String) as unknown as string,
+        bookingReference: expect.stringMatching(
+          BOOKING_REFERENCE_PATTERN,
+        ) as unknown as string,
+        status: 'confirmed',
+        totalAmount: expect.any(String) as unknown as string,
+        payment: 'cash',
+      },
+    });
+    expect(mockedPost).not.toHaveBeenCalled();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(mockedSendSMS.mock.calls.map(([to]) => String(to))).toEqual([
+      '0978000401',
+    ]);
+
+    const booking = await prisma.booking.findUniqueOrThrow({
+      where: { id: result.booking.id },
+      include: { payments: true, passengers: true },
+    });
+    expect(booking).toMatchObject({
+      status: 'confirmed',
+      createdById: seller,
+      bookingType: 'self',
+      orderNumber: null,
+    });
+    expect(booking.paymentTime).toBeInstanceOf(Date);
+    expect(booking.payments).toMatchObject([
+      {
+        status: 'completed',
+        paymentMethod: 'cash',
+        paymentChannel: 'agent',
+        amount: booking.totalAmount,
+      },
+    ]);
+    expect(booking.payments[0].paymentCompletedAt).toBeInstanceOf(Date);
+    expect(booking.passengers[0].ticketNumber).toMatch(/^\d{6}$/);
+    expect(booking.passengers[0].boardingToken).toMatch(/^[0-9a-f]{64}$/);
+    expect(
+      await prisma.tripSeat.findFirstOrThrow({
+        where: { tripId: trips.mine, seatNumber: '3' },
+        select: { status: true, bookingId: true },
+      }),
+    ).toEqual({ status: 'BOOKED', bookingId: booking.id });
+  });
+
+  it('a taken seat, another company trip or a seller without a company: nothing is sold', async () => {
+    const before = await prisma.booking.count({
+      where: { createdById: seller },
+    });
+    expect(
+      await failure(() =>
+        sales.createBooking(asSeller, sale(trips.mine, 'cash', ['3', '4'])),
+      ),
+    ).toMatchObject({ status: 409 });
+    expect(
+      await prisma.tripSeat.findFirstOrThrow({
+        where: { tripId: trips.mine, seatNumber: '4' },
+        select: { status: true },
+      }),
+    ).toEqual({ status: 'AVAILABLE' });
+    expect(
+      await failure(() =>
+        sales.createBooking(asSeller, sale(trips.theirs, 'cash', ['1'])),
+      ),
+    ).toEqual({ status: 404, message: 'Invalid trip' });
+    // A departed trip is still sellable here: that is F34 (all bookings).
+    expect(
+      await failure(() =>
+        sales.createBooking(
+          { ...asSeller, companyId: null },
+          sale(trips.mine, 'cash', ['5']),
+        ),
+      ),
+    ).toEqual({
+      status: 403,
+      message: 'Your account is not linked to a company.',
+    });
+    expect(await prisma.booking.count({ where: { createdById: seller } })).toBe(
+      before,
+    );
+  });
+
+  it('the sale needs the customer and a payment choice', async () => {
+    const errors = async (body: object) =>
+      (await validate(plainToInstance(SalesBookingDto, body))).flatMap((e) =>
+        Object.values(e.constraints ?? {}),
+      );
+    const { payment, ...noPayment } = sale(trips.mine, 'cash', ['5']);
+    void payment;
+    expect(await errors(noPayment)).toEqual([
+      'payment must be starpay or cash',
+    ]);
+    expect(await errors({ ...noPayment, payment: 'card' })).toEqual([
+      'payment must be starpay or cash',
+    ]);
+    const { contactPersonPhone, ...noPhone } = sale(trips.mine, 'cash', ['5']);
+    void contactPersonPhone;
+    expect(
+      await failure(() =>
+        sales.createBooking(asSeller, noPhone as SalesBookingDto),
+      ),
+    ).toEqual({
+      status: 400,
+      message: 'The contact name and phone number are required.',
+    });
+  });
+
+  it("trips: only the seller's company, not departed, by day and cities", async () => {
+    const all = await sales.listTrips(asSeller, { limit: 100 });
+    const listed = all.data.map((t) => t.id);
+    expect(listed).toContain(trips.mine);
+    expect(listed).not.toContain(trips.theirs);
+    expect(listed).not.toContain(trips.gone);
+    const onDay = await sales.listTrips(asSeller, {
+      date: tripDay,
+      originCityId: ids.cityAddis,
+      limit: 100,
+    });
+    expect(onDay.data.find((t) => t.id === trips.mine)).toMatchObject({
+      origin: 'Addis Ababa',
+      fare: '500.00',
+      availableSeats: 3,
+      totalSeats: 6,
+    });
+    expect(
+      (
+        await sales.listTrips(asSeller, {
+          originCityId: ids.cityAdama,
+          limit: 100,
+        })
+      ).data.map((t) => t.id),
+    ).not.toContain(trips.mine);
+    expect(
+      (await sales.listTrips(asSeller2, { limit: 100 })).data.map((t) => t.id),
+    ).toEqual(expect.arrayContaining([trips.theirs]) as unknown as string[]);
+  });
+
+  it('my bookings: only those the seller made, newest first', async () => {
+    const mine = await sales.listMyBookings(asSeller, {});
+    expect(mine.meta.totalItems).toBe(2);
+    expect(mine.data.map((b) => [b.payment, b.status])).toEqual([
+      ['cash', 'confirmed'],
+      ['starpay', 'confirmed'],
+    ]);
+    expect(mine.data[1]).toMatchObject({
+      customer: { name: 'Counter Customer', phone: '0978000401' },
+      passengers: [
+        { seat: '1', passengerName: 'Walk In 1', phone: null },
+        { seat: '2', passengerName: 'Walk In 2', phone: '0978000411' },
+      ],
+    });
+    expect((await sales.listMyBookings(asSeller2, {})).data).toEqual([]);
   });
 });

@@ -79,6 +79,8 @@ model Booking {
   specialRequests      Json?
   cancellationPolicyId String?            @db.VarChar
   bookerId             String?            @db.Uuid
+  /// F31: the sales person who made the booking at the counter.
+  createdById          String?            @db.Uuid
   tripId               String             @db.Uuid
   createdAt            DateTime           @default(now()) @db.Timestamptz(6)
   updatedAt            DateTime           @default(now()) @updatedAt @db.Timestamptz(6)
@@ -86,6 +88,7 @@ model Booking {
   reviewReason         String?
   passengers           BookingPassenger[]
   booker               User?              @relation(fields: [bookerId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_90a688dc05b1e57bb15ce040d92")
+  createdBy            User?              @relation("BookingCreatedBy", fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_bookings_createdById")
   trip                 Trip               @relation(fields: [tripId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_e33f0b046a54956d011b3d377ef")
   ratings              CompanyRating[]
   payments             Payment[]
@@ -95,6 +98,7 @@ model Booking {
 
   @@index([status, expiresAt], map: "IDX_7d895a3f015624351717b1ef0a")
   @@index([tripId, status], map: "IDX_9e20110f546c6dc24d8d88b8db")
+  @@index([createdById, createdAt], map: "IDX_bookings_createdById_createdAt")
   @@map("bookings")
 }
 
@@ -659,6 +663,7 @@ model User {
   createdById         String?            @db.Uuid
   companyId           String?            @db.Uuid
   bookings            Booking[]
+  createdBookings     Booking[]          @relation("BookingCreatedBy")
   busModels           BusModel[]         @relation("BusModelCreatedBy")
   updatedBusModels    BusModel[]         @relation("BusModelUpdatedBy")
   updatedBusses       Bus[]              @relation("BusUpdatedBy")
