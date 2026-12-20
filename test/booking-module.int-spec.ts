@@ -16,6 +16,7 @@
  */
 // Time zone: test/support/global-setup.ts sets TZ=UTC (production runs in UTC).
 import { randomUUID } from 'crypto';
+import { ethiopianDayOf } from 'src/common/ethiopian-time';
 import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
@@ -368,6 +369,30 @@ describe('Booking reads', () => {
     ) as Row[];
     expect(result.map((t) => t.id)).toMatchSnapshot();
     expect(result[0]).toMatchSnapshot();
+  });
+
+  it('F36: the search day is an Ethiopian day (tripD leaves 2099-03-10 23:00 UTC, 02:00 on the 11th in Addis Ababa)', async () => {
+    const found = async (departureDate: string) =>
+      (
+        (await s.searchTrips({
+          departureCityId: ids.cityAddis,
+          arrivalCityId: ids.cityAdama,
+          departureDate,
+        } as never)) as { id: string }[]
+      ).map((t) => t.id);
+    expect(await found('2099-03-10')).toEqual([ids.tripA]);
+    expect(await found('2099-03-11')).toEqual([ids.tripD, ids.tripB]);
+    // the web app sends a browser Date.toString()
+    expect(
+      await found('Wed Mar 11 2099 00:00:00 GMT+0300 (East Africa Time)'),
+    ).toEqual([ids.tripD, ids.tripB]);
+    await expect(
+      s.searchTrips({
+        departureCityId: ids.cityAddis,
+        arrivalCityId: ids.cityAdama,
+        departureDate: 'undefined',
+      } as never),
+    ).rejects.toThrow('departureDate must be a date.');
   });
 
   it('getTripDetail: trip with relations and seat states; not found', async () => {
@@ -3374,7 +3399,7 @@ describe('F31: sales staff sell their company trips, by StarPay or cash', () => 
       [trips.gone, ids.company1, -2],
     ] as const) {
       const dep = new Date(now + offset * hour);
-      if (id === trips.mine) tripDay = dep.toISOString().slice(0, 10);
+      if (id === trips.mine) tripDay = ethiopianDayOf(dep);
       const arr = new Date(now + (offset + 6) * hour);
       await prisma.$executeRaw`
         INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
@@ -3636,7 +3661,8 @@ describe('F31: sales staff sell their company trips, by StarPay or cash', () => 
   });
 
   it('dashboard: tickets sold and their fare (no service fee) by payment, for the period', async () => {
-    const today = new Date().toISOString().slice(0, 10);
+    // F36: the Ethiopian day
+    const today = ethiopianDayOf(new Date());
     expect(await sales.dashboard(asSeller, {})).toEqual({
       from: today,
       to: today,
@@ -3661,6 +3687,12 @@ describe('F31: sales staff sell their company trips, by StarPay or cash', () => 
         sales.dashboard(asSeller, { from: '2026-12-02', to: '2026-12-01' }),
       ),
     ).toEqual({ status: 400, message: 'from must not be after to.' });
+    expect(
+      await failure(() => sales.dashboard(asSeller, { from: '2026-02-30' })),
+    ).toEqual({ status: 400, message: 'from and to must be real dates.' });
+    expect(
+      await failure(() => sales.listTrips(asSeller, { date: '2026-02-30' })),
+    ).toEqual({ status: 400, message: 'date must be a real date.' });
   });
 
   it("cancellation: any paid booking of the company, with the code sent to the booking's contact phone", async () => {
@@ -3836,7 +3868,7 @@ describe('F34: only open trips of ACTIVE companies, before departure, are found 
       [trips.pendingCompany, company3, 3, 'scheduled'],
     ] as const) {
       const dep = new Date(now + offset * hour);
-      if (id === trips.open) tripDay = dep.toISOString().slice(0, 10);
+      if (id === trips.open) tripDay = ethiopianDayOf(dep);
       const arr = new Date(now + (offset + 6) * hour);
       await prisma.$executeRaw`
         INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",

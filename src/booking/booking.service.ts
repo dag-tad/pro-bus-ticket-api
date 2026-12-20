@@ -37,6 +37,7 @@ import {
   normalizeEthiopianPhone,
   phoneSpellings,
 } from 'src/common/ethiopian-phone';
+import { ethiopianDayFrom, ethiopianDayRange } from 'src/common/ethiopian-time';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { formatDecimal } from 'src/prisma/decimal';
 import {
@@ -261,11 +262,11 @@ export class BookingService {
     },
   ) {
     const { departureCityId, arrivalCityId, departureDate } = options;
-    const _departureDate = new Date(departureDate).toISOString();
-    const date = _departureDate.split('T')[0];
-
-    const startOfDay = new Date(`${date}T00:00:00`);
-    const endOfDay = new Date(`${date}T23:59:59.999`);
+    // F36: trips departing on that Ethiopian day. The web app sends a
+    // browser Date.toString() (with its offset); YYYY-MM-DD is taken as is.
+    const date = ethiopianDayFrom(departureDate);
+    if (!date) throw new BadRequestException('departureDate must be a date.');
+    const { gte: startOfDay, lte: endOfDay } = ethiopianDayRange(date);
 
     // TypeORM compared `id = NULL` for a missing city: no trips.
     if (!departureCityId || !arrivalCityId) return [];

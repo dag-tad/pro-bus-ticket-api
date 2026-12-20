@@ -24,6 +24,11 @@ import {
 import { formatDecimal } from 'src/prisma/decimal';
 import { buildPaginatedResponse, toSkipTake } from 'src/common/pagination';
 import { companyFilter } from 'src/common/company-scope';
+import {
+  ethiopianDayFrom,
+  ethiopianDayRange,
+  parsePlatformDateTime,
+} from 'src/common/ethiopian-time';
 
 /** Relations returned by the trip list (TypeORM's leftJoinAndSelect set). */
 const tripListInclude = {
@@ -116,6 +121,15 @@ function seatNumbersOf(seatLayout: Prisma.JsonValue): string[] {
   return seatNumbers;
 }
 
+/** A validated trip date-time (CreateTripDTO) as an instant. */
+function tripInstant(text: string): Date {
+  const instant = parsePlatformDateTime(text);
+  if (!instant) {
+    throw new BadRequestException('Date must be in format: YYYY-MM-DDTHH:MM');
+  }
+  return instant;
+}
+
 @Injectable()
 export class TripService {
   constructor(private readonly prisma: PrismaService) {}
@@ -185,12 +199,13 @@ export class TripService {
   ): Promise<PaginatedResponse<unknown>> {
     const { page = 1, limit = 100 } = options;
 
-    const date = options.departureDate.split('T')[0];
-    const startOfDay = new Date(`${date}T00:00:00`);
-    const endOfDay = new Date(`${date}T23:59:59.999`);
-
     // TypeORM compared `companyId = NULL` without a company: no buses.
     if (!companyId) return buildPaginatedResponse([], 0, page, limit);
+
+    // F36: the Ethiopian day of the requested departure
+    const day = ethiopianDayFrom(options.departureDate);
+    if (!day) throw new BadRequestException('departureDate must be a date.');
+    const { gte: startOfDay, lte: endOfDay } = ethiopianDayRange(day);
 
     // Buses already scheduled on the requested date
     const scheduledTrips = await this.prisma.trip.findMany({
@@ -348,8 +363,9 @@ export class TripService {
           destinationCityId: _trip.destinationCityId,
           originTerminalId: _trip.originTerminalId,
           destinationTerminalId: _trip.destinationTerminalId,
-          departureTime: new Date(_trip.departureDateTime),
-          arrivalTime: new Date(_trip.arrivalDateTime),
+          // F36: a time without an offset is Ethiopian time
+          departureTime: tripInstant(_trip.departureDateTime),
+          arrivalTime: tripInstant(_trip.arrivalDateTime),
           estimatedDuration: _trip.estimatedDuration,
 
           baseFare: _trip.fare,

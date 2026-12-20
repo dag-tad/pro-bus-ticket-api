@@ -83,8 +83,9 @@ const seededDates = new Set([
     '2026-03-11T04:00:00',
     '2026-03-10T23:30:00',
     '2026-03-11T03:00:00',
-    '2026-04-01T08:00:00',
-    '2026-04-01T12:00:00',
+    // F36: newTrip's 08:00 and 12:00 are Ethiopian time (UTC+3)
+    '2026-04-01T05:00:00',
+    '2026-04-01T09:00:00',
   ].map((iso) => at(iso).toISOString()),
 ]);
 
@@ -563,6 +564,28 @@ describe('Trip create', () => {
       }),
     ).toMatchSnapshot();
     expect(await tripSeats(result.id)).toMatchSnapshot();
+  });
+
+  it('F36: 08:00 without an offset is Ethiopian time (05:00Z); with an offset, as given', async () => {
+    const local = (await s.create({
+      userId: ids.companyAdmin,
+      trip: newTrip(),
+      companyId: ids.company1,
+    })) as { id: string; departureTime: Date; arrivalTime: Date };
+    expect(local.departureTime.toISOString()).toBe('2026-04-01T05:00:00.000Z');
+    expect(local.arrivalTime.toISOString()).toBe('2026-04-01T09:00:00.000Z');
+    const utc = (await s.create({
+      userId: ids.companyAdmin,
+      trip: newTrip({
+        departureDateTime: '2026-04-01T08:00Z',
+        arrivalDateTime: '2026-04-01T12:00+03:00',
+      }),
+      companyId: ids.company1,
+    })) as { id: string; departureTime: Date; arrivalTime: Date };
+    expect(utc.departureTime.toISOString()).toBe('2026-04-01T08:00:00.000Z');
+    expect(utc.arrivalTime.toISOString()).toBe('2026-04-01T09:00:00.000Z');
+    // later tests count the company's trips
+    await prisma.trip.deleteMany({ where: { id: { in: [local.id, utc.id] } } });
   });
 
   it('missing user, company, bus, driver, route', async () => {

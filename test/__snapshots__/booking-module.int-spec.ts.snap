@@ -494,7 +494,6 @@ exports[`Booking reads getTripDetail: trip with relations and seat states; not f
 exports[`Booking reads searchTrips: bookable trips between two cities on a date (F34: not the cancelled one) 1`] = `
 [
   "<tripA>",
-  "<tripD>",
 ]
 `;
 

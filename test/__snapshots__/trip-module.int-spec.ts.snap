@@ -2,7 +2,7 @@
 
 exports[`Trip create creates the trip and one seat per numbered seat of the bus layout 1`] = `
 {
-  "arrivalTime": "2026-04-01T12:00:00.000Z",
+  "arrivalTime": "2026-04-01T09:00:00.000Z",
   "availableSeats": 4,
   "baseFare": "410.50",
   "bookedSeats": 0,
@@ -114,7 +114,7 @@ exports[`Trip create creates the trip and one seat per numbered seat of the bus 
   "companyId": "<company1>",
   "createdAt": "<date>",
   "currentFare": "410.50",
-  "departureTime": "2026-04-01T08:00:00.000Z",
+  "departureTime": "2026-04-01T05:00:00.000Z",
   "destinationCityId": "<cityAdama>",
   "destinationTerminalId": "<terminalAdama>",
   "driver": {
@@ -162,7 +162,7 @@ exports[`Trip create creates the trip and one seat per numbered seat of the bus 
 
 exports[`Trip create creates the trip and one seat per numbered seat of the bus layout 2`] = `
 {
-  "arrivalTime": "2026-04-01T12:00:00.000Z",
+  "arrivalTime": "2026-04-01T09:00:00.000Z",
   "availableSeats": 4,
   "baseFare": "410.50",
   "bookedSeats": 0,
@@ -170,7 +170,7 @@ exports[`Trip create creates the trip and one seat per numbered seat of the bus 
   "companyId": "<company1>",
   "createdAt": "<date>",
   "currentFare": "410.50",
-  "departureTime": "2026-04-01T08:00:00.000Z",
+  "departureTime": "2026-04-01T05:00:00.000Z",
   "destinationCityId": "<cityAdama>",
   "destinationTerminalId": "<terminalAdama>",
   "driverId": "<driver1>",

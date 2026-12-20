@@ -51,7 +51,8 @@ export class SalesBookingDto extends CreateBookingDTO {
 export class SalesTripQueryDto {
   @ApiProperty({
     required: false,
-    description: 'Departure day (YYYY-MM-DD, UTC); default: upcoming trips',
+    description:
+      'Departure day (YYYY-MM-DD, Ethiopian time); default: upcoming trips',
   })
   @IsOptional()
   @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'date must be YYYY-MM-DD' })
@@ -110,7 +111,7 @@ export class SalesCancelConfirmDto extends SalesCancelRequestDto {
   seats?: string[];
 }
 
-/** The dashboard period: days (UTC), both included; default today. */
+/** The dashboard period: Ethiopian days, both included; default today. */
 export class SalesDashboardQueryDto {
   @ApiProperty({ required: false, example: '2026-12-01' })
   @IsOptional()

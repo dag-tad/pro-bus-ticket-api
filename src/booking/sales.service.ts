@@ -13,6 +13,11 @@ import {
 import { PrismaService } from 'src/prisma/prisma.service';
 import { formatDecimal } from 'src/prisma/decimal';
 import { buildPaginatedResponse, toSkipTake } from 'src/common/pagination';
+import {
+  ethiopianDayFrom,
+  ethiopianDayOf,
+  ethiopianDayRange,
+} from 'src/common/ethiopian-time';
 import { SalesBookingDto } from 'src/dto/sales.dto';
 import { BookingService } from './booking.service';
 import { BookingCancellationService } from './booking-cancellation.service';
@@ -69,12 +74,12 @@ export class SalesService {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
     const now = new Date();
-    const departure: Prisma.DateTimeFilter = query.date
-      ? {
-          gte: new Date(`${query.date}T00:00:00.000Z`),
-          lte: new Date(`${query.date}T23:59:59.999Z`),
-        }
-      : {};
+    // F36: an Ethiopian day
+    const day = query.date ? ethiopianDayFrom(query.date) : null;
+    if (query.date && !day) {
+      throw new BadRequestException('date must be a real date.');
+    }
+    const departure: Prisma.DateTimeFilter = day ? ethiopianDayRange(day) : {};
     const where: Prisma.TripWhereInput = {
       companyId,
       status: { in: OPEN_TRIP_STATUSES },
@@ -162,21 +167,21 @@ export class SalesService {
 
   /**
    * The sales person's dashboard (SP02, user decision: the fare only): for the
-   * bookings they made in the period (by booking date, UTC days), the tickets
+   * bookings they made in the period (by booking date, Ethiopian days), the tickets
    * sold and their fare, without the service fee, by payment; tickets of
    * those bookings that were cancelled since; bookings still waiting for
    * payment.
    */
   async dashboard(actor: SalesActor, query: { from?: string; to?: string }) {
     const { userId, companyId } = this.seller(actor);
-    const today = new Date().toISOString().slice(0, 10);
+    // F36: Ethiopian days
+    const today = ethiopianDayOf(new Date());
     const from = query.from ?? query.to ?? today;
     const to = query.to ?? query.from ?? today;
-    const start = new Date(`${from}T00:00:00.000Z`);
-    const end = new Date(`${to}T23:59:59.999Z`);
-    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+    if (!ethiopianDayFrom(from) || !ethiopianDayFrom(to)) {
       throw new BadRequestException('from and to must be real dates.');
     }
+    const { gte: start, lte: end } = ethiopianDayRange(from, to);
     if (start > end) {
       throw new BadRequestException('from must not be after to.');
     }

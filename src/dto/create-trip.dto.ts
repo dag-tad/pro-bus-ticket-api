@@ -11,17 +11,13 @@ import {
   ValidatorConstraint,
   Validate,
 } from 'class-validator';
+import { parsePlatformDateTime } from 'src/common/ethiopian-time';
 
 @ValidatorConstraint({ name: 'isValidDateTime', async: false })
 export class IsValidDateTime implements ValidatorConstraintInterface {
   validate(text: string) {
-    // Check format: YYYY-MM-DDTHH:MM
-    const regex = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/;
-    if (!regex.test(text)) return false;
-    
-    const date = new Date(text);
-    
-    return !isNaN(date.getTime());
+    // F36: YYYY-MM-DDTHH:MM in Ethiopian time, or with Z / ±HH:MM
+    return parsePlatformDateTime(text) !== null;
   }
 
   defaultMessage(args: ValidationArguments) {
@@ -37,9 +33,11 @@ export class IsBefore implements ValidatorConstraintInterface {
     
     if (!value || !relatedValue) return true;
     
-    const date1 = new Date(value);
-    const date2 = new Date(relatedValue);
-    
+    const date1 = parsePlatformDateTime(value);
+    const date2 = parsePlatformDateTime(relatedValue);
+    // an unreadable date is reported by IsValidDateTime
+    if (!date1 || !date2) return true;
+
     return date1.getTime() > date2.getTime();
   }
 
@@ -56,8 +54,9 @@ export class IsAtLeast30MinutesAfter implements ValidatorConstraintInterface {
     
     if (!value || !relatedValue) return true;
     
-    const dep = new Date(relatedValue);
-    const arr = new Date(value);
+    const dep = parsePlatformDateTime(relatedValue);
+    const arr = parsePlatformDateTime(value);
+    if (!dep || !arr) return true;
     const diffMinutes = (arr.getTime() - dep.getTime()) / (1000 * 60);
     
     return diffMinutes >= 30;
@@ -126,7 +125,8 @@ export class CreateTripDTO {
   destinationTerminalId: string;
 
   @ApiProperty({
-    description: 'Departure data & time',
+    description:
+      'Departure date & time: YYYY-MM-DDTHH:MM in Ethiopian time (Africa/Addis_Ababa), or with Z or ±HH:MM',
     example: '2026-07-02T23:35',
   })
   @IsString()
@@ -135,7 +135,8 @@ export class CreateTripDTO {
   departureDateTime: string
 
   @ApiProperty({
-    description: 'Arrival date & time',
+    description:
+      'Arrival date & time: YYYY-MM-DDTHH:MM in Ethiopian time (Africa/Addis_Ababa), or with Z or ±HH:MM',
     example: '2026-07-02T23:35',
   })
   @IsString()
