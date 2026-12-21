@@ -61,6 +61,10 @@ import {
   sendAndLog,
 } from 'src/notification/outbox';
 import { CreateBroadcastDto } from 'src/dto/notification.dto';
+import { RatingService } from 'src/rating/rating.service';
+import { RatingController } from 'src/rating/rating.controller';
+import { RespondToRatingDto, SubmitRatingDto } from 'src/dto/rating.dto';
+import { ratingPageUrl, ratingPromptMessage } from 'src/rating/rating-prompts';
 import { normalizeEthiopianPhone } from 'src/common/ethiopian-phone';
 import {
   CreateSavedPassengerDto,
@@ -3315,6 +3319,9 @@ describe('F30: boarding by QR token or ticket number; crew access; trip completi
     });
 
     const done = await b.completeTrip(driver, trips.departed);
+    // F45: its rating prompts are sent after commit.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    mockedSendSMS.mockClear();
     expect(done).toMatchObject({
       tripId: trips.departed,
       status: 'completed',
@@ -5893,7 +5900,8 @@ describe('F44: SMS records, retries and broadcasts (CLAUDE.md §7.6, AD07)', () 
   });
 
   it('booking messages are written with the change that causes them; a rolled-back change has none', async () => {
-    // the earlier flows of this suite: confirmations, cancellations, trip cancellation, schedule changes
+    // the earlier flows of this suite: confirmations, cancellations, trip cancellation, schedule changes,
+    // and (F45) the rating prompts of the trip completed in F30
     const kinds = await prisma.notification.groupBy({
       by: ['kind'],
       where: { bookingId: { not: null } },
@@ -5902,6 +5910,7 @@ describe('F44: SMS records, retries and broadcasts (CLAUDE.md §7.6, AD07)', () 
     expect(kinds.map((k) => k.kind).sort()).toEqual([
       'booking',
       'cancellation',
+      'rating',
       'schedule_change',
     ]);
     expect(
@@ -6238,5 +6247,471 @@ describe('F44: SMS records, retries and broadcasts (CLAUDE.md §7.6, AD07)', () 
       roles: ['SUPER_ADMIN'],
       mode: 'AND',
     });
+  });
+});
+
+describe('F45: rating prompts on trip completion; ratings, replies and hiding (FR17, RR01–RR05, TC08)', () => {
+  const hour = 3_600_000;
+  const trip = randomUUID();
+  const companyAdmin1 = randomUUID();
+  const companyAdmin2 = randomUUID();
+  const driver = {
+    userId: ids.userDriver,
+    role: 'DRIVER',
+    realm: 'TRANSPORT_COMPANY',
+    companyId: ids.company1,
+  };
+  let boarding: BoardingService;
+  let ratings: RatingService;
+  let refs = 0;
+  const codes: Record<string, string> = {};
+
+  const failure = async (fn: () => Promise<unknown>) => {
+    const e = (await errorOf(fn)) as { status?: number; message?: string };
+    return { status: e.status, message: e.message };
+  };
+  const dto = async <T extends object>(cls: new () => T, body: object) => {
+    const value = plainToInstance(cls, body);
+    const errors = await validate(value);
+    return { value, errors: errors.map((e) => e.property) };
+  };
+  const booking = async (
+    type: 'self' | 'proxy',
+    status: string,
+    contactPhone: string,
+    seats: {
+      seat: string;
+      name: string;
+      phone: string | null;
+      boarded?: boolean;
+      cancelled?: boolean;
+    }[],
+  ) => {
+    const id = randomUUID();
+    const ref = `BT-F45${String(++refs).padStart(5, '0')}`;
+    await prisma.$executeRaw`
+      INSERT INTO bookings (id, "tripId", status, "bookingType", fare, "platformFee",
+                            "totalAmount", "bookingReference", "contactPhone", "contactName")
+      VALUES (${id}::uuid, ${trip}::uuid, ${status}::bookings_status_enum,
+              ${type}::bookings_bookingtype_enum, 500, 0, 500, ${ref}, ${contactPhone}, 'F45 Contact')`;
+    for (const s of seats) {
+      const seatId = randomUUID();
+      const passengerId = randomUUID();
+      await prisma.$executeRaw`
+        INSERT INTO trip_seats (id, "tripId", "seatNumber", status, "bookingId")
+        VALUES (${seatId}::uuid, ${trip}::uuid, ${s.seat},
+                ${s.cancelled || status === 'cancelled' ? 'AVAILABLE' : 'BOOKED'}::trip_seats_status_enum,
+                ${s.cancelled || status === 'cancelled' ? null : id}::uuid)`;
+      await prisma.$executeRaw`
+        INSERT INTO passengers (id, "fullName", "phoneNumber") VALUES (${passengerId}::uuid, ${s.name}, ${s.phone})`;
+      await prisma.$executeRaw`
+        INSERT INTO booking_passengers ("bookingId", "passengerId", "tripSeatId", "tripId",
+                                        "seatNumber", "totalAmount", "isBoarded", "boardedAt",
+                                        "cancelledAt")
+        VALUES (${id}::uuid, ${passengerId}::uuid, ${seatId}::uuid, ${trip}::uuid, ${s.seat}, 500,
+                ${s.boarded ?? false}, ${s.boarded ? new Date() : null},
+                ${s.cancelled ? new Date() : null})`;
+    }
+    return id;
+  };
+  const bookings: Record<string, string> = {};
+
+  beforeAll(async () => {
+    boarding = new BoardingService(prisma, redis as unknown as Redis);
+    ratings = new RatingService(prisma);
+    const dep = new Date(Date.now() - hour);
+    await prisma.$executeRaw`
+      INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
+                         "originTerminalId", "destinationCityId", "destinationTerminalId",
+                         "estimatedDuration", "baseFare", "currentFare", "totalSeats",
+                         "availableSeats", "bookedSeats", status, "departureTime", "arrivalTime",
+                         "createdAt", "updatedAt")
+      VALUES (${trip}::uuid, ${ids.company1}::uuid, ${ids.route1}::uuid, ${ids.bus1}::uuid,
+              ${ids.driver1}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
+              ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid, 360, 500, 500, 10, 3, 7,
+              'scheduled', ${dep}, ${new Date(dep.getTime() + 6 * hour)}, ${day(5)}, ${day(5)})`;
+    await prisma.user.createMany({
+      data: [
+        [companyAdmin1, '0978004591', ids.company1],
+        [companyAdmin2, '0978004592', ids.company2],
+      ].map(([id, phone, companyId]) => ({
+        id,
+        firstName: 'F45',
+        lastName: 'Admin',
+        phone,
+        role: 'COMPANY_ADMIN' as const,
+        realm: 'TRANSPORT_COMPANY' as const,
+        companyId,
+      })),
+    });
+    // self: the passenger's own phone
+    bookings.own = await booking('self', 'confirmed', '0978004501', [
+      {
+        seat: '1',
+        name: 'Rahel Self Traveller',
+        phone: '0978004511',
+        boarded: true,
+      },
+    ]);
+    // self without a passenger phone: the contact travelled
+    bookings.contact = await booking('self', 'confirmed', '0978004502', [
+      { seat: '2', name: 'Kebede Contact', phone: null, boarded: true },
+    ]);
+    // proxy: the proxy booker (contact) is never asked
+    bookings.proxy = await booking('proxy', 'confirmed', '0978004503', [
+      {
+        seat: '3',
+        name: 'Paul Proxied',
+        phone: '+251978004513',
+        boarded: true,
+      },
+      { seat: '4', name: 'No Phone', phone: null, boarded: true },
+      { seat: '5', name: 'Same Phone', phone: '0978004513', boarded: true }, // BR09
+      { seat: '6', name: 'Not Boarded', phone: '0978004516' },
+      {
+        seat: '7',
+        name: 'Cancelled',
+        phone: '0978004517',
+        boarded: true,
+        cancelled: true,
+      },
+    ]);
+    await booking('proxy', 'cancelled', '0978004504', [
+      { seat: '8', name: 'Gone', phone: '0978004518' },
+    ]);
+  });
+
+  afterAll(() => {
+    delete process.env.RATING_URL;
+  });
+
+  it('completing the trip asks each boarded passenger once, by SMS; a proxy booker is never asked', async () => {
+    delete process.env.RATING_URL;
+    mockedSendSMS.mockClear();
+    const done = await boarding.completeTrip(driver, trip);
+    expect(done).toMatchObject({ boarded: 5, notBoarded: 1, ratingPrompts: 3 });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    const requests = await prisma.ratingRequest.findMany({
+      where: { tripId: trip },
+      orderBy: { phone: 'asc' },
+    });
+    expect(
+      requests.map((r) => [r.phone, r.passengerName, r.bookingId, r.companyId]),
+    ).toEqual([
+      ['0978004502', 'Kebede Contact', bookings.contact, ids.company1],
+      ['0978004511', 'Rahel Self Traveller', bookings.own, ids.company1],
+      ['0978004513', 'Paul Proxied', bookings.proxy, ids.company1],
+    ]);
+    for (const r of requests) {
+      expect(r.code).toMatch(/^[2-9A-HJKMNP-Z]{8}$/);
+      const ttl = r.expiresAt.getTime() - Date.now();
+      expect(ttl).toBeGreaterThan(7 * 24 * hour - 60_000);
+      expect(ttl).toBeLessThanOrEqual(7 * 24 * hour);
+      codes[r.phone] = r.code;
+    }
+
+    const sms = await prisma.notification.findMany({
+      where: { tripId: trip, kind: 'rating' },
+      orderBy: { phone: 'asc' },
+    });
+    expect(sms.map((n) => [n.phone, n.status, n.bookingId])).toEqual([
+      ['0978004502', 'sent', bookings.contact],
+      ['0978004511', 'sent', bookings.own],
+      ['0978004513', 'sent', bookings.proxy],
+    ]);
+    expect(sms[1].message).toBe(
+      `Thank you for travelling with Selam Bus, Addis Ababa -> Adama. Rate your trip from 1 to 5 with code ${codes['0978004511']} (valid 7 days).`,
+    );
+    expect(mockedSendSMS.mock.calls.map((c) => c[0]).sort()).toEqual([
+      '0978004502',
+      '0978004511',
+      '0978004513',
+    ]);
+    expect(mockedSendSMS.mock.calls.map((c) => c[0])).not.toContain(
+      '0978004503',
+    );
+  });
+
+  it('with RATING_URL the SMS links to the rating page; a bad value is ignored', () => {
+    const trip = { company: 'Selam Bus', origin: 'A', destination: 'B' };
+    process.env.RATING_URL = 'https://web.test/rate?src=sms';
+    expect(ratingPromptMessage(trip, 'ABCD2345', ratingPageUrl())).toBe(
+      'Thank you for travelling with Selam Bus, A -> B. Rate your trip from 1 to 5: https://web.test/rate?src=sms&code=ABCD2345',
+    );
+    process.env.RATING_URL = 'ftp://web.test/rate';
+    expect(ratingPageUrl()).toBeNull();
+    process.env.RATING_URL = 'not a url';
+    expect(ratingPageUrl()).toBeNull();
+    delete process.env.RATING_URL;
+  });
+
+  it('the code shows its trip; a passenger rates once (1 to 5), within 7 days', async () => {
+    const code = codes['0978004511'];
+    expect(await ratings.getRequest(` ${code.toLowerCase()} `)).toMatchObject({
+      code,
+      passengerName: 'Rahel',
+      company: 'Selam Bus',
+      origin: 'Addis Ababa',
+      destination: 'Adama',
+      expired: false,
+      rated: false,
+    });
+    for (const bad of [{ rating: 0 }, { rating: 6 }, { rating: 4.5 }, {}]) {
+      expect((await dto(SubmitRatingDto, bad)).errors).toEqual(['rating']);
+    }
+    expect(
+      (await dto(SubmitRatingDto, { rating: 5, comment: 'x'.repeat(501) }))
+        .errors,
+    ).toEqual(['comment']);
+    const body = await dto(SubmitRatingDto, {
+      rating: '5',
+      comment: '  Clean bus, on time.  ',
+    });
+    expect(body.errors).toEqual([]);
+
+    const review = await ratings.submit(code, body.value);
+    expect(review).toMatchObject({
+      rating: 5,
+      comment: 'Clean bus, on time.',
+      passengerName: 'Rahel',
+      verified: true,
+      response: null,
+    });
+    expect(review).not.toHaveProperty('passengerPhone');
+    const stored = await prisma.companyRating.findUniqueOrThrow({
+      where: { id: review.id },
+    });
+    expect(stored).toMatchObject({
+      companyId: ids.company1,
+      bookingId: bookings.own,
+      passengerPhone: '0978004511',
+      passengerName: 'Rahel Self Traveller',
+    });
+    expect((await ratings.getRequest(code)).rated).toBe(true);
+
+    expect(await failure(() => ratings.submit(code, body.value))).toEqual({
+      status: 409,
+      message: 'This trip has already been rated with this code.',
+    });
+    expect(await failure(() => ratings.submit('NOPE2345', body.value))).toEqual(
+      { status: 404, message: 'Rating code not found.' },
+    );
+    expect(await failure(() => ratings.getRequest('no-such/code'))).toEqual({
+      status: 404,
+      message: 'Rating code not found.',
+    });
+
+    const late = codes['0978004502'];
+    await prisma.ratingRequest.update({
+      where: { code: late },
+      data: { expiresAt: new Date(Date.now() - 1000) },
+    });
+    expect((await ratings.getRequest(late)).expired).toBe(true);
+    expect(
+      await failure(() =>
+        ratings.submit(late, { rating: 3 } as SubmitRatingDto),
+      ),
+    ).toEqual({ status: 410, message: 'This rating code has expired.' });
+  });
+
+  it('two submissions of one code at once: one rating, the other is refused', async () => {
+    const code = codes['0978004513'];
+    const results = await Promise.allSettled([
+      ratings.submit(code, { rating: 2 } as SubmitRatingDto),
+      ratings.submit(code, { rating: 2 } as SubmitRatingDto),
+    ]);
+    expect(results.map((r) => r.status).sort()).toEqual([
+      'fulfilled',
+      'rejected',
+    ]);
+    const rejected = results.find((r) => r.status === 'rejected')!;
+    expect((rejected.reason as { status?: number }).status).toBe(409);
+    expect(
+      await prisma.companyRating.count({
+        where: { passengerPhone: '0978004513' },
+      }),
+    ).toBe(1);
+  });
+
+  it('reviews are public with the average; the company replies to its own only', async () => {
+    const page = await ratings.listPublic(ids.company1, { page: 1, limit: 10 });
+    expect(page.company).toEqual({ id: ids.company1, name: 'Selam Bus' });
+    expect(page.summary).toEqual({
+      average: 3.5,
+      count: 2,
+      stars: { '1': 0, '2': 1, '3': 0, '4': 0, '5': 1 },
+    });
+    expect(page.data.map((r) => [r.rating, r.passengerName])).toEqual(
+      expect.arrayContaining([
+        [5, 'Rahel'],
+        [2, 'Paul'],
+      ]) as unknown as [number, string][],
+    );
+    expect(JSON.stringify(page)).not.toContain('0978004511');
+    expect(
+      (
+        await ratings.listPublic(ids.company1, {
+          page: 1,
+          limit: 10,
+          rating: 5,
+        })
+      ).data.length,
+    ).toBe(1);
+    expect(
+      await failure(() =>
+        ratings.listPublic(randomUUID(), { page: 1, limit: 10 }),
+      ),
+    ).toEqual({ status: 404, message: 'Transport company not found.' });
+
+    const five = page.data.find((r) => r.rating === 5)!;
+    const reply = await dto(RespondToRatingDto, {
+      response: '  Thank you, Rahel!  ',
+    });
+    expect(reply.errors).toEqual([]);
+    expect((await dto(RespondToRatingDto, { response: '   ' })).errors).toEqual(
+      ['response'],
+    );
+    expect(
+      await failure(() =>
+        ratings.respond(ids.company2, companyAdmin2, five.id, reply.value),
+      ),
+    ).toEqual({ status: 404, message: 'Review not found.' });
+    const answered = await ratings.respond(
+      ids.company1,
+      companyAdmin1,
+      five.id,
+      reply.value,
+    );
+    expect(answered).toMatchObject({
+      response: 'Thank you, Rahel!',
+      passengerName: 'Rahel Self Traveller',
+      trip: { id: trip, origin: 'Addis Ababa', destination: 'Adama' },
+      hidden: false,
+    });
+    expect(answered.respondedAt).toBeInstanceOf(Date);
+    expect(
+      (await prisma.companyRating.findUniqueOrThrow({ where: { id: five.id } }))
+        .respondedById,
+    ).toBe(companyAdmin1);
+    const mine = await ratings.listForCompany(ids.company1, {
+      page: 1,
+      limit: 10,
+      search: 'clean',
+    });
+    expect(mine.data.map((r) => r.id)).toEqual([five.id]);
+    expect(
+      (await ratings.listForCompany(ids.company2, { page: 1, limit: 10 })).data,
+    ).toEqual([]);
+  });
+
+  it('the super admin hides an abusive review: not shown, not counted; unhide restores it', async () => {
+    const two = await prisma.companyRating.findFirstOrThrow({
+      where: { companyId: ids.company1, rating: 2 },
+    });
+    const hidden = await ratings.hide(ids.admin, two.id, {
+      reason: 'Abusive language',
+    });
+    expect(hidden).toMatchObject({
+      hidden: true,
+      hiddenReason: 'Abusive language',
+      passengerPhone: '0978004513',
+      company: { id: ids.company1, name: 'Selam Bus' },
+    });
+    const pub = await ratings.listPublic(ids.company1, { page: 1, limit: 10 });
+    expect(pub.data.map((r) => r.id)).not.toContain(two.id);
+    expect(pub.summary).toMatchObject({ average: 5, count: 1 });
+    const own = await ratings.listForCompany(ids.company1, {
+      page: 1,
+      limit: 10,
+      hidden: true,
+    });
+    expect(own.data.map((r) => [r.id, r.hidden, r.hiddenReason])).toEqual([
+      [two.id, true, 'Abusive language'],
+    ]);
+    expect(
+      (
+        await ratings.listAll({
+          page: 1,
+          limit: 10,
+          companyId: ids.company1,
+          hidden: false,
+        })
+      ).data.map((r) => r.rating),
+    ).toEqual([5]);
+    expect(
+      await failure(() =>
+        ratings.listAll({ page: 1, limit: 10, companyId: 'nope' }),
+      ),
+    ).toEqual({ status: 400, message: 'companyId must be a UUID.' });
+    expect(
+      await failure(() =>
+        ratings.hide(ids.admin, randomUUID(), { reason: 'x' }),
+      ),
+    ).toEqual({ status: 404, message: 'Review not found.' });
+
+    expect(await ratings.unhide(two.id)).toMatchObject({
+      hidden: false,
+      hiddenReason: null,
+    });
+    expect(
+      (await ratings.listPublic(ids.company1, { page: 1, limit: 10 })).summary,
+    ).toMatchObject({ average: 3.5, count: 2 });
+  });
+
+  it('the database keeps ratings within 1–5 and replies and hiding complete', async () => {
+    const insert = (rating: number) =>
+      prisma.$executeRaw`
+        INSERT INTO company_ratings (rating, "passengerPhone", "companyId")
+        VALUES (${rating}, '0978004599', ${ids.company1}::uuid)`;
+    for (const rating of [0, 6]) {
+      expect(JSON.stringify(await errorOf(() => insert(rating)))).toContain(
+        'CHK_company_ratings_rating',
+      );
+    }
+    const any = await prisma.companyRating.findFirstOrThrow({
+      where: { companyId: ids.company1, response: { not: null } },
+    });
+    expect(
+      JSON.stringify(
+        await errorOf(
+          () =>
+            prisma.$executeRaw`UPDATE company_ratings SET "respondedAt" = NULL WHERE id = ${any.id}::uuid AND response IS NOT NULL`,
+        ),
+      ),
+    ).toContain('CHK_company_ratings_response');
+    expect(
+      JSON.stringify(
+        await errorOf(
+          () =>
+            prisma.$executeRaw`UPDATE company_ratings SET "hiddenAt" = now() WHERE id = ${any.id}::uuid`,
+        ),
+      ),
+    ).toContain('CHK_company_ratings_hidden');
+  });
+
+  it('reviews by code and per company are public; replies are for company admins, hiding for the super admin', () => {
+    const access = (method: keyof RatingController) =>
+      new Reflector().get<unknown>(
+        ACCESS_KEY,
+        RatingController.prototype[method] as () => unknown,
+      );
+    for (const open of ['getRequest', 'submit', 'listPublic'] as const) {
+      expect(access(open)).toBeUndefined();
+    }
+    for (const company of ['listForCompany', 'respond'] as const) {
+      expect(access(company)).toEqual({
+        realms: ['TRANSPORT_COMPANY'],
+        roles: ['COMPANY_ADMIN'],
+        mode: 'AND',
+      });
+    }
+    for (const admin of ['listAll', 'hide', 'unhide'] as const) {
+      expect(access(admin)).toEqual({
+        realms: ['SYSTEM'],
+        roles: ['SUPER_ADMIN'],
+        mode: 'AND',
+      });
+    }
   });
 });

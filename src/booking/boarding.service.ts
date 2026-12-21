@@ -5,6 +5,7 @@ import {
   HttpStatus,
   Inject,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import Redis from 'ioredis';
@@ -18,6 +19,8 @@ import { REDIS_CLIENT } from 'src/redis/redis.provider';
 import { REALM } from 'src/enums/realm.enum';
 import { ROLE } from 'src/enums/role.enum';
 import { buildPaginatedResponse, toSkipTake } from 'src/common/pagination';
+import { OutboxItem, deliverQueued } from 'src/notification/outbox';
+import { createRatingPrompts } from 'src/rating/rating-prompts';
 
 /** A credential stops working two hours after the scheduled departure (BV). */
 export const CREDENTIAL_VALID_AFTER_DEPARTURE_MS = 2 * 3_600_000;
@@ -115,6 +118,8 @@ function tripSummary(trip: CrewTrip) {
  */
 @Injectable()
 export class BoardingService {
+  private readonly logger = new Logger(BoardingService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     @Inject(REDIS_CLIENT) private readonly redis: Redis,
@@ -265,7 +270,7 @@ export class BoardingService {
   /**
    * Marks the trip completed, after its departure (user decision): its
    * confirmed bookings become completed and unused credentials stop working.
-   * Rating prompts are left to F45.
+   * Each boarded passenger gets one rating prompt by SMS (F45).
    */
   async completeTrip(actor: CrewActor, tripId: string) {
     const trip = await this.findCrewTrip(actor, tripId);
@@ -280,7 +285,8 @@ export class BoardingService {
       throw new ConflictException('The trip has not departed yet.');
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    let outbox: OutboxItem[] = [];
+    const result = await this.prisma.$transaction(async (tx) => {
       // Bookings first, then the trip: the same order as boarding and
       // cancellation (booking, then trip), so they cannot deadlock.
       const bookings = await tx.booking.updateMany({
@@ -308,6 +314,8 @@ export class BoardingService {
         tx.bookingPassenger.count({ where: { ...seats, isBoarded: true } }),
         tx.bookingPassenger.count({ where: { ...seats, isBoarded: false } }),
       ]);
+      // F45: a rating prompt to each boarded passenger, sent after commit.
+      outbox = await createRatingPrompts(tx, trip, now);
       return {
         tripId,
         status: DbTripStatus.completed,
@@ -315,8 +323,18 @@ export class BoardingService {
         bookingsCompleted: bookings.count,
         boarded,
         notBoarded,
+        ratingPrompts: outbox.length,
       };
     }, TX_OPTIONS);
+
+    void deliverQueued(this.prisma, outbox).then((sent) => {
+      if (sent < outbox.length) {
+        this.logger.error(
+          `Rating prompt SMS failed for trip ${tripId}; it will be retried`,
+        );
+      }
+    });
+    return result;
   }
 
   /**

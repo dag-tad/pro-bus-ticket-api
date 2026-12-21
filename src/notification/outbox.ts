@@ -42,7 +42,8 @@ export type QueuedKind =
   | typeof NotificationKind.booking
   | typeof NotificationKind.cancellation
   | typeof NotificationKind.schedule_change
-  | typeof NotificationKind.broadcast;
+  | typeof NotificationKind.broadcast
+  | typeof NotificationKind.rating;
 
 export interface QueuedSms {
   kind: QueuedKind;

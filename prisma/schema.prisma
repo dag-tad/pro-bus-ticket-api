@@ -268,6 +268,8 @@ model CompanyPayout {
   @@map("company_payouts")
 }
 
+/// F45 (FR17, RR01–RR05, TC08): a passenger's 1–5 rating of a completed trip, through a
+/// rating request; the company may reply and the super admin may hide it.
 model CompanyRating {
   id             String           @id(map: "PK_a10de09a8e4bb68ae92eb40876b") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
   rating         Int
@@ -281,8 +283,16 @@ model CompanyRating {
   companyId      String           @db.Uuid
   bookingId      String?          @db.Uuid
   respondedAt    DateTime?        @db.Timestamptz(6)
+  /// F45: the company admin who wrote the reply.
+  respondedById  String?          @db.Uuid
+  /// F45: hidden by the super admin (abusive): not shown and not counted.
+  hiddenAt       DateTime?        @db.Timestamptz(6)
+  hiddenById     String?          @db.Uuid
+  hiddenReason   String?          @db.VarChar(200)
   createdAt      DateTime         @default(now()) @db.Timestamptz(6)
   company        TransportCompany @relation(fields: [companyId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_08f1627c7e090ded99b38e33c57")
+  respondedBy    User?            @relation("RatingRespondedBy", fields: [respondedById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_company_ratings_respondedById")
+  hiddenBy       User?            @relation("RatingHiddenBy", fields: [hiddenById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_company_ratings_hiddenById")
   booking        Booking?         @relation(fields: [bookingId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_74665487a698fa8ea13c7766a78")
   ratingRequest  RatingRequest?
 
@@ -445,6 +455,8 @@ model PlatformSetting {
 }
 
 /// Table created outside TypeORM (no entity, not used by the code). Kept as is.
+/// F45: one per completed trip and phone (BR09), for boarded passengers; its code (valid 7 days)
+/// is sent by SMS and used once to rate.
 model RatingRequest {
   id            String           @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
   code          String           @unique @db.VarChar(16)
@@ -725,6 +737,8 @@ model User {
   platformSettings    PlatformSetting[]
   refundRequests      Refund[]
   savedPassengers     SavedPassenger[]   @relation("SavedPassengerOwner")
+  respondedRatings    CompanyRating[]    @relation("RatingRespondedBy")
+  hiddenRatings       CompanyRating[]    @relation("RatingHiddenBy")
   broadcasts          Broadcast[]        @relation("BroadcastCreatedBy")
   updatedRoutes       Route[]            @relation("RouteUpdatedBy")
   createdRoutes       Route[]            @relation("RouteCreatedBy")
@@ -1027,6 +1041,7 @@ model Broadcast {
 
 enum NotificationKind {
   booking
+  rating
   cancellation
   schedule_change
   broadcast

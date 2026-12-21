@@ -31,6 +31,7 @@ import { CancellationPolicyModule } from './cancellation-policy/cancellation-pol
 import { PrismaModule } from './prisma/prisma.module';
 import { PlatformFeeModule } from './platform-fee/platform-fee.module';
 import { NotificationModule } from './notification/notification.module';
+import { RatingModule } from './rating/rating.module';
 import { PrismaExceptionFilter } from './common/prisma-exception.filter';
 
 @Module({
@@ -58,6 +59,7 @@ import { PrismaExceptionFilter } from './common/prisma-exception.filter';
     PlatformFeeModule,
     // SMS records, retries and broadcasts (F44).
     NotificationModule,
+    RatingModule,
   ],
   controllers: [AppController],
   providers: [
