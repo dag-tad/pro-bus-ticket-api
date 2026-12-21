@@ -57,6 +57,10 @@ import {
   drawBookingReference,
 } from './booking-reference';
 import { BookingLookupLimiter } from './lookup-limiter';
+import {
+  assertNoPassengerOverlap,
+  passengerIdentities,
+} from './passenger-overlap';
 
 /** How long to wait for StarPay to create an order before giving up. */
 const STARPAY_TIMEOUT_MS = 15_000;
@@ -734,6 +738,7 @@ export class BookingService {
             id: true,
             status: true,
             departureTime: true,
+            arrivalTime: true,
             company: { select: { status: true } },
           },
         });
@@ -747,6 +752,15 @@ export class BookingService {
           departureTime: currentTrip.departureTime,
           companyStatus: currentTrip.company.status,
         });
+
+        // F41 (BR05, BR11): no passenger on two trips at overlapping times.
+        // Before the seat locks: it takes per-passenger advisory locks.
+        await assertNoPassengerOverlap(
+          tx,
+          currentTrip,
+          passengerIdentities(data.passengers),
+          now,
+        );
 
         const requestedPassengers = [...data.passengers].sort((a, b) =>
           a.seatNumber.localeCompare(b.seatNumber),

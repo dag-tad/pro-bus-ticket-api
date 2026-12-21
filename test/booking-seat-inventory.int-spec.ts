@@ -196,7 +196,9 @@ async function book(tripId: string, seatNumbers: string[]): Promise<string> {
     contactPersonPhone: '0900000000',
     passengers: seatNumbers.map((seatNumber) => ({
       fullName: `Passenger ${seatNumber}`,
-      phone: '0900000000',
+      // No own phone (the contact phone is used): these tests book the same
+      // people on overlapping trips, which F41 refuses for an identified
+      // passenger.
       seatNumber,
       idNumber: '',
     })),

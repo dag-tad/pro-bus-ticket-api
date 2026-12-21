@@ -1974,11 +1974,12 @@ describe('F28: guests book for themselves; signed-in passengers book for themsel
       dto([{ fullName: 'Hana Bekele', phone: '0977000001', seatNumber: '3' }]),
       hanaActor,
     );
-    // themselves and someone else → proxy
+    // themselves and someone else → proxy (F41: Hana is already on this trip,
+    // so her phone is left out here; it would identify her twice)
     order('ORD-F28-3');
     const withFriend = await s.createBooking(
       dto([
-        { fullName: 'Hana Bekele', phone: '0977000001', seatNumber: '4' },
+        { fullName: 'Hana Bekele', seatNumber: '4' },
         { fullName: 'Friend', seatNumber: '5' },
       ]),
       hanaActor,
@@ -3049,7 +3050,7 @@ describe('F30: boarding by QR token or ticket number; crew access; trip completi
       data: { departureTime: new Date(Date.now() + hour) },
     });
     const booking = await paidBooking(trips.departed, [
-      { fullName: 'Rita Crew', phone: '0978000301', seatNumber: '1' },
+      { fullName: 'Rita Crew', phone: '0978000302', seatNumber: '1' },
       { fullName: 'Guest Two', seatNumber: '2' },
       { fullName: 'Guest Three', seatNumber: '3' },
     ]);
@@ -3177,7 +3178,7 @@ describe('F30: boarding by QR token or ticket number; crew access; trip completi
       data: { departureTime: new Date(Date.now() + hour) },
     });
     const booking = await paidBooking(trips.departed, [
-      { fullName: 'Rita Crew', phone: '0978000301', seatNumber: '4' },
+      { fullName: 'Rita Crew', phone: '0978000303', seatNumber: '4' },
     ]);
     const [p] = booking.passengers;
     const results = await Promise.allSettled([
@@ -3245,7 +3246,7 @@ describe('F30: boarding by QR token or ticket number; crew access; trip completi
       data: { departureTime: new Date(Date.now() + hour) },
     });
     const booking = await paidBooking(trips.old, [
-      { fullName: 'Rita Crew', phone: '0978000301', seatNumber: '1' },
+      { fullName: 'Rita Crew', phone: '0978000304', seatNumber: '1' },
     ]);
     await prisma.trip.update({
       where: { id: trips.old },
@@ -4700,5 +4701,285 @@ describe('F40: trips are edited, cancelled by their company, or deleted if never
     expect(
       await prisma.tripSeat.count({ where: { tripId: trips.never } }),
     ).toBe(0);
+  });
+});
+
+describe('F41: a passenger is never on two trips at overlapping times (BR05, BR11)', () => {
+  const hour = 3_600_000;
+  const trips = {
+    a: randomUUID(), // +48 h to +54 h
+    b: randomUUID(), // +50 h to +56 h: overlaps a
+    c: randomUUID(), // +54 h to +60 h: right after a
+    d: randomUUID(), // +72 h to +78 h: apart
+  };
+  const proxy1 = randomUUID();
+  const proxy2 = randomUUID();
+  const seller = randomUUID();
+  let orders = 0;
+
+  const failure = async (fn: () => Promise<unknown>) => {
+    const e = (await errorOf(fn)) as { status?: number; message?: string };
+    return { status: e.status, message: e.message };
+  };
+  type P = { fullName: string; phone?: string; idNumber?: string };
+  // seats 1-15 handed out per trip; 16 is kept for the race test
+  const nextSeat = new Map<string, number>();
+  const seatOn = (tripId: string) => {
+    const n = (nextSeat.get(tripId) ?? 0) + 1;
+    nextSeat.set(tripId, n);
+    return String(n);
+  };
+  /** A booking with fresh seats; `as` signs in, else a guest with `contact`. */
+  const book = (
+    tripId: string,
+    passengers: P[],
+    options: { as?: string; contact?: string; sale?: boolean } = {},
+  ) => {
+    mockedPost.mockImplementationOnce(() =>
+      Promise.resolve({ data: { data: { order_id: `ORD-F41-${++orders}` } } }),
+    );
+    const data = {
+      tripId,
+      contactPersonName: 'F41 Contact',
+      contactPersonPhone: options.contact ?? '0978000801',
+      passengers: passengers.map((p) => ({
+        idNumber: '',
+        ...p,
+        seatNumber: seatOn(tripId),
+      })),
+    } as CreateBookingDTO;
+    if (options.sale) {
+      return s.createBooking(data, null, {
+        salesUserId: seller,
+        companyId: ids.company1,
+        payment: 'cash',
+      });
+    }
+    return s.createBooking(
+      data,
+      options.as ? { userId: options.as, realm: 'PASSANGER' } : null,
+    );
+  };
+  const refused = (name: string) => ({
+    status: 409,
+    message: `${name} already has a booked trip at an overlapping time (the same phone or ID).`,
+  });
+
+  beforeAll(async () => {
+    await prisma.user.createMany({
+      data: [
+        [proxy1, '0978000811', 'PASSANGER', 'PASSANGER', null],
+        [proxy2, '0978000812', 'PASSANGER', 'PASSANGER', null],
+        [seller, '0978000813', 'SALES', 'TRANSPORT_COMPANY', ids.company1],
+      ].map(([id, phone, role, realm, companyId]) => ({
+        id: id!,
+        firstName: 'F41',
+        lastName: 'User',
+        phone: phone!,
+        role: role as never,
+        realm: realm as never,
+        companyId,
+      })),
+    });
+    const now = Date.now();
+    for (const [id, offset] of [
+      [trips.a, 48],
+      [trips.b, 50],
+      [trips.c, 54],
+      [trips.d, 72],
+    ] as const) {
+      const dep = new Date(
+        Math.floor((now + 48 * hour) / 60_000) * 60_000 + (offset - 48) * hour,
+      );
+      const arr = new Date(dep.getTime() + 6 * hour);
+      await prisma.$executeRaw`
+        INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
+                           "originTerminalId", "destinationCityId", "destinationTerminalId",
+                           "estimatedDuration", "baseFare", "currentFare", "totalSeats",
+                           "availableSeats", "bookedSeats", status, "departureTime", "arrivalTime",
+                           "createdAt", "updatedAt")
+        VALUES (${id}::uuid, ${ids.company1}::uuid, ${ids.route1}::uuid, ${ids.bus1}::uuid,
+                ${ids.driver1}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
+                ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid, 360, 500, 500, 16, 16, 0,
+                'scheduled', ${dep}, ${arr}, ${day(5)}, ${day(5)})`;
+      for (let n = 1; n <= 16; n++) {
+        const seatNumber = String(n);
+        await prisma.$executeRaw`
+          INSERT INTO trip_seats ("tripId", "seatNumber", "createdAt", "updatedAt")
+          VALUES (${id}::uuid, ${seatNumber}, ${day(5)}, ${day(5)})`;
+      }
+    }
+  });
+
+  it('the same own phone, in any spelling, cannot be on overlapping trips; back-to-back is fine', async () => {
+    const abebe = { fullName: 'Abebe Kebede', phone: '0978000821' };
+    await book(trips.a, [abebe], { contact: '0978000821' });
+    expect(
+      await failure(() => book(trips.b, [abebe], { contact: '0978000821' })),
+    ).toEqual(refused('Abebe Kebede'));
+    expect(
+      await failure(() =>
+        book(trips.b, [{ ...abebe, phone: '+251978000821' }], {
+          contact: '+251978000821',
+        }),
+      ),
+    ).toEqual(refused('Abebe Kebede'));
+    // the same person, twice on the same trip
+    expect(
+      await failure(() => book(trips.a, [abebe], { contact: '0978000821' })),
+    ).toEqual(refused('Abebe Kebede'));
+    // arrives as the next trip leaves; another day
+    await book(trips.c, [abebe], { contact: '0978000821' });
+    await book(trips.d, [abebe], { contact: '0978000821' });
+  });
+
+  it('a national ID identifies the passenger too, whatever its case or spaces', async () => {
+    await book(
+      trips.a,
+      [{ fullName: 'Child With Id', idNumber: 'ET-41-001' }],
+      {
+        contact: '0978000831',
+      },
+    );
+    expect(
+      await failure(() =>
+        book(trips.b, [{ fullName: 'Same Child', idNumber: ' et-41-001 ' }], {
+          contact: '0978000832',
+        }),
+      ),
+    ).toEqual(refused('Same Child'));
+    expect(
+      await failure(() =>
+        book(
+          trips.d,
+          [
+            { fullName: 'Twin One', idNumber: 'ET-41-002' },
+            { fullName: 'Twin Two', idNumber: 'et-41-002' },
+          ],
+          { contact: '0978000833' },
+        ),
+      ),
+    ).toEqual({
+      status: 400,
+      message:
+        'Twin Two appears more than once in this booking (the same national ID).',
+    });
+  });
+
+  it("a phone shared by a booking's passengers is a contact number, not an identity", async () => {
+    const family = '0978000841';
+    await book(
+      trips.a,
+      [
+        { fullName: 'Mother', phone: family },
+        { fullName: 'Child One', phone: family },
+        { fullName: 'Child Two', phone: family },
+      ],
+      { contact: family },
+    );
+    // the mother alone on an overlapping trip: her phone identified nobody there
+    await book(trips.b, [{ fullName: 'Mother', phone: family }], {
+      contact: family,
+    });
+    // now it identifies her: not again on an overlapping trip
+    expect(
+      await failure(() =>
+        book(trips.a, [{ fullName: 'Mother', phone: family }], {
+          contact: family,
+        }),
+      ),
+    ).toEqual(refused('Mother'));
+    // passengers without phone or ID are not checked
+    await book(trips.b, [{ fullName: 'Child One' }], { contact: family });
+  });
+
+  it('a live hold counts; an expired hold or a cancelled seat does not', async () => {
+    const hold = { fullName: 'Hold Person', phone: '0978000851' };
+    const held = await book(trips.a, [hold], { contact: '0978000851' });
+    expect(
+      await failure(() => book(trips.b, [hold], { contact: '0978000851' })),
+    ).toEqual(refused('Hold Person'));
+    await prisma.booking.update({
+      where: { id: held.booking.id },
+      data: { expiresAt: new Date(Date.now() - 1000) },
+    });
+    const second = await book(trips.b, [hold], { contact: '0978000851' });
+    expect(
+      await failure(() => book(trips.c, [hold], { contact: '0978000851' })),
+    ).toEqual(refused('Hold Person'));
+    await prisma.bookingPassenger.updateMany({
+      where: { bookingId: second.booking.id },
+      data: { cancelledAt: new Date() },
+    });
+    await book(trips.c, [hold], { contact: '0978000851' });
+  });
+
+  it('BR11 and BR05: the same proxy booker, another proxy booker, or a sales counter', async () => {
+    const lulit = { fullName: 'Lulit Proxy', phone: '0978000861' };
+    await book(trips.a, [lulit], { as: proxy1 });
+    expect(await failure(() => book(trips.b, [lulit], { as: proxy1 }))).toEqual(
+      refused('Lulit Proxy'),
+    );
+    expect(
+      await failure(() =>
+        book(trips.b, [{ fullName: 'Friend', phone: '0978000862' }, lulit], {
+          as: proxy2,
+        }),
+      ),
+    ).toEqual(refused('Lulit Proxy'));
+    expect(
+      await failure(() =>
+        book(trips.b, [lulit], { contact: '0978000863', sale: true }),
+      ),
+    ).toEqual(refused('Lulit Proxy'));
+    // nothing was held for the refused bookings
+    expect(
+      await prisma.booking.count({
+        where: {
+          tripId: trips.b,
+          passengers: {
+            some: { passenger: { phoneNumber: '0978000861' } },
+          },
+        },
+      }),
+    ).toBe(0);
+  });
+
+  it('two checkouts for the same person on overlapping trips at once: exactly one wins', async () => {
+    const racer = { fullName: 'Race Person', phone: '0978000871' };
+    mockedPost.mockImplementation(() =>
+      Promise.resolve({ data: { data: { order_id: `ORD-F41-R${++orders}` } } }),
+    );
+    try {
+      const results = await Promise.allSettled([
+        s.createBooking({
+          tripId: trips.a,
+          contactPersonName: 'Race',
+          contactPersonPhone: racer.phone,
+          passengers: [{ ...racer, seatNumber: '16', idNumber: '' }],
+        } as CreateBookingDTO),
+        s.createBooking({
+          tripId: trips.b,
+          contactPersonName: 'Race',
+          contactPersonPhone: racer.phone,
+          passengers: [{ ...racer, seatNumber: '16', idNumber: '' }],
+        } as CreateBookingDTO),
+      ]);
+      expect(results.map((r) => r.status).sort()).toEqual([
+        'fulfilled',
+        'rejected',
+      ]);
+      const rejected = results.find(
+        (r): r is PromiseRejectedResult => r.status === 'rejected',
+      )!;
+      expect((rejected.reason as Error).message).toBe(
+        refused('Race Person').message,
+      );
+    } finally {
+      mockedPost.mockReset();
+      mockedPost.mockImplementation(() =>
+        Promise.resolve({ data: { data: { order_id: 'ORD-1' } } }),
+      );
+    }
   });
 });
