@@ -38,6 +38,7 @@ import { UpdateTransportCompanyStatusDTO } from 'src/dto/update-transport-compan
 import { CurrentUser } from 'src/decorators/current-user.decorator';
 import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
 import { UpdateTransportCompanyDTO } from 'src/dto/update-transport-company.dto';
+import { UpdateCompanyCommissionDTO } from 'src/dto/update-company-commission.dto';
 import { TransportCompanyResponse } from 'src/prisma/selects';
 import type { UserActor } from 'src/user/user.service';
 import { companyScopeOf } from 'src/common/company-scope';
@@ -170,6 +171,23 @@ export class TransportCompanyController {
       actor.userId,
       rejectionReason,
     );
+  }
+
+  // F43 (AD02): the company's commission is a platform decision.
+  @Patch('commission/:id')
+  @RequireAccess([REALM.SYSTEM], [ROLE.SUPER_ADMIN])
+  @ApiOperation({
+    summary:
+      "Set a company's commission: a percent of each seat fare or ETB per seat; applies to bookings paid afterwards (F43)",
+  })
+  async updateCommission(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() actor: UserActor,
+    @Body() data: UpdateCompanyCommissionDTO,
+  ) {
+    return {
+      data: await this.service.updateCommission(id, data, actor.userId),
+    };
   }
 
   // Only a super admin creates companies (F14).

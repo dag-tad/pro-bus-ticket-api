@@ -5483,3 +5483,257 @@ describe('F42: saved passengers (PB09, PR01–PR07)', () => {
     expect(await countFor()).toBe(before + 2);
   });
 });
+
+describe('F43: company commission on the seat fares of bookings paid online (AD02, BR04)', () => {
+  const hour = 3_600_000;
+  const tripId = randomUUID();
+  const booker = randomUUID();
+  const seller = randomUUID();
+  let orders = 0;
+  let seat = 0;
+  let addedFee: string | null = null;
+
+  const setCommission = (type: 'percentage' | 'fixed', value: string) =>
+    prisma.transportCompany.update({
+      where: { id: ids.company1 },
+      data: {
+        commissionType: type,
+        commissionValue: new Prisma.Decimal(value),
+      },
+    });
+  /** Holds `count` seats online; returns the booking's order number. */
+  const hold = async (count: number) => {
+    const order = `ORD-F43-${++orders}`;
+    mockedPost.mockImplementationOnce(() =>
+      Promise.resolve({ data: { data: { order_id: order } } }),
+    );
+    await s.createBooking(
+      {
+        tripId,
+        passengers: Array.from({ length: count }, (_, i) => ({
+          fullName: `F43 Passenger ${orders}-${i}`,
+          seatNumber: String(++seat),
+        })),
+      } as CreateBookingDTO,
+      { userId: booker, realm: 'PASSANGER' },
+    );
+    return order;
+  };
+  const pay = (order: string) =>
+    s.starpayCallback({ billRefNo: order, status: 'PAID' });
+  const commissionOf = async (where: Prisma.BookingWhereInput) => {
+    const b = await prisma.booking.findFirstOrThrow({
+      where,
+      select: {
+        fare: true,
+        commissionType: true,
+        commissionRate: true,
+        commissionAmount: true,
+        passengers: {
+          select: {
+            commissionAmount: true,
+            totalAmount: true,
+            platformFee: true,
+          },
+          orderBy: { seatNumber: 'asc' },
+        },
+      },
+    });
+    return {
+      fare: b.fare.toFixed(2),
+      type: b.commissionType,
+      rate: b.commissionRate?.toFixed(2) ?? null,
+      amount: b.commissionAmount?.toFixed(2) ?? null,
+      seats: b.passengers.map((p) => p.commissionAmount?.toFixed(2) ?? null),
+      serviceFees: b.passengers.map((p) => p.platformFee.toFixed(2)),
+    };
+  };
+
+  beforeAll(async () => {
+    await prisma.user.createMany({
+      data: [
+        [booker, '0978004301', 'PASSANGER', 'PASSANGER', null],
+        [seller, '0978004302', 'SALES', 'TRANSPORT_COMPANY', ids.company1],
+      ].map(([id, phone, role, realm, companyId]) => ({
+        id: id!,
+        firstName: 'F43',
+        lastName: 'User',
+        phone: phone!,
+        role: role as never,
+        realm: realm as never,
+        companyId,
+      })),
+    });
+    // a service fee, to show it is not part of the commission base
+    const fee = await prisma.platformFee.findFirst({
+      where: {
+        enabled: true,
+        OR: [{ companyId: ids.company1 }, { companyId: null }],
+      },
+    });
+    if (!fee) {
+      addedFee = (
+        await prisma.platformFee.create({
+          data: {
+            type: 'fixed',
+            value: new Prisma.Decimal(20),
+            enabled: true,
+            companyId: ids.company1,
+            createdById: ids.admin,
+          },
+        })
+      ).id;
+    }
+    const dep = new Date(
+      Math.floor((Date.now() + 300 * hour) / 60_000) * 60_000,
+    );
+    const arr = new Date(dep.getTime() + 6 * hour);
+    await prisma.$executeRaw`
+      INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
+                         "originTerminalId", "destinationCityId", "destinationTerminalId",
+                         "estimatedDuration", "baseFare", "currentFare", "totalSeats",
+                         "availableSeats", "bookedSeats", status, "departureTime", "arrivalTime",
+                         "createdAt", "updatedAt")
+      VALUES (${tripId}::uuid, ${ids.company1}::uuid, ${ids.route1}::uuid, ${ids.bus1}::uuid,
+              ${ids.driver1}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
+              ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid, 360, 333.33, 333.33, 16, 16, 0,
+              'scheduled', ${dep}, ${arr}, ${day(5)}, ${day(5)})`;
+    for (let n = 1; n <= 16; n++) {
+      const seatNumber = String(n);
+      await prisma.$executeRaw`
+        INSERT INTO trip_seats ("tripId", "seatNumber", "createdAt", "updatedAt")
+        VALUES (${tripId}::uuid, ${seatNumber}, ${day(5)}, ${day(5)})`;
+    }
+  });
+
+  afterAll(async () => {
+    await setCommission('percentage', '5');
+    if (addedFee) await prisma.platformFee.delete({ where: { id: addedFee } });
+  });
+
+  it('a percentage of each seat fare, recorded when paid; the service fee is not part of it', async () => {
+    await setCommission('percentage', '7.5');
+    const order = await hold(2);
+    // nothing before payment
+    expect(await commissionOf({ orderNumber: order })).toMatchObject({
+      type: null,
+      rate: null,
+      amount: null,
+      seats: [null, null],
+    });
+    await pay(order);
+    const paid = await commissionOf({ orderNumber: order });
+    expect(paid).toMatchObject({
+      fare: '666.66',
+      type: 'percentage',
+      rate: '7.50',
+      // 7.5 % of 333.33 = 24.99975 -> 25.00 per seat
+      amount: '50.00',
+      seats: ['25.00', '25.00'],
+    });
+    expect(paid.serviceFees.every((fee) => fee !== '0.00')).toBe(true);
+    // a repeated callback changes nothing
+    await setCommission('percentage', '9');
+    await pay(order);
+    expect(await commissionOf({ orderNumber: order })).toEqual(paid);
+  });
+
+  it('the setting when paid counts: a change applies to bookings paid afterwards, even if held before', async () => {
+    await setCommission('percentage', '5');
+    const heldEarlier = await hold(1);
+    await setCommission('fixed', '40');
+    await pay(heldEarlier);
+    expect(await commissionOf({ orderNumber: heldEarlier })).toMatchObject({
+      type: 'fixed',
+      rate: '40.00',
+      amount: '40.00',
+      seats: ['40.00'],
+    });
+    // a fixed amount is never more than the fare
+    await setCommission('fixed', '400');
+    const capped = await hold(1);
+    await pay(capped);
+    expect(await commissionOf({ orderNumber: capped })).toMatchObject({
+      amount: '333.33',
+      seats: ['333.33'],
+    });
+  });
+
+  it('a refunded seat keeps its commission', async () => {
+    await setCommission('percentage', '10');
+    const order = await hold(2);
+    await pay(order);
+    const before = await commissionOf({ orderNumber: order });
+    expect(before).toMatchObject({
+      amount: '66.66',
+      seats: ['33.33', '33.33'],
+    });
+    const booking = await prisma.booking.findFirstOrThrow({
+      where: { orderNumber: order },
+      select: { bookingReference: true },
+    });
+    const cancellations = new BookingCancellationService(
+      prisma,
+      new SeatInventoryService(),
+      s,
+      redis as unknown as Redis,
+    );
+    const firstSeat = String(seat - 1);
+    await cancellations.cancelOwnBooking(booker, booking.bookingReference, [
+      firstSeat,
+    ]);
+    expect(
+      await prisma.bookingPassenger.count({
+        where: { tripId, seatNumber: firstSeat, cancelledAt: { not: null } },
+      }),
+    ).toBe(1);
+    expect(await commissionOf({ orderNumber: order })).toEqual(before);
+  });
+
+  it('a cash counter sale carries no commission; a counter sale paid by StarPay does', async () => {
+    await setCommission('percentage', '7.5');
+    const sale = (payment: 'cash' | 'starpay') => {
+      const order = `ORD-F43-${++orders}`;
+      // a cash sale never calls StarPay
+      if (payment === 'starpay') {
+        mockedPost.mockImplementationOnce(() =>
+          Promise.resolve({ data: { data: { order_id: order } } }),
+        );
+      }
+      return s
+        .createBooking(
+          {
+            tripId,
+            contactPersonName: 'Counter Customer',
+            contactPersonPhone: '0978004303',
+            passengers: [
+              { fullName: `F43 Counter ${orders}`, seatNumber: String(++seat) },
+            ],
+          } as CreateBookingDTO,
+          null,
+          { salesUserId: seller, companyId: ids.company1, payment },
+        )
+        .then(() => order);
+    };
+    await sale('cash');
+    expect(
+      await commissionOf({
+        tripId,
+        createdById: seller,
+        payments: { some: { paymentMethod: 'cash' } },
+      }),
+    ).toMatchObject({
+      type: null,
+      rate: null,
+      amount: '0.00',
+      seats: ['0.00'],
+    });
+
+    const online = await sale('starpay');
+    await pay(online);
+    expect(await commissionOf({ orderNumber: online })).toMatchObject({
+      type: 'percentage',
+      amount: '25.00',
+    });
+  });
+});

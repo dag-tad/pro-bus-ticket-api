@@ -37,6 +37,8 @@ import { validate } from 'class-validator';
 import { ACCESS_KEY } from 'src/decorators/access.decorator';
 import { TransportCompanyController } from 'src/transport-company/transport-company.controller';
 import { UpdateTransportCompanyStatusDTO } from 'src/dto/update-transport-company-status.dto';
+import { UpdateCompanyCommissionDTO } from 'src/dto/update-company-commission.dto';
+import { CommissionType } from 'src/enums/commission-type.enum';
 import {
   resetSchemaFromMigrations,
   testDatabaseUrl,
@@ -1122,5 +1124,120 @@ describe('F16e: a company admin lists only their own company', () => {
     expect(searched.data).toEqual([]);
     const all = normPage(await s.companies.findAll(page(), null));
     expect(all.meta.totalItems).toBeGreaterThan(1);
+  });
+});
+
+describe('F43: the super admin sets a company commission (AD02)', () => {
+  const commissionOf = async (id: string) => {
+    const c = await prisma.transportCompany.findUniqueOrThrow({
+      where: { id },
+      select: {
+        commissionType: true,
+        commissionValue: true,
+        updatedById: true,
+      },
+    });
+    return {
+      type: c.commissionType,
+      value: c.commissionValue.toFixed(2),
+      updatedById: c.updatedById,
+    };
+  };
+  const failure = async (fn: () => Promise<unknown>) => {
+    const e = (await errorOf(fn)) as { status?: number; message?: string };
+    return { status: e.status, message: e.message };
+  };
+
+  it('the route requires the SYSTEM realm and the SUPER_ADMIN role', () => {
+    const handler = Object.getOwnPropertyDescriptor(
+      TransportCompanyController.prototype,
+      'updateCommission',
+    )?.value as (...args: never[]) => unknown;
+    expect(new Reflector().get(ACCESS_KEY, handler)).toEqual({
+      realms: ['SYSTEM'],
+      roles: ['SUPER_ADMIN'],
+      mode: 'AND',
+    });
+  });
+
+  it('a percentage up to 100 or a fixed amount per seat; any value, no 5–10 % band', async () => {
+    expect(
+      await s.companies.updateCommission(
+        ids.company2,
+        { type: CommissionType.PERCENTAGE, value: 12.5 },
+        ids.admin,
+      ),
+    ).toEqual({
+      id: ids.company2,
+      commissionType: 'percentage',
+      commissionValue: '12.50',
+    });
+    expect(await commissionOf(ids.company2)).toEqual({
+      type: 'percentage',
+      value: '12.50',
+      updatedById: ids.admin,
+    });
+    await s.companies.updateCommission(
+      ids.company2,
+      { type: CommissionType.FIXED, value: 150 },
+      ids.admin,
+    );
+    expect(await commissionOf(ids.company2)).toMatchObject({
+      type: 'fixed',
+      value: '150.00',
+    });
+    expect(
+      await failure(() =>
+        s.companies.updateCommission(
+          ids.company2,
+          { type: CommissionType.PERCENTAGE, value: 100.01 },
+          ids.admin,
+        ),
+      ),
+    ).toEqual({
+      status: 400,
+      message: 'A percentage commission cannot be more than 100.',
+    });
+    expect(
+      await failure(() =>
+        s.companies.updateCommission(
+          randomUUID(),
+          { type: CommissionType.PERCENTAGE, value: 5 },
+          ids.admin,
+        ),
+      ),
+    ).toEqual({ status: 404, message: 'Transport company not found.' });
+    expect(await commissionOf(ids.company2)).toMatchObject({
+      type: 'fixed',
+      value: '150.00',
+    });
+  });
+
+  it('validation; the database refuses a negative value or a percentage over 100', async () => {
+    const problems = async (dto: object) =>
+      (await validate(plainToInstance(UpdateCompanyCommissionDTO, dto))).map(
+        (e) => e.property,
+      );
+    expect(await problems({ type: 'percentage', value: 7.5 })).toEqual([]);
+    expect(await problems({ type: 'share', value: -1 })).toEqual([
+      'type',
+      'value',
+    ]);
+    expect(await problems({ type: 'fixed', value: 1.234 })).toEqual(['value']);
+    for (const data of [
+      { commissionType: 'fixed' as const, commissionValue: -1 },
+      { commissionType: 'percentage' as const, commissionValue: 101 },
+    ]) {
+      expect(
+        JSON.stringify(
+          await errorOf(() =>
+            prisma.transportCompany.update({
+              where: { id: ids.company2 },
+              data,
+            }),
+          ),
+        ),
+      ).toContain('CHK_transport_companies_commission');
+    }
   });
 });

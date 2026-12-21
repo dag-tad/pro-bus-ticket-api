@@ -2,7 +2,11 @@ import {
   BadRequestException,
   ConflictException,
   Injectable,
+  NotFoundException,
 } from '@nestjs/common';
+import { UpdateCompanyCommissionDTO } from 'src/dto/update-company-commission.dto';
+import { formatDecimal } from 'src/prisma/decimal';
+import { CommissionType } from 'src/enums/commission-type.enum';
 import { CreateTransportCompanyDTO } from 'src/dto/create-transport-company.dto';
 import * as fs from 'fs';
 import { ImageUploader } from './cloudinary.config';
@@ -309,6 +313,45 @@ export class TransportCompanyService {
    * changed the status; approval (ACTIVE) records who approved and when and
    * clears an earlier rejection reason; REJECTED stores the optional reason.
    */
+  /**
+   * F43 (AD02; decisions 2026-12-21): the super admin sets a company's
+   * commission, a percent of each seat fare (at most 100) or ETB per seat.
+   * Bookings record the setting when they are paid, so a change applies only
+   * to bookings paid afterwards.
+   */
+  async updateCommission(
+    id: string,
+    data: UpdateCompanyCommissionDTO,
+    actorId: string,
+  ) {
+    const value = new Prisma.Decimal(data.value);
+    if (data.type === CommissionType.PERCENTAGE && value.greaterThan(100)) {
+      throw new BadRequestException(
+        'A percentage commission cannot be more than 100.',
+      );
+    }
+    const result = await this.prisma.transportCompany.updateMany({
+      where: { id },
+      data: {
+        commissionType: data.type,
+        commissionValue: value,
+        updatedById: actorId,
+      },
+    });
+    if (result.count === 0) {
+      throw new NotFoundException('Transport company not found.');
+    }
+    const company = await this.prisma.transportCompany.findUniqueOrThrow({
+      where: { id },
+      select: { id: true, commissionType: true, commissionValue: true },
+    });
+    return {
+      id: company.id,
+      commissionType: company.commissionType,
+      commissionValue: formatDecimal(company.commissionValue),
+    };
+  }
+
   async updateStatus(
     id: string,
     status: CompanyStatus,

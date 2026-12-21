@@ -40,6 +40,8 @@ model BookingPassenger {
   boardedById      String?         @db.Uuid
   /// F42: the booker's saved passenger this seat was booked for (null once that entry is deleted).
   savedPassengerId String?         @db.Uuid
+  /// F43: this seat's share of the booking's commission.
+  commissionAmount Decimal?        @db.Decimal(10, 2)
   createdAt        DateTime        @default(now()) @db.Timestamptz(6)
   updatedAt        DateTime        @default(now()) @updatedAt @db.Timestamptz(6)
   passenger        Passenger       @relation(fields: [passengerId], references: [id], onUpdate: NoAction, map: "FK_1ec6ea01f1fbc347e9064d573ec")
@@ -72,6 +74,13 @@ model Booking {
   fare                 Decimal            @db.Decimal(10, 2)
   platformFee          Decimal            @db.Decimal(10, 2)
   totalAmount          Decimal            @db.Decimal(10, 2)
+  /// F43: the company's commission when the booking was paid online (null before payment
+  /// or for bookings paid before F43; 0 with no type for a cash counter sale). Charged on
+  /// the seat fares and kept when seats are refunded.
+  commissionType       CommissionType?
+  /// F43: the company's setting then: percent of each fare, or ETB per seat.
+  commissionRate       Decimal?           @db.Decimal(10, 2)
+  commissionAmount     Decimal?           @db.Decimal(10, 2)
   expiresAt            DateTime?          @db.Timestamptz(6)
   paymentTime          DateTime?          @db.Timestamptz(6)
   cancellationTime     DateTime?          @db.Timestamptz(6)

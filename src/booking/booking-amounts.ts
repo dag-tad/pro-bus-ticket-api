@@ -56,3 +56,26 @@ export function bookingAmounts(seat: SeatAmounts, seats: number): SeatAmounts {
     total: seat.total.mul(seats),
   };
 }
+
+/** A company's commission setting (F43): percent of each fare, or ETB per seat. */
+export interface CommissionSetting {
+  type: CommissionType;
+  value: Prisma.Decimal;
+}
+
+/**
+ * The company's commission on one seat (F43; decisions 2026-12-21): charged on
+ * the seat fare only (the passenger service fee is the platform's), a
+ * percentage rounded to 0.01 ETB half-up, a fixed amount never more than the
+ * fare itself.
+ */
+export function seatCommission(
+  fare: Prisma.Decimal,
+  setting: CommissionSetting,
+): Prisma.Decimal {
+  const amount =
+    setting.type === CommissionType.percentage
+      ? money(fare.mul(setting.value).div(100))
+      : money(setting.value);
+  return Prisma.Decimal.min(amount, money(fare));
+}

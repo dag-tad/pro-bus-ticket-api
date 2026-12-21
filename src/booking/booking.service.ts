@@ -51,7 +51,13 @@ import { toTierResponse } from 'src/cancellation-policy/cancellation-policy.serv
 import { LockedSeat, SeatInventoryService, Tx } from './seat-inventory.service';
 import { drawTicketNumber, pickTicketNumbers } from './ticket-number';
 import { activeQrToken, drawBoardingToken } from './boarding-token';
-import { ServiceFee, bookingAmounts, seatAmounts } from './booking-amounts';
+import {
+  ServiceFee,
+  bookingAmounts,
+  seatAmounts,
+  seatCommission,
+  type CommissionSetting,
+} from './booking-amounts';
 import {
   BOOKING_REFERENCE_PATTERN,
   drawBookingReference,
@@ -1305,7 +1311,11 @@ export class BookingService {
 
     const trip = await tx.trip.findUnique({
       where: { id: booking.tripId },
-      select: { id: true, status: true },
+      select: {
+        id: true,
+        status: true,
+        company: { select: { commissionType: true, commissionValue: true } },
+      },
     });
     const tripStatus = trip?.status as string as TripStatus | undefined;
 
@@ -1367,6 +1377,16 @@ export class BookingService {
     await this.closePayment(tx, booking.id, DbPaymentStatus.completed, {
       paymentCompletedAt: new Date(),
     });
+
+    await this.recordCommission(
+      tx,
+      booking.id,
+      {
+        type: trip.company.commissionType,
+        value: trip.company.commissionValue,
+      },
+      bookingPassengers,
+    );
 
     const {
       bookingReference,
@@ -1575,6 +1595,56 @@ export class BookingService {
    * pending row changes, so a repeated call does nothing; bookings made before
    * F26 have no payment row and are left as they are.
    */
+  /**
+   * F43 (decisions 2026-12-21): the company's commission, recorded when the
+   * booking is paid: the company's setting at that moment applied to each seat
+   * fare (not the service fee). It is kept when seats are refunded. A cash
+   * counter sale (F31) carries none.
+   */
+  private async recordCommission(
+    tx: Tx,
+    bookingId: string,
+    setting: CommissionSetting,
+    seats: {
+      id: string;
+      totalAmount: Prisma.Decimal;
+      platformFee: Prisma.Decimal;
+    }[],
+  ): Promise<void> {
+    const payment = await tx.payment.findFirst({
+      where: { bookingId },
+      orderBy: { createdAt: 'desc' },
+      select: { paymentMethod: true },
+    });
+    const cash = payment?.paymentMethod === DbPaymentMethod.cash;
+
+    let total = new Prisma.Decimal(0);
+    for (const seat of seats) {
+      const amount = cash
+        ? new Prisma.Decimal(0)
+        : seatCommission(seat.totalAmount.minus(seat.platformFee), setting);
+      total = total.add(amount);
+      await tx.bookingPassenger.update({
+        where: { id: seat.id },
+        data: { commissionAmount: amount },
+      });
+    }
+    await tx.booking.update({
+      where: { id: bookingId },
+      data: cash
+        ? {
+            commissionType: null,
+            commissionRate: null,
+            commissionAmount: total,
+          }
+        : {
+            commissionType: setting.type,
+            commissionRate: setting.value,
+            commissionAmount: total,
+          },
+    });
+  }
+
   private async closePayment(
     tx: Tx,
     bookingId: string,

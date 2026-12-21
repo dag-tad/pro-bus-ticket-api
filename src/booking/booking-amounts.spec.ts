@@ -1,6 +1,6 @@
 import { Prisma } from 'src/generated/prisma/client';
 import { CommissionType } from 'src/generated/prisma/enums';
-import { bookingAmounts, seatAmounts } from './booking-amounts';
+import { bookingAmounts, seatAmounts, seatCommission } from './booking-amounts';
 
 const d = (v: string) => new Prisma.Decimal(v);
 const fixed = (v: string) => ({ type: CommissionType.fixed, value: d(v) });
@@ -62,5 +62,25 @@ describe('bookingAmounts', () => {
     const total = bookingAmounts(seat, 3);
     expect(asStrings(total)).toEqual(['30.30', '1.53', '31.83']);
     expect(total.fare.add(total.platformFee).equals(total.total)).toBe(true);
+  });
+});
+
+describe('seatCommission (F43)', () => {
+  const amount = (
+    fare: string,
+    setting: { type: CommissionType; value: Prisma.Decimal },
+  ) => seatCommission(d(fare), setting).toFixed(2);
+
+  it('a percentage of the fare, rounded half-up to the cent', () => {
+    expect(amount('500', percent('7.5'))).toBe('37.50');
+    expect(amount('333.33', percent('7.5'))).toBe('25.00'); // 24.99975
+    expect(amount('10.10', percent('5'))).toBe('0.51'); // 0.505
+    expect(amount('500', percent('0'))).toBe('0.00');
+  });
+
+  it('a fixed amount per seat, never more than the fare', () => {
+    expect(amount('500', fixed('25'))).toBe('25.00');
+    expect(amount('20', fixed('25'))).toBe('20.00');
+    expect(amount('500', percent('100'))).toBe('500.00');
   });
 });
