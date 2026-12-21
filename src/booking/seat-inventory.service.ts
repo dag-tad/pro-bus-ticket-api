@@ -206,6 +206,116 @@ export class SeatInventoryService {
   }
 
   /**
+   * F40: the trip moves to another bus, and its seat rows follow the new bus
+   * layout (`seatNumbers`):
+   * - every HELD or BOOKED seat must exist on the new bus (409 otherwise);
+   * - an AVAILABLE seat the new bus lacks is deleted, or BLOCKED when booking
+   *   history (a cancelled ticket) still refers to it;
+   * - a seat number new to the trip is added AVAILABLE, and a BLOCKED row of
+   *   that number is reopened.
+   * The counters are then recomputed from the rows; BLOCKED rows are not seats
+   * of the trip and are not counted.
+   */
+  async changeLayout(
+    tx: Tx,
+    tripId: string,
+    seatNumbers: string[],
+  ): Promise<void> {
+    const seats = await tx.$queryRaw<LockedSeat[]>`
+      SELECT id, "tripId", "seatNumber", status::text AS status, "bookingId", "expiresAt"
+      FROM trip_seats
+      WHERE "tripId" = ${tripId}::uuid
+      ORDER BY id ASC
+      FOR UPDATE`;
+    const wanted = new Set(seatNumbers);
+    const taken = seats
+      .filter(
+        (seat) =>
+          (seat.status === TripSeatStatus.HELD ||
+            seat.status === TripSeatStatus.BOOKED) &&
+          !wanted.has(seat.seatNumber),
+      )
+      .map((seat) => seat.seatNumber)
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    if (taken.length > 0) {
+      throw new ConflictException(
+        `The new bus has no seat ${taken.join(', ')}, which is booked or held on this trip.`,
+      );
+    }
+
+    const gone = seats.filter(
+      (seat) =>
+        seat.status === TripSeatStatus.AVAILABLE &&
+        !wanted.has(seat.seatNumber),
+    );
+    if (gone.length > 0) {
+      const referenced = new Set(
+        (
+          await tx.bookingPassenger.findMany({
+            where: { tripSeatId: { in: gone.map((seat) => seat.id) } },
+            select: { tripSeatId: true },
+          })
+        ).map((row) => row.tripSeatId),
+      );
+      const remove = gone.filter((s) => !referenced.has(s.id)).map((s) => s.id);
+      const block = gone.filter((s) => referenced.has(s.id)).map((s) => s.id);
+      const unowned = {
+        tripId,
+        status: dbStatus(TripSeatStatus.AVAILABLE),
+        bookingId: null,
+      };
+      if (remove.length > 0) {
+        const result = await tx.tripSeat.deleteMany({
+          where: { id: { in: remove }, ...unowned },
+        });
+        this.assertAffected(result.count, remove.length);
+      }
+      if (block.length > 0) {
+        const result = await tx.tripSeat.updateMany({
+          where: { id: { in: block }, ...unowned },
+          data: { status: dbStatus(TripSeatStatus.BLOCKED), expiresAt: null },
+        });
+        this.assertAffected(result.count, block.length);
+      }
+    }
+
+    const byNumber = new Map(seats.map((seat) => [seat.seatNumber, seat]));
+    const reopen = seatNumbers
+      .map((number) => byNumber.get(number))
+      .filter((seat) => seat?.status === TripSeatStatus.BLOCKED)
+      .map((seat) => seat!.id);
+    if (reopen.length > 0) {
+      const result = await tx.tripSeat.updateMany({
+        where: {
+          id: { in: reopen },
+          tripId,
+          status: dbStatus(TripSeatStatus.BLOCKED),
+        },
+        data: { status: dbStatus(TripSeatStatus.AVAILABLE) },
+      });
+      this.assertAffected(result.count, reopen.length);
+    }
+    const added = seatNumbers.filter((number) => !byNumber.has(number));
+    if (added.length > 0) {
+      await tx.tripSeat.createMany({
+        data: added.map((seatNumber) => ({ tripId, seatNumber })),
+      });
+    }
+
+    const affected = await tx.$executeRaw`
+      UPDATE trips
+      SET "totalSeats" = (SELECT count(*) FROM trip_seats
+                          WHERE "tripId" = ${tripId}::uuid AND status <> 'BLOCKED'),
+          "availableSeats" = (SELECT count(*) FROM trip_seats
+                              WHERE "tripId" = ${tripId}::uuid AND status = 'AVAILABLE'),
+          "bookedSeats" = (SELECT count(*) FROM trip_seats
+                           WHERE "tripId" = ${tripId}::uuid AND status = 'BOOKED'),
+          "updatedAt" = CURRENT_TIMESTAMP
+      WHERE id = ${tripId}::uuid`;
+    this.assertAffected(affected, 1);
+  }
+
+  /**
    * Atomic, relative counter update on one trip. Clamped because counters on
    * existing trips may already have drifted (audit F06); the seat rows, not the
    * counters, are authoritative. Phase B recomputes the counters from the rows.

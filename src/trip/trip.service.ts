@@ -85,7 +85,7 @@ export type TripListItem = ReturnType<typeof formatTripRelations<TripListRow>>;
  * and its seat counters both come from this list (audit F06), so it must be
  * usable: at least one seat and no seat number twice (400 otherwise).
  */
-function seatNumbersOf(seatLayout: Prisma.JsonValue): string[] {
+export function seatNumbersOf(seatLayout: Prisma.JsonValue): string[] {
   const rows: unknown[] = Array.isArray(seatLayout) ? seatLayout : [];
   const seatNumbers: string[] = [];
   for (const row of rows) {

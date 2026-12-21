@@ -723,6 +723,11 @@ export class BookingService {
       async (tx) => {
         // The trip loaded above is only used for display values; re-check the
         // status inside the transaction and never write that stale row back.
+        // F40: a key-share lock, so a trip being edited or cancelled (locked
+        // FOR UPDATE) is read after that change commits. KEY SHARE, not SHARE:
+        // parallel bookings update the trip seat counters below, and a SHARE
+        // lock held by each of them would deadlock those updates.
+        await tx.$queryRaw`SELECT id FROM trips WHERE id = ${trip.id}::uuid FOR KEY SHARE`;
         const currentTrip = await tx.trip.findUnique({
           where: { id: trip.id },
           select: {

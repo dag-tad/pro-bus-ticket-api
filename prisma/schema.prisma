@@ -81,6 +81,9 @@ model Booking {
   bookerId             String?            @db.Uuid
   /// F31: the sales person who made the booking at the counter.
   createdById          String?            @db.Uuid
+  /// F40: when the trip departure moved by an hour or more after this booking was made;
+  /// the booker may then cancel with the full amount paid refunded.
+  scheduleChangedAt    DateTime?          @db.Timestamptz(6)
   tripId               String             @db.Uuid
   createdAt            DateTime           @default(now()) @db.Timestamptz(6)
   updatedAt            DateTime           @default(now()) @updatedAt @db.Timestamptz(6)
@@ -616,6 +619,10 @@ model Trip {
   conductorId              String?                  @db.Uuid
   completedAt              DateTime?                @db.Timestamptz(6)
   completedById            String?                  @db.Uuid
+  /// F40: when, by whom and why the company cancelled the trip.
+  cancelledAt              DateTime?                @db.Timestamptz(6)
+  cancelledById            String?                  @db.Uuid
+  cancellationReason       String?                  @db.VarChar
   createdAt                DateTime                 @default(now()) @db.Timestamptz(6)
   updatedAt                DateTime                 @default(now()) @updatedAt @db.Timestamptz(6)
   bookings                 Booking[]
@@ -633,6 +640,7 @@ model Trip {
   driver                   Driver                   @relation(fields: [driverId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_fc5a8911f85074a660a4304baa1")
   conductor                User?                    @relation("TripConductor", fields: [conductorId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_trips_conductorId")
   completedBy              User?                    @relation("TripCompletedBy", fields: [completedById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_trips_completedById")
+  cancelledBy              User?                    @relation("TripCancelledBy", fields: [cancelledById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_trips_cancelledById")
 
   @@index([conductorId], map: "IDX_trips_conductorId")
   @@index([driverId], map: "IDX_trips_driverId")
@@ -688,6 +696,7 @@ model User {
   boardedPassengers   BookingPassenger[] @relation("BookingPassengerBoardedBy")
   conductedTrips      Trip[]             @relation("TripConductor")
   completedTrips      Trip[]             @relation("TripCompletedBy")
+  cancelledTrips      Trip[]             @relation("TripCancelledBy")
   company             TransportCompany?  @relation("UserCompany", fields: [companyId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_6f9395c9037632a31107c8a9e58")
 
   @@map("users")

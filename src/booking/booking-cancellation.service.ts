@@ -15,6 +15,7 @@ import {
   PaymentStatus as DbPaymentStatus,
   RefundReason,
   RefundStatus,
+  TripStatus as DbTripStatus,
 } from 'src/generated/prisma/enums';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { REDIS_CLIENT } from 'src/redis/redis.provider';
@@ -29,6 +30,7 @@ import {
 import { ScopeActor, companyScopeOf } from 'src/common/company-scope';
 import { buildPaginatedResponse, toSkipTake } from 'src/common/pagination';
 import { sendSMS } from 'src/util/send-message';
+import { formatDateTime } from 'src/util/format-date';
 import { BookingService, LockedBooking } from './booking.service';
 import { SeatInventoryService } from './seat-inventory.service';
 import { BOOKING_REFERENCE_ALPHABET } from './booking-reference';
@@ -60,6 +62,25 @@ type RefundRule = {
   refundPercentage: Prisma.Decimal;
   rule: 'company_policy' | 'BR02';
   tierId: string | null;
+};
+
+const TRIP_CANCELLED = 'Trip cancelled by the company';
+
+export type TripCancellationResult = {
+  tripId: string;
+  status: string;
+  cancelledAt: Date;
+  reason: string | null;
+  /** Unpaid bookings cancelled, their holds released. */
+  unpaidBookingsCancelled: number;
+  /** Paid bookings cancelled, each with a full refund to collect. */
+  refunds: {
+    bookingReference: string;
+    refundReference: string;
+    seats: string[];
+    refundAmount: string;
+  }[];
+  refundTotal: string;
 };
 
 type Notification = { phone: string; message: string };
@@ -137,7 +158,11 @@ export function refundRuleFor(
  *   and an SMS code; a passenger of a proxy booking cannot (AP03);
  * - an unpaid booking is cancelled whole, without a refund;
  * - a paid seat is refunded a percentage of its fare (the service fee is kept);
- *   StarPay has no refund API, so the refund is pending until the booker
+ *   after the trip departure moved by an hour or more (F40), the full amount
+ *   paid, service fee included;
+ * - a company cancelling its trip (F40) cancels every booking: unpaid ones
+ *   without a refund, paid ones with the full amount paid refunded;
+ * - StarPay has no refund API, so the refund is pending until the booker
  *   collects it from the company, whose staff record it with the refund
  *   reference, the booker's phone and an SMS code.
  */
@@ -488,6 +513,7 @@ export class BookingCancellationService {
           bookerId: true,
           contactPhone: true,
           cancellationPolicyId: true,
+          scheduleChangedAt: true,
           trip: {
             select: {
               status: true,
@@ -604,21 +630,38 @@ export class BookingCancellationService {
       }
 
       // Refund: a percentage of each seat's fare; the service fee is kept.
-      const tiers = booking.cancellationPolicyId
-        ? await tx.cancellationPolicyTier.findMany({
-            where: { policy_tier_id: booking.cancellationPolicyId },
-            select: {
-              id: true,
-              hoursBeforeDeparture: true,
-              refundPercentage: true,
-            },
-          })
-        : [];
-      const rule = refundRuleFor(hoursLeft, tiers);
+      // F40: after the departure moved by an hour or more, the full amount.
+      const scheduleChanged = booking.scheduleChangedAt !== null;
+      const tiers =
+        !scheduleChanged && booking.cancellationPolicyId
+          ? await tx.cancellationPolicyTier.findMany({
+              where: { policy_tier_id: booking.cancellationPolicyId },
+              select: {
+                id: true,
+                hoursBeforeDeparture: true,
+                refundPercentage: true,
+              },
+            })
+          : [];
+      const rule: Omit<RefundRule, 'rule'> & {
+        rule: RefundRule['rule'] | 'schedule_change';
+      } = scheduleChanged
+        ? {
+            refundPercentage: new Prisma.Decimal(100),
+            rule: 'schedule_change',
+            tierId: null,
+          }
+        : refundRuleFor(hoursLeft, tiers);
       let originalAmount = new Prisma.Decimal(0);
       let refundAmount = new Prisma.Decimal(0);
+      let feeRefunded = new Prisma.Decimal(0);
       for (const p of selected) {
         originalAmount = originalAmount.plus(p.totalAmount);
+        if (scheduleChanged) {
+          refundAmount = refundAmount.plus(p.totalAmount);
+          feeRefunded = feeRefunded.plus(p.platformFee);
+          continue;
+        }
         refundAmount = refundAmount.plus(
           money(
             p.totalAmount
@@ -655,7 +698,7 @@ export class BookingCancellationService {
           reasonDescription: reason,
           originalAmount,
           refundAmount,
-          platformFeeRefunded: 0,
+          platformFeeRefunded: feeRefunded,
           // Nothing to hand over: closed at once.
           status: nothingDue ? RefundStatus.processed : RefundStatus.pending,
           processedAt: nothingDue ? now : null,
@@ -748,6 +791,261 @@ export class BookingCancellationService {
           this.logger.error(
             `Cancellation SMS failed for booking ${result.bookingReference}`,
           );
+        }
+      });
+    }
+    return result;
+  }
+
+  // ---------------------------------------------------------------- company
+
+  /**
+   * F40: the company cancels its trip before departure. Every booking is
+   * cancelled: an unpaid one releases its hold and its payment is voided; a
+   * paid one is refunded the full amount paid (service fee included), to be
+   * collected from the company as in F29. The bookers and passengers with a
+   * phone of their own get an SMS. Not once a passenger has boarded.
+   */
+  async cancelTrip(
+    actor: ScopeActor & { userId?: string },
+    tripId: string,
+    reason?: string,
+  ): Promise<TripCancellationResult> {
+    const scope = companyScopeOf(actor);
+    if (!actor.userId) {
+      throw new UnauthorizedException(
+        'Your session is no longer valid. Please log in again.',
+      );
+    }
+    const why = reason?.trim() ? reason.trim() : null;
+    const bookingReason = why ? `${TRIP_CANCELLED}: ${why}` : TRIP_CANCELLED;
+    const notifications: Notification[] = [];
+
+    const result = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM trips WHERE id = ${tripId}::uuid FOR UPDATE`;
+      const trip = await tx.trip.findFirst({
+        where: { id: tripId, ...(scope ? { companyId: scope } : {}) },
+        select: {
+          id: true,
+          status: true,
+          departureTime: true,
+          company: { select: { name: true } },
+          originCity: { select: { cityName: true } },
+          destinationCity: { select: { cityName: true } },
+        },
+      });
+      if (!trip) {
+        throw new NotFoundException('Trip not found.');
+      }
+      const status = trip.status as string as TripStatus;
+      if (status === TripStatus.CANCELLED) {
+        throw new ConflictException('This trip is already cancelled.');
+      }
+      if (status === TripStatus.COMPLETED) {
+        throw new ConflictException('A completed trip cannot be cancelled.');
+      }
+      if (trip.departureTime.getTime() <= Date.now()) {
+        throw new ConflictException(
+          'The trip has already departed; it can no longer be cancelled.',
+        );
+      }
+
+      // Locked before the boarding check: boarding locks the booking first.
+      const bookings = await tx.$queryRaw<LockedBooking[]>`
+        SELECT id, status::text AS status, "tripId"
+        FROM bookings
+        WHERE "tripId" = ${tripId}::uuid
+          AND status IN ('pending', 'confirmed')
+        ORDER BY id ASC
+        FOR UPDATE`;
+      const boarded = await tx.bookingPassenger.count({
+        where: { tripId, isBoarded: true, cancelledAt: null },
+      });
+      if (boarded > 0) {
+        throw new ConflictException(
+          'Passengers have already boarded this trip; it can no longer be cancelled.',
+        );
+      }
+
+      const company = trip.company.name;
+      const journey = `${trip.originCity.cityName} -> ${trip.destinationCity.cityName} on ${formatDateTime(trip.departureTime)}`;
+      const now = new Date();
+      let unpaid = 0;
+      let refundTotal = new Prisma.Decimal(0);
+      const refunds: TripCancellationResult['refunds'] = [];
+
+      for (const locked of bookings) {
+        const booking = await tx.booking.findUniqueOrThrow({
+          where: { id: locked.id },
+          select: {
+            bookingReference: true,
+            contactPhone: true,
+            passengers: {
+              where: { cancelledAt: null },
+              select: {
+                id: true,
+                tripSeatId: true,
+                seatNumber: true,
+                ticketNumber: true,
+                totalAmount: true,
+                platformFee: true,
+                passenger: { select: { fullName: true, phoneNumber: true } },
+              },
+            },
+            payments: {
+              where: { status: DbPaymentStatus.completed },
+              select: { id: true },
+              orderBy: { createdAt: 'desc' },
+              take: 1,
+            },
+          },
+        });
+
+        if (locked.status === BookingStatus.PENDING) {
+          await this.bookings.releaseBookingHold(
+            tx,
+            locked,
+            BookingStatus.CANCELLED,
+            bookingReason,
+            DbPaymentStatus.cancelled,
+          );
+          unpaid += 1;
+          if (booking.contactPhone) {
+            notifications.push({
+              phone: booking.contactPhone,
+              message: `${company} cancelled the trip ${journey}. Your unpaid booking ${booking.bookingReference} is cancelled; do not pay for it.`,
+            });
+          }
+          continue;
+        }
+
+        const seats = booking.passengers;
+        const cancelledSeats = seats.map((p) => p.seatNumber).sort(bySeat);
+        const released = await this.seatInventory.releaseSeats(
+          tx,
+          tripId,
+          seats.map((p) => p.tripSeatId),
+          locked.id,
+          TripSeatStatus.BOOKED,
+          false,
+        );
+        if (released !== seats.length) {
+          this.logger.warn(
+            `Booking ${locked.id}: released ${released} of ${seats.length} booked seats; the rest were not booked by this booking`,
+          );
+        }
+
+        let amount = new Prisma.Decimal(0);
+        let fee = new Prisma.Decimal(0);
+        for (const p of seats) {
+          amount = amount.plus(p.totalAmount);
+          fee = fee.plus(p.platformFee);
+        }
+        const nothingDue = amount.isZero();
+        const refund = await tx.refund.create({
+          data: {
+            refundReference: await this.newRefundReference(tx),
+            paymentId: booking.payments[0]?.id ?? null,
+            bookingId: locked.id,
+            requestedById: actor.userId!,
+            reason: RefundReason.company_cancellation,
+            reasonDescription: bookingReason,
+            originalAmount: amount,
+            refundAmount: amount,
+            platformFeeRefunded: fee,
+            status: nothingDue ? RefundStatus.processed : RefundStatus.pending,
+            processedAt: nothingDue ? now : null,
+            metadata: {
+              seats: cancelledSeats,
+              refundPercentage: '100',
+              rule: 'company_cancellation',
+              channel: 'company',
+              cancelledById: actor.userId!,
+            },
+          },
+          select: { id: true, refundReference: true },
+        });
+
+        if (seats.length > 0) {
+          const marked = await tx.bookingPassenger.updateMany({
+            where: {
+              id: { in: seats.map((p) => p.id) },
+              cancelledAt: null,
+              isBoarded: false,
+            },
+            data: { cancelledAt: now, refundId: refund.id },
+          });
+          if (marked.count !== seats.length) {
+            throw new ConflictException(
+              'Booking state changed during the operation. Nothing was saved.',
+            );
+          }
+        }
+        const moved = await tx.booking.updateMany({
+          where: { id: locked.id, status: DbBookingStatus.confirmed },
+          data: {
+            status: DbBookingStatus.cancelled,
+            cancellationTime: now,
+            cancellationReason: bookingReason,
+          },
+        });
+        if (moved.count !== 1) {
+          throw new ConflictException(
+            'Booking state changed during the operation. Nothing was saved.',
+          );
+        }
+
+        refundTotal = refundTotal.plus(amount);
+        refunds.push({
+          bookingReference: booking.bookingReference,
+          refundReference: refund.refundReference,
+          seats: cancelledSeats,
+          refundAmount: formatDecimal(amount),
+        });
+        if (booking.contactPhone) {
+          notifications.push({
+            phone: booking.contactPhone,
+            message: nothingDue
+              ? `${company} cancelled the trip ${journey}. Booking ${booking.bookingReference} is cancelled.`
+              : `${company} cancelled the trip ${journey}. Booking ${booking.bookingReference} is cancelled. Refund ${formatDecimal(amount)} ETB: collect it from ${company} with refund ref. ${refund.refundReference} and this phone.`,
+          });
+        }
+        for (const p of seats) {
+          const own = p.passenger.phoneNumber?.trim();
+          if (own && own !== booking.contactPhone) {
+            notifications.push({
+              phone: own,
+              message: `Dear ${p.passenger.fullName}. ${company} cancelled the trip ${journey}. Your ticket no. ${p.ticketNumber ?? '-'} for seat ${p.seatNumber} (booking ${booking.bookingReference}) is cancelled.`,
+            });
+          }
+        }
+      }
+
+      await tx.trip.update({
+        where: { id: tripId },
+        data: {
+          status: TripStatus.CANCELLED as string as DbTripStatus,
+          cancelledAt: now,
+          cancelledById: actor.userId!,
+          cancellationReason: why,
+        },
+      });
+
+      return {
+        tripId,
+        status: TripStatus.CANCELLED as string,
+        cancelledAt: now,
+        reason: why,
+        unpaidBookingsCancelled: unpaid,
+        refunds,
+        refundTotal: formatDecimal(refundTotal),
+      };
+    }, TX_OPTIONS);
+
+    for (const n of notifications) {
+      void sendSMS(n.phone, n.message).then((sent) => {
+        if (!sent) {
+          this.logger.error(`Trip cancellation SMS failed for trip ${tripId}`);
         }
       });
     }

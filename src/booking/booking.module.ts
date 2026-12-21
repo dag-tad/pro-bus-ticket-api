@@ -10,6 +10,8 @@ import { BoardingController } from './boarding.controller';
 import { BoardingService } from './boarding.service';
 import { SalesController } from './sales.controller';
 import { SalesService } from './sales.service';
+import { TripChangesController } from './trip-changes.controller';
+import { TripChangesService } from './trip-changes.service';
 
 @Module({
   exports: [BookingService],
@@ -18,6 +20,7 @@ import { SalesService } from './sales.service';
     RefundController,
     BoardingController,
     SalesController,
+    TripChangesController,
   ],
   providers: [
     BookingService,
@@ -27,6 +30,7 @@ import { SalesService } from './sales.service';
     BookingCancellationService,
     BoardingService,
     SalesService,
+    TripChangesService,
   ],
 })
 export class BookingModule {}
