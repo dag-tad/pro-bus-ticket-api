@@ -29,7 +29,12 @@ import {
 } from 'src/common/ethiopian-phone';
 import { ScopeActor, companyScopeOf } from 'src/common/company-scope';
 import { buildPaginatedResponse, toSkipTake } from 'src/common/pagination';
-import { sendSMS } from 'src/util/send-message';
+import {
+  OutboxItem,
+  deliverQueued,
+  queueSms,
+  sendAndLog,
+} from 'src/notification/outbox';
 import { formatDateTime } from 'src/util/format-date';
 import { BookingService, LockedBooking } from './booking.service';
 import { SeatInventoryService } from './seat-inventory.service';
@@ -83,7 +88,7 @@ export type TripCancellationResult = {
   refundTotal: string;
 };
 
-type Notification = { phone: string; message: string };
+type Notification = { phone: string; message: string; bookingId: string };
 
 export type CancellationResult = {
   bookingReference: string;
@@ -227,8 +232,10 @@ export class BookingCancellationService {
         booking.status === DbBookingStatus.confirmed)
     ) {
       const code = await this.cancelCodes.issue(ref);
-      // sendSMS never throws (F09) and logs its own failures.
-      void sendSMS(
+      // Never throws (F09); recorded without the code (F44).
+      void sendAndLog(
+        this.prisma,
+        'code',
         booking.contactPhone,
         `Your code to cancel booking ${ref} is ${code}. It expires in 5 minutes.`,
       );
@@ -268,8 +275,10 @@ export class BookingCancellationService {
     const booking = await this.findSellerBooking(seller.companyId, ref);
     await this.salesCancelCodes.allowRequest(ref);
     const code = await this.salesCancelCodes.issue(ref);
-    // sendSMS never throws (F09) and logs its own failures.
-    void sendSMS(
+    // Never throws (F09); recorded without the code (F44).
+    void sendAndLog(
+      this.prisma,
+      'code',
       booking.contactPhone!,
       `${booking.trip.company.name} staff asked to cancel your booking ${ref}. If you agree, give them this code: ${code}. It expires in 5 minutes.`,
     );
@@ -368,7 +377,9 @@ export class BookingCancellationService {
     const refund = await this.findCollectable(actor, ref, phone);
     await this.collectCodes.allowRequest(ref);
     const code = await this.collectCodes.issue(ref);
-    void sendSMS(
+    void sendAndLog(
+      this.prisma,
+      'code',
       refund.booking.contactPhone!,
       `Your code to collect refund ${ref} of ${formatDecimal(refund.refundAmount)} ETB from ${refund.booking.trip.company.name} is ${code}. Give it to the staff only at the counter. It expires in 5 minutes.`,
     );
@@ -493,6 +504,7 @@ export class BookingCancellationService {
     cancelledById?: string,
   ): Promise<CancellationResult> {
     const notifications: Notification[] = [];
+    let outbox: OutboxItem[] = [];
     const reason =
       channel === 'sales' ? CANCELLED_BY_SALES : CANCELLED_BY_BOOKER;
 
@@ -752,6 +764,7 @@ export class BookingCancellationService {
       const company = booking.trip.company.name;
       if (booking.contactPhone) {
         notifications.push({
+          bookingId: bookingId,
           phone: booking.contactPhone,
           message: nothingDue
             ? `Booking ${booking.bookingReference}: seat(s) ${cancelledSeats.join(', ')} cancelled. No refund is due under the cancellation policy.`
@@ -762,11 +775,18 @@ export class BookingCancellationService {
         const own = p.passenger.phoneNumber?.trim();
         if (own && own !== booking.contactPhone) {
           notifications.push({
+            bookingId: bookingId,
             phone: own,
             message: `Dear ${p.passenger.fullName}. Your ticket no. ${p.ticketNumber ?? '-'} for seat ${p.seatNumber} (booking ${booking.bookingReference}) has been cancelled.`,
           });
         }
       }
+
+      // F44: recorded with the cancellation; sent after commit.
+      outbox = await queueSms(
+        tx,
+        notifications.map((n) => ({ ...n, kind: 'cancellation' as const })),
+      );
 
       return {
         bookingReference: booking.bookingReference,
@@ -785,15 +805,13 @@ export class BookingCancellationService {
       };
     }, TX_OPTIONS);
 
-    for (const n of notifications) {
-      void sendSMS(n.phone, n.message).then((sent) => {
-        if (!sent) {
-          this.logger.error(
-            `Cancellation SMS failed for booking ${result.bookingReference}`,
-          );
-        }
-      });
-    }
+    void deliverQueued(this.prisma, outbox).then((sent) => {
+      if (sent < outbox.length) {
+        this.logger.error(
+          `Cancellation SMS failed for booking ${result.bookingReference}; it will be retried`,
+        );
+      }
+    });
     return result;
   }
 
@@ -820,6 +838,7 @@ export class BookingCancellationService {
     const why = reason?.trim() ? reason.trim() : null;
     const bookingReason = why ? `${TRIP_CANCELLED}: ${why}` : TRIP_CANCELLED;
     const notifications: Notification[] = [];
+    let outbox: OutboxItem[] = [];
 
     const result = await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM trips WHERE id = ${tripId}::uuid FOR UPDATE`;
@@ -912,6 +931,7 @@ export class BookingCancellationService {
           unpaid += 1;
           if (booking.contactPhone) {
             notifications.push({
+              bookingId: locked.id,
               phone: booking.contactPhone,
               message: `${company} cancelled the trip ${journey}. Your unpaid booking ${booking.bookingReference} is cancelled; do not pay for it.`,
             });
@@ -1004,6 +1024,7 @@ export class BookingCancellationService {
         });
         if (booking.contactPhone) {
           notifications.push({
+            bookingId: locked.id,
             phone: booking.contactPhone,
             message: nothingDue
               ? `${company} cancelled the trip ${journey}. Booking ${booking.bookingReference} is cancelled.`
@@ -1014,12 +1035,23 @@ export class BookingCancellationService {
           const own = p.passenger.phoneNumber?.trim();
           if (own && own !== booking.contactPhone) {
             notifications.push({
+              bookingId: locked.id,
               phone: own,
               message: `Dear ${p.passenger.fullName}. ${company} cancelled the trip ${journey}. Your ticket no. ${p.ticketNumber ?? '-'} for seat ${p.seatNumber} (booking ${booking.bookingReference}) is cancelled.`,
             });
           }
         }
       }
+
+      // F44: recorded with the trip cancellation; sent after commit.
+      outbox = await queueSms(
+        tx,
+        notifications.map((n) => ({
+          ...n,
+          kind: 'cancellation' as const,
+          tripId,
+        })),
+      );
 
       await tx.trip.update({
         where: { id: tripId },
@@ -1042,13 +1074,13 @@ export class BookingCancellationService {
       };
     }, TX_OPTIONS);
 
-    for (const n of notifications) {
-      void sendSMS(n.phone, n.message).then((sent) => {
-        if (!sent) {
-          this.logger.error(`Trip cancellation SMS failed for trip ${tripId}`);
-        }
-      });
-    }
+    void deliverQueued(this.prisma, outbox).then((sent) => {
+      if (sent < outbox.length) {
+        this.logger.error(
+          `Trip cancellation SMS failed for trip ${tripId}; it will be retried`,
+        );
+      }
+    });
     return result;
   }
 

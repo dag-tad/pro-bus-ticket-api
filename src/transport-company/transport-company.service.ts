@@ -15,7 +15,7 @@ import { PaginatedResponse } from 'src/interfaces/paginatedResponse.interface';
 import { CompanyStatus } from 'src/enums/transport-company.enum';
 import { generateOtp } from 'src/auth/auth.service';
 import * as bcrypt from 'bcrypt';
-import { sendSMS } from 'src/util/send-message';
+import { sendAndLog } from 'src/notification/outbox';
 import { UpdateTransportCompanyDTO } from 'src/dto/update-transport-company.dto';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { Prisma } from 'src/generated/prisma/client';
@@ -256,7 +256,10 @@ export class TransportCompanyService {
       });
 
       // Sent after the commit (TypeORM sent it before the transaction committed).
-      void sendSMS(
+      // F44: recorded without the password.
+      void sendAndLog(
+        this.prisma,
+        'password',
         data.phone,
         `Dear ${data.firstName} ${data.lastName}. Your password is ${otp.toString()}. Please login to our system and change your password before doing anything. `,
       );

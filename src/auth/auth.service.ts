@@ -16,7 +16,7 @@ import { createHash, randomInt, randomBytes, timingSafeEqual } from 'crypto';
 import { REDIS_CLIENT } from '../redis/redis.provider';
 import Redis from 'ioredis';
 import { PrismaService } from '../prisma/prisma.service';
-import { sendSMS } from '../util/send-message';
+import { sendAndLog } from 'src/notification/outbox';
 import { Prisma, type User } from '../generated/prisma/client';
 import { Realm, Role } from '../generated/prisma/enums';
 import {
@@ -230,7 +230,10 @@ export class AuthService {
       await this.redis.set(loginOtpKey(user.id), otp, 'EX', LOGIN_OTP_TTL_S);
       await this.redis.del(loginOtpAttemptsKey(user.id));
 
-      const sent = await sendSMS(
+      // F44: recorded without the code.
+      const sent = await sendAndLog(
+        this.prisma,
+        'code',
         user.phone,
         `Your one time password is ${otp}. Use this to login`,
       );
@@ -527,7 +530,9 @@ export class AuthService {
       );
       await this.redis.del(`auth:reset-password-otp-attempts:user:${user.id}`);
       // sendSMS never throws (F09) and logs its own failures.
-      void sendSMS(
+      void sendAndLog(
+        this.prisma,
+        'code',
         user.phone,
         `Your one time password is ${otp}. Use this to reset your password`,
       );
@@ -671,13 +676,15 @@ export class AuthService {
     const user = await this.findSignUpUser(phone);
     if (user && !claimable(user)) {
       // sendSMS never throws (F09) and logs its own failures.
-      void sendSMS(phone, REGISTER_ALREADY_SMS);
+      void sendAndLog(this.prisma, 'code', phone, REGISTER_ALREADY_SMS);
     } else {
       const otp = generateOtp();
       // A new code replaces the previous one and gets fresh attempts.
       await this.redis.set(registerOtpKey(phone), otp, 'EX', RESET_OTP_TTL_S);
       await this.redis.del(registerOtpAttemptsKey(phone));
-      void sendSMS(
+      void sendAndLog(
+        this.prisma,
+        'code',
         phone,
         `Your sign-up code is ${otp}. It expires in 5 minutes.`,
       );

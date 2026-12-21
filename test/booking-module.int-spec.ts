@@ -50,6 +50,18 @@ import { SalesBookingDto } from 'src/dto/sales.dto';
 import { SalesService } from 'src/booking/sales.service';
 import { TripChangesService } from 'src/booking/trip-changes.service';
 import { SavedPassengersService } from 'src/booking/saved-passengers.service';
+import { Reflector } from '@nestjs/core';
+import { ACCESS_KEY } from 'src/decorators/access.decorator';
+import { NotificationController } from 'src/notification/notification.controller';
+import { NotificationService } from 'src/notification/notification.service';
+import {
+  deliverDue,
+  deliverQueued,
+  queueSms,
+  sendAndLog,
+} from 'src/notification/outbox';
+import { CreateBroadcastDto } from 'src/dto/notification.dto';
+import { normalizeEthiopianPhone } from 'src/common/ethiopian-phone';
 import {
   CreateSavedPassengerDto,
   UpdateSavedPassengerDto,
@@ -1105,7 +1117,7 @@ describe('F09: a failed confirmation SMS does not affect the payment', () => {
     // the passenger SMS (which fails) and, since F28, the proxy booker's
     expect(mockedSendSMS).toHaveBeenCalledTimes(2);
     expect(errorLog).toHaveBeenCalledWith(
-      `Confirmation SMS failed for order ${orderNumber}`,
+      `Confirmation SMS failed for order ${orderNumber}; it will be retried`,
     );
     expect(
       await prisma.booking.findUniqueOrThrow({
@@ -1113,6 +1125,19 @@ describe('F09: a failed confirmation SMS does not affect the payment', () => {
         select: { status: true },
       }),
     ).toEqual({ status: 'confirmed' });
+    // F44: both recorded; the failed one is due again in a minute
+    const messages = await prisma.notification.findMany({
+      where: { bookingId: seat.bookingId! },
+      select: { status: true, attempts: true, nextAttemptAt: true },
+      orderBy: { status: 'asc' },
+    });
+    expect(messages.map((m) => [m.status, m.attempts]).sort()).toEqual([
+      ['pending', 1],
+      ['sent', 1],
+    ]);
+    const retry = messages.find((m) => m.status === 'pending')!.nextAttemptAt!;
+    expect(retry.getTime() - Date.now()).toBeGreaterThan(50_000);
+    expect(retry.getTime() - Date.now()).toBeLessThanOrEqual(60_000);
   });
 });
 
@@ -5734,6 +5759,484 @@ describe('F43: company commission on the seat fares of bookings paid online (AD0
     expect(await commissionOf({ orderNumber: online })).toMatchObject({
       type: 'percentage',
       amount: '25.00',
+    });
+  });
+});
+
+describe('F44: SMS records, retries and broadcasts (CLAUDE.md §7.6, AD07)', () => {
+  const minute = 60_000;
+  const hour = 60 * minute;
+  const company = randomUUID();
+  const trip = randomUUID();
+  const otherTrip = randomUUID();
+  const staff = [randomUUID(), randomUUID(), randomUUID()];
+  let notifications: NotificationService;
+  let refs = 0;
+
+  const failure = async (fn: () => Promise<unknown>) => {
+    const e = (await errorOf(fn)) as { status?: number; message?: string };
+    return { status: e.status, message: e.message };
+  };
+  const row = (id: string) =>
+    prisma.notification.findUniqueOrThrow({
+      where: { id },
+      select: {
+        status: true,
+        attempts: true,
+        nextAttemptAt: true,
+        sentAt: true,
+        lastError: true,
+      },
+    });
+  /** A booking message due now, as if its sender had stopped. */
+  const dueMessage = async (phone: string, text = 'Hello') =>
+    (
+      await prisma.notification.create({
+        data: {
+          kind: 'booking',
+          phone,
+          message: text,
+          nextAttemptAt: new Date(Date.now() - 1000),
+        },
+        select: { id: true },
+      })
+    ).id;
+
+  beforeAll(async () => {
+    notifications = new NotificationService(prisma);
+    await prisma.$executeRaw`
+      INSERT INTO transport_companies (id, "licenseNumber", name, "phoneNumber", region, city,
+                                       status, "commissionValue", "createdAt", "updatedAt")
+      VALUES (${company}::uuid, 'LIC-F44', 'F44 Bus', '0911111144', 'Addis Ababa', 'Addis Ababa',
+              'ACTIVE', 7.5, ${day(1)}, ${day(1)})`;
+    for (const [id, offset] of [
+      [trip, 48],
+      [otherTrip, 24 * 30],
+    ] as const) {
+      const dep = new Date(
+        Math.floor((Date.now() + offset * hour) / minute) * minute,
+      );
+      await prisma.$executeRaw`
+        INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
+                           "originTerminalId", "destinationCityId", "destinationTerminalId",
+                           "estimatedDuration", "baseFare", "currentFare", "totalSeats",
+                           "availableSeats", "bookedSeats", status, "departureTime", "arrivalTime",
+                           "createdAt", "updatedAt")
+        VALUES (${id}::uuid, ${company}::uuid, ${ids.route1}::uuid, ${ids.bus1}::uuid,
+                ${ids.driver1}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
+                ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid, 360, 500, 500, 10, 10, 0,
+                'scheduled', ${dep}, ${new Date(dep.getTime() + 6 * hour)}, ${day(5)}, ${day(5)})`;
+    }
+    // bookings on the company's trips: paid (two phones, one shared), cancelled, pending
+    const booking = async (
+      tripId: string,
+      status: string,
+      contactPhone: string,
+      seats: { seat: string; phone: string | null; cancelled?: boolean }[],
+    ) => {
+      const id = randomUUID();
+      const ref = `BT-F44${String(++refs).padStart(5, '0')}`;
+      await prisma.$executeRaw`
+        INSERT INTO bookings (id, "tripId", status, "bookingType", fare, "platformFee",
+                              "totalAmount", "bookingReference", "contactPhone", "contactName")
+        VALUES (${id}::uuid, ${tripId}::uuid, ${status}::bookings_status_enum, 'proxy',
+                500, 0, 500, ${ref}, ${contactPhone}, 'F44 Contact')`;
+      for (const s of seats) {
+        const seatId = randomUUID();
+        const passengerId = randomUUID();
+        await prisma.$executeRaw`
+          INSERT INTO trip_seats (id, "tripId", "seatNumber", status, "bookingId")
+          VALUES (${seatId}::uuid, ${tripId}::uuid, ${s.seat},
+                  ${status === 'pending' ? 'HELD' : status === 'cancelled' ? 'AVAILABLE' : 'BOOKED'}::trip_seats_status_enum,
+                  ${status === 'cancelled' ? null : id}::uuid)`;
+        await prisma.$executeRaw`
+          INSERT INTO passengers (id, "fullName", "phoneNumber") VALUES (${passengerId}::uuid, 'F44 P', ${s.phone})`;
+        await prisma.$executeRaw`
+          INSERT INTO booking_passengers ("bookingId", "passengerId", "tripSeatId", "tripId",
+                                          "seatNumber", "totalAmount", "cancelledAt")
+          VALUES (${id}::uuid, ${passengerId}::uuid, ${seatId}::uuid, ${tripId}::uuid, ${s.seat}, 500,
+                  ${s.cancelled ? new Date() : null})`;
+      }
+    };
+    await booking(trip, 'confirmed', '0978004401', [
+      { seat: '1', phone: '0978004411' },
+      { seat: '2', phone: null }, // the contact's phone
+      { seat: '3', phone: '+251978004411' }, // the same number again
+      { seat: '4', phone: '0978004412', cancelled: true },
+    ]);
+    await booking(trip, 'cancelled', '0978004402', [
+      { seat: '5', phone: '0978004413' },
+    ]);
+    await booking(trip, 'pending', '0978004403', [
+      { seat: '6', phone: '0978004414' },
+    ]);
+    await booking(otherTrip, 'confirmed', '0978004404', [
+      { seat: '1', phone: null },
+    ]);
+    await prisma.user.createMany({
+      data: staff.map((id, i) => ({
+        id,
+        firstName: 'F44',
+        lastName: 'Staff',
+        phone: `097800442${i}`,
+        role: 'SALES' as never,
+        realm: 'TRANSPORT_COMPANY' as never,
+        companyId: company,
+        enabled: i < 2,
+      })),
+    });
+  });
+
+  afterEach(() => {
+    mockedSendSMS.mockReset();
+    mockedSendSMS.mockImplementation(() => Promise.resolve(true));
+  });
+
+  it('booking messages are written with the change that causes them; a rolled-back change has none', async () => {
+    // the earlier flows of this suite: confirmations, cancellations, trip cancellation, schedule changes
+    const kinds = await prisma.notification.groupBy({
+      by: ['kind'],
+      where: { bookingId: { not: null } },
+      _count: { _all: true },
+    });
+    expect(kinds.map((k) => k.kind).sort()).toEqual([
+      'booking',
+      'cancellation',
+      'schedule_change',
+    ]);
+    expect(
+      await prisma.notification.count({
+        where: {
+          kind: { in: ['booking', 'cancellation', 'schedule_change'] },
+          message: null,
+        },
+      }),
+    ).toBe(0);
+
+    const phone = '0978004431';
+    await errorOf(() =>
+      prisma.$transaction(async (tx) => {
+        await queueSms(tx, [{ kind: 'booking', phone, message: 'Ticket' }]);
+        throw new Error('rolled back');
+      }),
+    );
+    expect(await prisma.notification.count({ where: { phone } })).toBe(0);
+
+    // queued: leased to the sender, then sent
+    const items = await prisma.$transaction((tx) =>
+      queueSms(tx, [
+        { kind: 'booking', phone: '+251978004431', message: 'Ticket' },
+      ]),
+    );
+    const queued = await row(items[0].id);
+    expect(queued.status).toBe('pending');
+    expect(queued.nextAttemptAt!.getTime() - Date.now()).toBeGreaterThan(
+      minute,
+    );
+    expect(await deliverDue(prisma, 100)).toEqual({ claimed: 0, sent: 0 });
+    expect(await deliverQueued(prisma, items)).toBe(1);
+    expect(mockedSendSMS).toHaveBeenCalledWith(phone, 'Ticket');
+    expect(await row(items[0].id)).toMatchObject({
+      status: 'sent',
+      attempts: 1,
+      nextAttemptAt: null,
+      lastError: null,
+    });
+  });
+
+  it('a message is tried 5 times, at +1, +5, +15 and +60 min, then failed', async () => {
+    // messages left pending by earlier tests would become due as time moves on
+    await prisma.notification.updateMany({
+      where: { status: 'pending' },
+      data: { status: 'failed', nextAttemptAt: null },
+    });
+    const id = await dueMessage('0978004432');
+    mockedSendSMS.mockImplementation(() => Promise.resolve(false));
+    let now = new Date(Date.now() + 1000);
+    for (const [attempt, wait] of [
+      [1, 1],
+      [2, 5],
+      [3, 15],
+      [4, 60],
+    ]) {
+      expect((await deliverDue(prisma, 100, now)).claimed).toBe(1);
+      const r = await row(id);
+      expect(r).toMatchObject({ status: 'pending', attempts: attempt });
+      const delay = r.nextAttemptAt!.getTime() - Date.now();
+      expect(delay).toBeGreaterThan(wait * minute - 30_000);
+      expect(delay).toBeLessThanOrEqual(wait * minute);
+      // not due before then
+      expect((await deliverDue(prisma, 100, now)).claimed).toBe(0);
+      now = new Date(r.nextAttemptAt!.getTime() + 1000);
+    }
+    expect((await deliverDue(prisma, 100, now)).claimed).toBe(1);
+    expect(await row(id)).toMatchObject({
+      status: 'failed',
+      attempts: 5,
+      nextAttemptAt: null,
+      lastError: 'The SMS provider did not accept the message.',
+    });
+    expect(
+      (await deliverDue(prisma, 100, new Date(now.getTime() + 10 * hour)))
+        .claimed,
+    ).toBe(0);
+    expect(mockedSendSMS).toHaveBeenCalledTimes(5);
+  });
+
+  it('two schedulers at once send a due message once', async () => {
+    const id = await dueMessage('0978004433');
+    let release!: () => void;
+    mockedSendSMS.mockImplementation(
+      () => new Promise((resolve) => (release = () => resolve(true))),
+    );
+    const first = deliverDue(prisma, 100);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const second = await deliverDue(prisma, 100);
+    release();
+    expect([(await first).claimed, second.claimed]).toEqual([1, 0]);
+    expect(mockedSendSMS).toHaveBeenCalledTimes(1);
+    expect((await row(id)).status).toBe('sent');
+  });
+
+  it('codes and passwords: recorded without their text, never retried or resent', async () => {
+    mockedSendSMS.mockImplementationOnce(() => Promise.resolve(false));
+    expect(
+      await sendAndLog(prisma, 'code', '+251978004434', 'Your code is 123456'),
+    ).toBe(false);
+    expect(
+      await sendAndLog(prisma, 'password', '0978004434', 'Your password is x'),
+    ).toBe(true);
+    const rows = await prisma.notification.findMany({
+      where: { phone: '0978004434' },
+      select: {
+        id: true,
+        kind: true,
+        message: true,
+        status: true,
+        nextAttemptAt: true,
+      },
+      orderBy: { kind: 'asc' },
+    });
+    expect(
+      rows.map((r) => ({
+        kind: r.kind,
+        message: r.message,
+        status: r.status,
+        nextAttemptAt: r.nextAttemptAt,
+      })),
+    ).toEqual([
+      { kind: 'code', message: null, status: 'failed', nextAttemptAt: null },
+      { kind: 'password', message: null, status: 'sent', nextAttemptAt: null },
+    ]);
+    expect(await failure(() => notifications.resend(rows[0].id))).toEqual({
+      status: 409,
+      message:
+        'One-time codes and passwords are never resent; the user can ask for a new one.',
+    });
+    // the auth flows record theirs the same way
+    expect(
+      await prisma.notification.count({
+        where: { kind: { in: ['code', 'password'] }, message: { not: null } },
+      }),
+    ).toBe(0);
+  });
+
+  it('the super admin lists messages and resends a failed one', async () => {
+    const id = await dueMessage('0978004435', 'Your ticket');
+    mockedSendSMS.mockImplementation(() => Promise.resolve(false));
+    for (let i = 0; i < 5; i++) {
+      await deliverDue(prisma, 100, new Date(Date.now() + (i + 1) * 2 * hour));
+    }
+    expect((await row(id)).status).toBe('failed');
+
+    const listed = await notifications.list({
+      page: 1,
+      limit: 10,
+      status: 'failed',
+      phone: '+251978004435',
+    });
+    expect(
+      listed.data.map((n) => [n.id, n.kind, n.message, n.attempts]),
+    ).toEqual([[id, 'booking', 'Your ticket', 5]]);
+
+    mockedSendSMS.mockImplementation(() => Promise.resolve(true));
+    expect(await notifications.resend(id)).toMatchObject({
+      id,
+      status: 'sent',
+      attempts: 1,
+    });
+    expect(await failure(() => notifications.resend(id))).toEqual({
+      status: 409,
+      message: 'Only a failed message can be resent.',
+    });
+    expect(await failure(() => notifications.resend(randomUUID()))).toEqual({
+      status: 404,
+      message: 'Message not found.',
+    });
+  });
+
+  it('broadcast audiences: one message per mobile number, due at once', async () => {
+    const phonesOf = async (broadcastId: string) =>
+      (
+        await prisma.notification.findMany({
+          where: { broadcastId },
+          select: { phone: true, status: true, kind: true, message: true },
+        })
+      )
+        .map((n) => {
+          expect(n).toMatchObject({
+            status: 'pending',
+            kind: 'broadcast',
+            message: 'Notice',
+          });
+          return n.phone;
+        })
+        .sort();
+
+    // paid seats of the trip: own phone, else the contact; once per number
+    const tripCast = await notifications.broadcast(ids.admin, {
+      segment: 'trip_passengers',
+      tripId: trip,
+      message: '  Notice ',
+    });
+    expect(tripCast).toMatchObject({
+      segment: 'trip_passengers',
+      tripId: trip,
+      recipientCount: 2,
+    });
+    expect(await phonesOf(tripCast.id)).toEqual(['0978004401', '0978004411']);
+
+    // the contacts of paid bookings, optionally by departure day
+    const all = await notifications.broadcast(ids.admin, {
+      segment: 'company_customers',
+      companyId: company,
+      message: 'Notice',
+    });
+    expect(await phonesOf(all.id)).toEqual(['0978004401', '0978004404']);
+    const soon = ethiopianDayOf(new Date(Date.now() + 48 * hour));
+    const dated = await notifications.broadcast(ids.admin, {
+      segment: 'company_customers',
+      companyId: company,
+      from: soon,
+      to: soon,
+      message: 'Notice',
+    });
+    expect(dated).toMatchObject({
+      fromDate: soon,
+      toDate: soon,
+      recipientCount: 1,
+    });
+    expect(await phonesOf(dated.id)).toEqual(['0978004401']);
+
+    // enabled staff of the company
+    const staffCast = await notifications.broadcast(ids.admin, {
+      segment: 'company_staff',
+      companyId: company,
+      message: 'Notice',
+    });
+    expect(await phonesOf(staffCast.id)).toEqual(['0978004420', '0978004421']);
+
+    // every enabled passenger account
+    const passengers = await prisma.user.findMany({
+      where: { enabled: true, realm: { in: ['PASSANGER', 'PROXY_BOOKER'] } },
+      select: { phone: true },
+    });
+    const everyone = await notifications.broadcast(ids.admin, {
+      segment: 'all_passengers',
+      message: 'Notice',
+    });
+    expect(everyone.recipientCount).toBe(
+      new Set(passengers.map((p) => normalizeEthiopianPhone(p.phone))).size,
+    );
+    expect(everyone.recipientCount).toBeGreaterThan(0);
+
+    // the scheduler sends them
+    const sent = await deliverDue(prisma, 1000);
+    expect(sent.sent).toBeGreaterThanOrEqual(7);
+    const list = await notifications.listBroadcasts({ page: 1, limit: 2 });
+    expect(list.meta.totalItems).toBe(5);
+    expect(list.data[0]).toMatchObject({
+      id: everyone.id,
+      createdById: ids.admin,
+      sent: everyone.recipientCount,
+      pending: 0,
+      failed: 0,
+    });
+  });
+
+  it('broadcast: missing or unknown targets, bad dates, nobody to send to', async () => {
+    const send = (dto: Partial<CreateBroadcastDto>) =>
+      failure(() =>
+        notifications.broadcast(ids.admin, {
+          message: 'Notice',
+          ...dto,
+        } as CreateBroadcastDto),
+      );
+    expect(await send({ segment: 'trip_passengers' })).toEqual({
+      status: 400,
+      message: 'tripId is required for trip_passengers.',
+    });
+    expect(
+      await send({ segment: 'trip_passengers', tripId: randomUUID() }),
+    ).toEqual({
+      status: 404,
+      message: 'Trip not found.',
+    });
+    expect(await send({ segment: 'company_customers' })).toEqual({
+      status: 400,
+      message: 'companyId is required for company_customers.',
+    });
+    expect(
+      await send({ segment: 'company_staff', companyId: randomUUID() }),
+    ).toEqual({
+      status: 404,
+      message: 'Transport company not found.',
+    });
+    expect(
+      await send({
+        segment: 'company_customers',
+        companyId: company,
+        from: '2026-02-30',
+      }),
+    ).toEqual({ status: 400, message: 'from and to must be real dates.' });
+    expect(
+      await send({
+        segment: 'company_customers',
+        companyId: company,
+        from: '2026-12-31',
+        to: '2026-12-01',
+      }),
+    ).toEqual({ status: 400, message: 'from must not be after to.' });
+    expect(
+      await send({
+        segment: 'company_customers',
+        companyId: company,
+        from: '2020-01-01',
+        to: '2020-01-02',
+      }),
+    ).toEqual({ status: 400, message: 'No one to send to.' });
+    expect(await send({ segment: 'all_passengers', message: '   ' })).toEqual({
+      status: 400,
+      message: 'message must not be empty.',
+    });
+    const problems = async (dto: object) =>
+      (await validate(plainToInstance(CreateBroadcastDto, dto))).map(
+        (e) => e.property,
+      );
+    expect(
+      await problems({
+        segment: 'everyone',
+        message: 'x'.repeat(460),
+        tripId: 'x',
+      }),
+    ).toEqual(['segment', 'message', 'tripId']);
+  });
+
+  it('the routes require the SYSTEM realm and the SUPER_ADMIN role', () => {
+    expect(new Reflector().get(ACCESS_KEY, NotificationController)).toEqual({
+      realms: ['SYSTEM'],
+      roles: ['SUPER_ADMIN'],
+      mode: 'AND',
     });
   });
 });

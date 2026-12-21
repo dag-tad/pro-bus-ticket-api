@@ -109,6 +109,7 @@ model Booking {
   ratings              CompanyRating[]
   payments             Payment[]
   ratingRequests       RatingRequest[]
+  notifications        Notification[]
   refunds              Refund[]
   tripSeats            TripSeat[]
 
@@ -585,6 +586,7 @@ model TransportCompany {
   drivers                 Driver[]
   platformFees            PlatformFee[]
   ratingRequests          RatingRequest[]
+  broadcasts              Broadcast[]
   routes                  Route[]
   approvedBy              User?                @relation("CompanyApprovedBy", fields: [approvedById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_08f27bec14e170111fb61e0302f")
   updatedBy               User?                @relation("CompanyUpdatedBy", fields: [updatedById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_b3b351bb494011fd4046da528ec")
@@ -662,6 +664,8 @@ model Trip {
   bookings                 Booking[]
   bookingPassengers        BookingPassenger[]
   ratingRequests           RatingRequest[]
+  notifications            Notification[]
+  broadcasts               Broadcast[]
   tripCancellationPolicies TripCancellationPolicy[]
   tripSeats                TripSeat[]
   destinationCity          City                     @relation("TripDestinationCity", fields: [destinationCityId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_2170f3d64d7e1c0750816b62464")
@@ -721,6 +725,7 @@ model User {
   platformSettings    PlatformSetting[]
   refundRequests      Refund[]
   savedPassengers     SavedPassenger[]   @relation("SavedPassengerOwner")
+  broadcasts          Broadcast[]        @relation("BroadcastCreatedBy")
   updatedRoutes       Route[]            @relation("RouteUpdatedBy")
   createdRoutes       Route[]            @relation("RouteCreatedBy")
   approvedCompanies   TransportCompany[] @relation("CompanyApprovedBy")
@@ -962,4 +967,88 @@ enum Role {
   SALES
 
   @@map("users_role_enum")
+}
+
+/// F44 (CLAUDE.md §7.6): every SMS the platform sends. Booking messages are written in the
+/// transaction that causes them (an outbox), sent after commit and retried by the scheduler:
+/// up to 5 attempts at +1, +5, +15 and +60 min, then failed. One-time codes and account
+/// passwords are recorded without their text and never retried. "sent" means the provider
+/// accepted the message (there are no delivery reports).
+model Notification {
+  id            String             @id(map: "PK_notifications") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  kind          NotificationKind
+  /// Stored as 09… / 07… where it is an Ethiopian mobile number.
+  phone         String             @db.VarChar
+  /// Null for one-time codes and passwords: their text is never stored.
+  message       String?
+  status        NotificationStatus @default(pending)
+  attempts      Int                @default(0)
+  /// When the next attempt is due (also a short lease while one is in progress); null once sent or failed.
+  nextAttemptAt DateTime?          @db.Timestamptz(6)
+  lastError     String?            @db.VarChar(200)
+  sentAt        DateTime?          @db.Timestamptz(6)
+  bookingId     String?            @db.Uuid
+  tripId        String?            @db.Uuid
+  broadcastId   String?            @db.Uuid
+  createdAt     DateTime           @default(now()) @db.Timestamptz(6)
+  updatedAt     DateTime           @default(now()) @updatedAt @db.Timestamptz(6)
+  booking       Booking?           @relation(fields: [bookingId], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "FK_notifications_bookingId")
+  trip          Trip?              @relation(fields: [tripId], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "FK_notifications_tripId")
+  broadcast     Broadcast?         @relation(fields: [broadcastId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "FK_notifications_broadcastId")
+
+  @@index([status, nextAttemptAt], map: "IDX_notifications_status_nextAttemptAt")
+  @@index([bookingId], map: "IDX_notifications_bookingId")
+  @@index([tripId], map: "IDX_notifications_tripId")
+  @@index([broadcastId], map: "IDX_notifications_broadcastId")
+  @@index([phone], map: "IDX_notifications_phone")
+  @@map("notifications")
+}
+
+/// F44 (AD07): a broadcast SMS from the super admin to one audience.
+model Broadcast {
+  id             String            @id(map: "PK_broadcasts") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  segment        BroadcastSegment
+  message        String
+  tripId         String?           @db.Uuid
+  companyId      String?           @db.Uuid
+  /// company_customers: Ethiopian days of the trip departure, inclusive.
+  fromDate       String?           @db.VarChar(10)
+  toDate         String?           @db.VarChar(10)
+  recipientCount Int
+  createdById    String            @db.Uuid
+  createdAt      DateTime          @default(now()) @db.Timestamptz(6)
+  trip           Trip?             @relation(fields: [tripId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_broadcasts_tripId")
+  company        TransportCompany? @relation(fields: [companyId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_broadcasts_companyId")
+  createdBy      User              @relation("BroadcastCreatedBy", fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_broadcasts_createdById")
+  notifications  Notification[]
+
+  @@map("broadcasts")
+}
+
+enum NotificationKind {
+  booking
+  cancellation
+  schedule_change
+  broadcast
+  code
+  password
+
+  @@map("notifications_kind_enum")
+}
+
+enum NotificationStatus {
+  pending
+  sent
+  failed
+
+  @@map("notifications_status_enum")
+}
+
+enum BroadcastSegment {
+  all_passengers
+  trip_passengers
+  company_customers
+  company_staff
+
+  @@map("broadcasts_segment_enum")
 }

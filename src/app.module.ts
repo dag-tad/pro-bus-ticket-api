@@ -30,6 +30,7 @@ import { BookingModule } from './booking/booking.module';
 import { CancellationPolicyModule } from './cancellation-policy/cancellation-policy.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { PlatformFeeModule } from './platform-fee/platform-fee.module';
+import { NotificationModule } from './notification/notification.module';
 import { PrismaExceptionFilter } from './common/prisma-exception.filter';
 
 @Module({
@@ -39,7 +40,7 @@ import { PrismaExceptionFilter } from './common/prisma-exception.filter';
       isGlobal: true,
       load: [configuration],
     }),
-    // Timed jobs (expired seat holds, F07).
+    // Timed jobs (expired seat holds, F07; SMS retries, F44).
     ScheduleModule.forRoot(),
     PrismaModule,
     AuthModule,
@@ -55,6 +56,8 @@ import { PrismaExceptionFilter } from './common/prisma-exception.filter';
     BookingModule,
     CancellationPolicyModule,
     PlatformFeeModule,
+    // SMS records, retries and broadcasts (F44).
+    NotificationModule,
   ],
   controllers: [AppController],
   providers: [

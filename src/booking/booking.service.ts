@@ -20,7 +20,6 @@ import { BookingStatus } from 'src/enums/booking-status.enum';
 import { BookingType } from 'src/enums/booking-type.enum';
 import { TripSeatStatus } from 'src/enums/trip-seat-status.enum';
 import { TripStatus } from 'src/enums/trip-status.enum';
-import { sendSMS } from 'src/util/send-message';
 import { Prisma } from 'src/generated/prisma/client';
 import {
   BookingStatus as DbBookingStatus,
@@ -64,6 +63,7 @@ import {
 } from './booking-reference';
 import { BookingLookupLimiter } from './lookup-limiter';
 import { SavedPassengersService } from './saved-passengers.service';
+import { OutboxItem, deliverQueued, queueSms } from 'src/notification/outbox';
 import { MyBookingsQueryDto } from 'src/dto/saved-passenger.dto';
 import {
   assertNoPassengerOverlap,
@@ -737,7 +737,7 @@ export class BookingService {
 
     const now = new Date();
     const expiresAt = new Date(now.getTime() + 10 * 60 * 1000); // 10 minutes from now
-    const notifications: PendingNotification[] = [];
+    const outbox: OutboxItem[] = [];
 
     // ---------------------------------------------------
     // Transaction 1: hold the seats. Short; no external calls inside.
@@ -904,7 +904,7 @@ export class BookingService {
               status: BookingStatus.PENDING,
               tripId: trip.id,
             },
-            notifications,
+            outbox,
           );
           if (outcome !== 'confirmed') {
             throw new ConflictException(
@@ -919,7 +919,7 @@ export class BookingService {
     );
 
     if (cash) {
-      this.sendNotifications(notifications, `cash booking ${bookingId}`);
+      this.sendNotifications(outbox, `cash booking ${bookingId}`);
       return {
         booking: {
           id: bookingId,
@@ -1195,7 +1195,7 @@ export class BookingService {
       return { received: true, outcome: 'unmatched' };
     }
 
-    const notifications: PendingNotification[] = [];
+    const outbox: OutboxItem[] = [];
 
     let outcome: PaymentCallbackOutcome;
     try {
@@ -1225,7 +1225,7 @@ export class BookingService {
         const booking = bookings[0];
 
         if (status === 'PAID') {
-          return this.applyPaidCallback(tx, booking, notifications);
+          return this.applyPaidCallback(tx, booking, outbox);
         }
 
         if (status === 'FAILED') {
@@ -1257,26 +1257,23 @@ export class BookingService {
     }
 
     // Side effects only after the transaction has committed.
-    this.sendNotifications(notifications, `order ${billRefNo}`);
+    this.sendNotifications(outbox, `order ${billRefNo}`);
 
     return { received: true, outcome };
   }
 
   /**
-   * Sends confirmation SMS after their transaction has committed. sendSMS
-   * never throws (F09); a failure is logged with `label` for follow-up.
+   * Sends the confirmation SMS its transaction recorded (F44), after commit.
+   * Never throws (F09); one not accepted is retried by the scheduler.
    */
-  private sendNotifications(
-    notifications: PendingNotification[],
-    label: string,
-  ): void {
-    for (const notification of notifications) {
-      void sendSMS(notification.phone, notification.message).then((sent) => {
-        if (!sent) {
-          this.logger.error(`Confirmation SMS failed for ${label}`);
-        }
-      });
-    }
+  private sendNotifications(outbox: OutboxItem[], label: string): void {
+    void deliverQueued(this.prisma, outbox).then((sent) => {
+      if (sent < outbox.length) {
+        this.logger.error(
+          `Confirmation SMS failed for ${label}; it will be retried`,
+        );
+      }
+    });
   }
 
   // ---------------------------------------------------------
@@ -1287,8 +1284,9 @@ export class BookingService {
   private async applyPaidCallback(
     tx: Tx,
     booking: LockedBooking,
-    notifications: PendingNotification[],
+    outbox: OutboxItem[],
   ): Promise<PaymentCallbackOutcome> {
+    const notifications: PendingNotification[] = [];
     // Idempotent: a repeated PAID callback changes nothing and sends nothing.
     // `completed` is how paid bookings were stored before this fix.
     if (
@@ -1470,6 +1468,19 @@ export class BookingService {
         message: `Your booking ${bookingReference} is confirmed: ${bookingPassengers.length} seat(s) (${seatList}) with ${confirmedTrip.company.name}, ${confirmedTrip.originCity.cityName} -> ${confirmedTrip.destinationCity.cityName}. Each passenger gets their ticket by SMS.`,
       });
     }
+
+    // F44: recorded with the confirmation; sent after commit.
+    outbox.push(
+      ...(await queueSms(
+        tx,
+        notifications.map((n) => ({
+          ...n,
+          kind: 'booking' as const,
+          bookingId: booking.id,
+          tripId: booking.tripId,
+        })),
+      )),
+    );
 
     return 'confirmed';
   }

@@ -18,7 +18,7 @@ import { parsePlatformDateTime } from 'src/common/ethiopian-time';
 import { TripStatus } from 'src/enums/trip-status.enum';
 import { UpdateTripDto } from 'src/dto/update-trip.dto';
 import { seatNumbersOf } from 'src/trip/trip.service';
-import { sendSMS } from 'src/util/send-message';
+import { OutboxItem, deliverQueued, queueSms } from 'src/notification/outbox';
 import { formatDateTime } from 'src/util/format-date';
 import { SeatInventoryService } from './seat-inventory.service';
 
@@ -46,7 +46,7 @@ const ACTIVE_BOOKINGS: DbBookingStatus[] = [
   DbBookingStatus.confirmed,
 ];
 
-type Notification = { phone: string; message: string };
+type Notification = { phone: string; message: string; bookingId: string };
 
 /**
  * Trip edits and deletion by the trip's company (audit F40, user decisions):
@@ -76,6 +76,7 @@ export class TripChangesService {
       throw new BadRequestException('Nothing to change.');
     }
     const notifications: Notification[] = [];
+    let outbox: OutboxItem[] = [];
 
     const updated = await this.prisma.$transaction(async (tx) => {
       // Bookings take a key-share lock on the trip (F40): none starts or ends
@@ -227,6 +228,7 @@ export class TripChangesService {
         for (const booking of active) {
           if (booking.contactPhone) {
             notifications.push({
+              bookingId: booking.id,
               phone: booking.contactPhone,
               message: `${company}: your trip ${journey} (booking ${booking.bookingReference}) ${when}.${offer}`,
             });
@@ -236,6 +238,7 @@ export class TripChangesService {
             const own = p.passenger.phoneNumber?.trim();
             if (own && own !== booking.contactPhone) {
               notifications.push({
+                bookingId: booking.id,
                 phone: own,
                 message: `Dear ${p.passenger.fullName}. Your trip ${journey} with ${company} (ticket no. ${p.ticketNumber ?? '-'}, seat ${p.seatNumber}) ${when}.`,
               });
@@ -244,16 +247,26 @@ export class TripChangesService {
         }
       }
 
+      // F44: recorded with the change; sent after commit.
+      outbox = await queueSms(
+        tx,
+        notifications.map((n) => ({
+          ...n,
+          kind: 'schedule_change' as const,
+          tripId,
+        })),
+      );
+
       return saved;
     }, TX_OPTIONS);
 
-    for (const n of notifications) {
-      void sendSMS(n.phone, n.message).then((ok) => {
-        if (!ok) {
-          this.logger.error(`Schedule change SMS failed for trip ${tripId}`);
-        }
-      });
-    }
+    void deliverQueued(this.prisma, outbox).then((sent) => {
+      if (sent < outbox.length) {
+        this.logger.error(
+          `Schedule change SMS failed for trip ${tripId}; it will be retried`,
+        );
+      }
+    });
     return {
       ...updated,
       baseFare: formatDecimal(updated.baseFare),

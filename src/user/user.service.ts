@@ -12,7 +12,7 @@ import { CreateUserDTO } from '../dto/create-user.dto';
 import { PaginationDto } from 'src/dto/pagination.dto';
 import { PaginatedResponse } from 'src/interfaces/paginatedResponse.interface';
 import { generateOtp } from 'src/auth/auth.service';
-import { sendSMS } from 'src/util/send-message';
+import { sendAndLog } from 'src/notification/outbox';
 import { UpdateUserDTO } from 'src/dto/update-user.dto ';
 import { ROLE } from 'src/enums/role.enum';
 import { REALM } from 'src/enums/realm.enum';
@@ -311,7 +311,10 @@ export class UserService {
       select: userPublicSelect,
     });
 
-    void sendSMS(
+    // F44: recorded without the password.
+    void sendAndLog(
+      this.prisma,
+      'password',
       user.phone,
       `Dear ${user.firstName} ${user.lastName}. Your password is ${otp.toString()}. Please login to our system and change your password before doing anything. `,
     );
