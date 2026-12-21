@@ -57,6 +57,8 @@ import {
   drawBookingReference,
 } from './booking-reference';
 import { BookingLookupLimiter } from './lookup-limiter';
+import { SavedPassengersService } from './saved-passengers.service';
+import { MyBookingsQueryDto } from 'src/dto/saved-passenger.dto';
 import {
   assertNoPassengerOverlap,
   passengerIdentities,
@@ -256,6 +258,7 @@ export class BookingService {
     private readonly prisma: PrismaService,
     private readonly seatInventory: SeatInventoryService,
     private readonly lookupLimiter: BookingLookupLimiter,
+    private readonly savedPassengers: SavedPassengersService,
   ) {}
 
   async searchTrips(
@@ -609,6 +612,16 @@ export class BookingService {
       }
     }
 
+    // F42: saved passengers are replaced by their details first, so every rule
+    // below (guest, self or proxy, overlap) sees the copied values.
+    data = {
+      ...data,
+      passengers: await this.savedPassengers.resolveForBooking(
+        account?.id ?? null,
+        data.passengers,
+      ),
+    };
+
     // F26: the contact person books and pays. Numbers are stored as 09…
     // whichever way they were typed.
     const contactName = account
@@ -800,18 +813,35 @@ export class BookingService {
 
         for (const passengerData of requestedPassengers) {
           const tripSeat = seatByNumber.get(passengerData.seatNumber)!;
+          // F26: none of their own is allowed; the contact phone is used.
+          const phoneNumber = passengerData.phone?.trim()
+            ? normalizeEthiopianPhone(passengerData.phone)
+            : null;
 
           const passenger = await tx.passenger.create({
             data: {
-              // F26: none of their own is allowed; the contact phone is used.
-              phoneNumber: passengerData.phone?.trim()
-                ? normalizeEthiopianPhone(passengerData.phone)
-                : null,
+              phoneNumber,
               fullName: passengerData.fullName,
               idNumber: passengerData.idNumber,
             },
             select: { id: true },
           });
+
+          // F42: the saved passenger this seat is for; "save" adds the
+          // passenger to the booker's list (never the account holder).
+          const isAccountHolder =
+            passengerData.fullName.trim().toLowerCase() ===
+              contactName.toLowerCase() &&
+            (phoneNumber === null || phoneNumber === contactPhone);
+          const savedPassengerId =
+            passengerData.savedPassengerId ??
+            (account && passengerData.save && !isAccountHolder
+              ? await this.savedPassengers.saveFromBooking(tx, account.id, {
+                  fullName: passengerData.fullName,
+                  phone: phoneNumber,
+                  idNumber: passengerData.idNumber,
+                })
+              : null);
 
           await tx.bookingPassenger.create({
             data: {
@@ -823,6 +853,7 @@ export class BookingService {
               platformFee: seat.platformFee,
               totalAmount: seat.total,
               isBoarded: false,
+              savedPassengerId,
             },
           });
         }
@@ -993,11 +1024,22 @@ export class BookingService {
   /**
    * The signed-in passenger's bookings, made for themselves or for others
    * (F28, PB10), newest first, with each passenger's seat and ticket number.
+   * F42: optionally only those with a seat for one of the user's saved
+   * passengers.
    */
-  async getMyBookings(userId: string, options: PaginationDto) {
+  async getMyBookings(userId: string, options: MyBookingsQueryDto) {
     const page = options.page ?? 1;
     const limit = options.limit ?? 10;
-    const where = { bookerId: userId };
+    const where: Prisma.BookingWhereInput = {
+      bookerId: userId,
+      ...(options.savedPassengerId
+        ? {
+            passengers: {
+              some: { savedPassengerId: options.savedPassengerId },
+            },
+          }
+        : {}),
+    };
 
     const [rows, totalItems] = await Promise.all([
       this.prisma.booking.findMany({
@@ -1027,6 +1069,7 @@ export class BookingService {
               cancelledAt: true,
               isBoarded: true,
               boardingToken: true,
+              savedPassengerId: true,
               passenger: { select: { fullName: true, phoneNumber: true } },
             },
           },
@@ -1062,6 +1105,7 @@ export class BookingService {
           cancelled: p.cancelledAt !== null,
           boarded: p.isBoarded,
           qrToken: activeQrToken(row.status, p),
+          savedPassengerId: p.savedPassengerId,
         }))
         .sort((a, b) =>
           a.seat.localeCompare(b.seat, undefined, { numeric: true }),

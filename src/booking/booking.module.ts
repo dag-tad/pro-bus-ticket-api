@@ -12,6 +12,8 @@ import { SalesController } from './sales.controller';
 import { SalesService } from './sales.service';
 import { TripChangesController } from './trip-changes.controller';
 import { TripChangesService } from './trip-changes.service';
+import { SavedPassengersController } from './saved-passengers.controller';
+import { SavedPassengersService } from './saved-passengers.service';
 
 @Module({
   exports: [BookingService],
@@ -21,6 +23,7 @@ import { TripChangesService } from './trip-changes.service';
     BoardingController,
     SalesController,
     TripChangesController,
+    SavedPassengersController,
   ],
   providers: [
     BookingService,
@@ -31,6 +34,7 @@ import { TripChangesService } from './trip-changes.service';
     BoardingService,
     SalesService,
     TripChangesService,
+    SavedPassengersService,
   ],
 })
 export class BookingModule {}

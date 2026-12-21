@@ -49,6 +49,11 @@ import { CreateBookingDTO } from 'src/dto/create-booking.dto';
 import { SalesBookingDto } from 'src/dto/sales.dto';
 import { SalesService } from 'src/booking/sales.service';
 import { TripChangesService } from 'src/booking/trip-changes.service';
+import { SavedPassengersService } from 'src/booking/saved-passengers.service';
+import {
+  CreateSavedPassengerDto,
+  UpdateSavedPassengerDto,
+} from 'src/dto/saved-passenger.dto';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { PrismaService } from 'src/prisma/prisma.service';
@@ -91,6 +96,7 @@ function buildService(client: PrismaService): BookingService {
     client,
     new SeatInventoryService(),
     new BookingLookupLimiter(redis as unknown as Redis),
+    new SavedPassengersService(client),
   );
 }
 
@@ -4981,5 +4987,499 @@ describe('F41: a passenger is never on two trips at overlapping times (BR05, BR1
         Promise.resolve({ data: { data: { order_id: 'ORD-1' } } }),
       );
     }
+  });
+});
+
+describe('F42: saved passengers (PB09, PR01–PR07)', () => {
+  const hour = 3_600_000;
+  const trips = {
+    e: randomUUID(), // +120 h to +126 h
+    f: randomUUID(), // +122 h to +128 h: overlaps e
+    g: randomUUID(), // +150 h to +156 h: apart
+  };
+  const owner = randomUUID();
+  const other = randomUUID();
+  const seller = randomUUID();
+  let saved: SavedPassengersService;
+  let orders = 0;
+
+  const failure = async (fn: () => Promise<unknown>) => {
+    const e = (await errorOf(fn)) as { status?: number; message?: string };
+    return { status: e.status, message: e.message };
+  };
+  const nextSeat = new Map<string, number>();
+  const seatOn = (tripId: string) => {
+    const n = (nextSeat.get(tripId) ?? 0) + 1;
+    nextSeat.set(tripId, n);
+    return String(n);
+  };
+  type P = {
+    fullName?: string;
+    phone?: string;
+    idNumber?: string;
+    savedPassengerId?: string;
+    save?: boolean;
+    seatNumber?: string;
+  };
+  /** A booking with fresh seats; `as` signs in, else a guest. */
+  const book = (
+    tripId: string,
+    passengers: P[],
+    options: { as?: string; sale?: boolean } = {},
+  ) => {
+    mockedPost.mockImplementationOnce(() =>
+      Promise.resolve({ data: { data: { order_id: `ORD-F42-${++orders}` } } }),
+    );
+    const data = {
+      tripId,
+      contactPersonName: 'F42 Guest',
+      contactPersonPhone: '0978000901',
+      passengers: passengers.map((p) => ({
+        seatNumber: seatOn(tripId),
+        ...p,
+      })),
+    } as CreateBookingDTO;
+    if (options.sale) {
+      return s.createBooking(data, null, {
+        salesUserId: seller,
+        companyId: ids.company1,
+        payment: 'cash',
+      });
+    }
+    return s.createBooking(
+      data,
+      options.as ? { userId: options.as, realm: 'PROXY_BOOKER' } : null,
+    );
+  };
+  /** The booking's seats in seat-number order. */
+  const seatsOf = async (bookingId: string) =>
+    (
+      await prisma.bookingPassenger.findMany({
+        where: { bookingId },
+        select: {
+          seatNumber: true,
+          savedPassengerId: true,
+          passenger: {
+            select: { fullName: true, phoneNumber: true, idNumber: true },
+          },
+        },
+      })
+    ).sort((a, b) => Number(a.seatNumber) - Number(b.seatNumber));
+
+  beforeAll(async () => {
+    saved = new SavedPassengersService(prisma);
+    await prisma.user.createMany({
+      data: [
+        [owner, '0978000911', 'PASSANGER', 'PROXY_BOOKER', null],
+        [other, '0978000912', 'PASSANGER', 'PASSANGER', null],
+        [seller, '0978000913', 'SALES', 'TRANSPORT_COMPANY', ids.company1],
+      ].map(([id, phone, role, realm, companyId]) => ({
+        id: id!,
+        firstName: 'F42',
+        lastName: 'Owner',
+        phone: phone!,
+        role: role as never,
+        realm: realm as never,
+        companyId,
+      })),
+    });
+    const now = Date.now();
+    for (const [id, offset] of [
+      [trips.e, 120],
+      [trips.f, 122],
+      [trips.g, 150],
+    ] as const) {
+      const dep = new Date(
+        Math.floor((now + 120 * hour) / 60_000) * 60_000 +
+          (offset - 120) * hour,
+      );
+      const arr = new Date(dep.getTime() + 6 * hour);
+      await prisma.$executeRaw`
+        INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
+                           "originTerminalId", "destinationCityId", "destinationTerminalId",
+                           "estimatedDuration", "baseFare", "currentFare", "totalSeats",
+                           "availableSeats", "bookedSeats", status, "departureTime", "arrivalTime",
+                           "createdAt", "updatedAt")
+        VALUES (${id}::uuid, ${ids.company1}::uuid, ${ids.route1}::uuid, ${ids.bus1}::uuid,
+                ${ids.driver1}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
+                ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid, 360, 500, 500, 16, 16, 0,
+                'scheduled', ${dep}, ${arr}, ${day(5)}, ${day(5)})`;
+      for (let n = 1; n <= 16; n++) {
+        const seatNumber = String(n);
+        await prisma.$executeRaw`
+          INSERT INTO trip_seats ("tripId", "seatNumber", "createdAt", "updatedAt")
+          VALUES (${id}::uuid, ${seatNumber}, ${day(5)}, ${day(5)})`;
+      }
+    }
+  });
+
+  afterAll(() => {
+    // calls refused before StarPay leave their queued order ids unused
+    mockedPost.mockReset();
+    mockedPost.mockImplementation(() =>
+      Promise.resolve({ data: { data: { order_id: 'ORD-1' } } }),
+    );
+  });
+
+  it('the list: own entries only, by name; one spelling per phone and ID; search; paging', async () => {
+    const almaz = await saved.create(owner, {
+      fullName: '  Almaz Bekele ',
+      phone: '+251978000921',
+      idNumber: ' et-42-001 ',
+      label: 'Mother',
+    });
+    expect(almaz).toMatchObject({
+      fullName: 'Almaz Bekele',
+      phone: '0978000921',
+      idNumber: 'ET-42-001',
+      label: 'Mother',
+    });
+    // a phone may repeat (a child saved with the family phone)
+    await saved.create(owner, {
+      fullName: 'Dawit Abebe',
+      phone: '0978000921',
+      label: 'Son',
+    });
+    await saved.create(owner, { fullName: 'Bethel Kassa' });
+    await saved.create(other, { fullName: 'Not Yours', idNumber: 'ET-42-001' });
+
+    const all = await saved.list(owner, { page: 1, limit: 10 });
+    expect(all.data.map((p) => p.fullName)).toEqual([
+      'Almaz Bekele',
+      'Bethel Kassa',
+      'Dawit Abebe',
+    ]);
+    expect(all.meta.totalItems).toBe(3);
+    const names = async (search: string) =>
+      (await saved.list(owner, { page: 1, limit: 10, search })).data.map(
+        (p) => p.fullName,
+      );
+    expect(await names('son')).toEqual(['Dawit Abebe']); // label
+    expect(await names('+251978000921')).toEqual([
+      'Almaz Bekele',
+      'Dawit Abebe',
+    ]);
+    expect(await names('et-42')).toEqual(['Almaz Bekele']);
+    expect(await names('not yours')).toEqual([]);
+    const page2 = await saved.list(owner, { page: 2, limit: 2 });
+    expect(page2.data.map((p) => p.fullName)).toEqual(['Dawit Abebe']);
+    expect(page2.meta).toMatchObject({ totalPages: 2, hasPreviousPage: true });
+
+    // a national ID once per account, whatever its case or spaces
+    const duplicate = {
+      status: 409,
+      message:
+        'A saved passenger with this national ID is already in your list.',
+    };
+    expect(
+      await failure(() =>
+        saved.create(owner, { fullName: 'Someone', idNumber: 'Et-42-001' }),
+      ),
+    ).toEqual(duplicate);
+    const bethel = all.data.find((p) => p.fullName === 'Bethel Kassa')!;
+    expect(
+      await failure(() =>
+        saved.update(owner, bethel.id, { idNumber: ' ET-42-001' }),
+      ),
+    ).toEqual(duplicate);
+  });
+
+  it("edit and delete: only one's own entries; cleared fields; nothing to change", async () => {
+    const entry = await saved.create(owner, {
+      fullName: 'Edit Me',
+      phone: '0978000922',
+      label: 'Friend',
+    });
+    const notFound = { status: 404, message: 'Saved passenger not found.' };
+    expect(await failure(() => saved.get(other, entry.id))).toEqual(notFound);
+    expect(
+      await failure(() => saved.update(other, entry.id, { fullName: 'X' })),
+    ).toEqual(notFound);
+    expect(await failure(() => saved.remove(other, entry.id))).toEqual(
+      notFound,
+    );
+    expect(await failure(() => saved.update(owner, entry.id, {}))).toEqual({
+      status: 400,
+      message: 'Nothing to change.',
+    });
+
+    expect(
+      await saved.update(owner, entry.id, {
+        fullName: 'Edited Name',
+        phone: null,
+        label: null,
+        idNumber: 'et-42-009',
+      }),
+    ).toMatchObject({
+      fullName: 'Edited Name',
+      phone: null,
+      label: null,
+      idNumber: 'ET-42-009',
+    });
+    expect(await saved.remove(owner, entry.id)).toEqual({
+      id: entry.id,
+      deleted: true,
+    });
+    expect(await failure(() => saved.remove(owner, entry.id))).toEqual(
+      notFound,
+    );
+  });
+
+  it('validation: a name is required; phone, ID and label are checked', async () => {
+    const problems = async (dto: object, cls: new () => object) =>
+      (await validate(plainToInstance(cls, dto))).map((e) => e.property);
+    expect(
+      await problems(
+        { fullName: '  ', phone: '12345', label: 'x'.repeat(31) },
+        CreateSavedPassengerDto,
+      ),
+    ).toEqual(['fullName', 'phone', 'label']);
+    expect(
+      await problems(
+        { fullName: 'Ok', phone: '', idNumber: '', label: '' },
+        CreateSavedPassengerDto,
+      ),
+    ).toEqual([]);
+    expect(await problems({ fullName: null }, UpdateSavedPassengerDto)).toEqual(
+      ['fullName'],
+    );
+    expect(
+      await problems({ phone: null, label: null }, UpdateSavedPassengerDto),
+    ).toEqual([]);
+    // a booking passenger needs a name, unless a saved passenger is given
+    const passengerProblems = async (passenger: object) =>
+      (
+        await validate(
+          plainToInstance(CreateBookingDTO, {
+            tripId: trips.e,
+            passengers: [{ seatNumber: '1', ...passenger }],
+          }),
+        )
+      ).length;
+    expect(await passengerProblems({})).toBe(1);
+    expect(await passengerProblems({ savedPassengerId: randomUUID() })).toBe(0);
+    expect(
+      await passengerProblems({ savedPassengerId: 'nope', save: 'yes' }),
+    ).toBe(1);
+  });
+
+  it('booking a saved passenger copies their details; later edits or a delete never change the booking', async () => {
+    const mother = await saved.create(owner, {
+      fullName: 'Hirut Tadesse',
+      phone: '0978000931',
+      idNumber: 'ET-42-100',
+      label: 'Mom',
+    });
+    const result = await book(
+      trips.e,
+      [
+        // details sent alongside are ignored
+        {
+          savedPassengerId: mother.id,
+          fullName: 'Typo Name',
+          phone: '0978000999',
+        },
+        { fullName: 'Walk In', phone: '0978000932' },
+      ],
+      { as: owner },
+    );
+    const seats = await seatsOf(result.booking.id);
+    expect(seats.map((p) => [p.passenger, p.savedPassengerId])).toEqual([
+      [
+        {
+          fullName: 'Hirut Tadesse',
+          phoneNumber: '0978000931',
+          idNumber: 'ET-42-100',
+        },
+        mother.id,
+      ],
+      [
+        { fullName: 'Walk In', phoneNumber: '0978000932', idNumber: null },
+        null,
+      ],
+    ]);
+    const booking = await prisma.booking.findUniqueOrThrow({
+      where: { id: result.booking.id },
+      select: { bookingType: true, bookerId: true },
+    });
+    expect(booking).toEqual({ bookingType: 'proxy', bookerId: owner });
+
+    // my bookings, narrowed to her, shows the link
+    const mine = await s.getMyBookings(owner, {
+      page: 1,
+      limit: 10,
+      savedPassengerId: mother.id,
+    });
+    expect(mine.data.map((b) => b.id)).toEqual([result.booking.id]);
+    expect(
+      mine.data[0].passengers.map((p) => [p.passengerName, p.savedPassengerId]),
+    ).toEqual([
+      ['Hirut Tadesse', mother.id],
+      ['Walk In', null],
+    ]);
+    // another account sees nothing for her
+    expect(
+      (
+        await s.getMyBookings(other, {
+          page: 1,
+          limit: 10,
+          savedPassengerId: mother.id,
+        })
+      ).data,
+    ).toEqual([]);
+
+    await saved.update(owner, mother.id, { fullName: 'Hirut T. Renamed' });
+    expect((await seatsOf(result.booking.id))[0].passenger.fullName).toBe(
+      'Hirut Tadesse',
+    );
+    await saved.remove(owner, mother.id);
+    const after = await seatsOf(result.booking.id);
+    expect(after[0]).toMatchObject({
+      savedPassengerId: null,
+      passenger: { fullName: 'Hirut Tadesse', phoneNumber: '0978000931' },
+    });
+  });
+
+  it("the overlap rule applies to a saved passenger's copied phone and ID", async () => {
+    const brother = await saved.create(owner, {
+      fullName: 'Yonas Girma',
+      idNumber: 'ET-42-200',
+    });
+    await book(trips.e, [{ savedPassengerId: brother.id }], { as: owner });
+    expect(
+      await failure(() =>
+        book(trips.f, [{ savedPassengerId: brother.id }], { as: owner }),
+      ),
+    ).toEqual({
+      status: 409,
+      message:
+        'Yonas Girma already has a booked trip at an overlapping time (the same phone or ID).',
+    });
+    await book(trips.g, [{ savedPassengerId: brother.id }], { as: owner });
+  });
+
+  it('only the signed-in owner may use or save entries; each once per booking', async () => {
+    const entry = await saved.create(owner, { fullName: 'Owned Entry' });
+    const heldBefore = await prisma.tripSeat.count({
+      where: { tripId: trips.g, status: { not: 'AVAILABLE' } },
+    });
+    const signIn = {
+      status: 400,
+      message: 'Only a signed-in passenger can use or save saved passengers.',
+    };
+    expect(
+      await failure(() => book(trips.g, [{ savedPassengerId: entry.id }])),
+    ).toEqual(signIn);
+    expect(
+      await failure(() =>
+        book(trips.g, [
+          { fullName: 'Guest Save', phone: '0978000901', save: true },
+        ]),
+      ),
+    ).toEqual(signIn);
+    expect(
+      await failure(() =>
+        book(trips.g, [{ fullName: 'Sale Save', save: true }], { sale: true }),
+      ),
+    ).toEqual(signIn);
+    expect(
+      await failure(() =>
+        book(trips.g, [{ savedPassengerId: entry.id }], { as: other }),
+      ),
+    ).toEqual({ status: 404, message: 'Saved passenger not found.' });
+    expect(
+      await failure(() =>
+        book(
+          trips.g,
+          [{ savedPassengerId: entry.id }, { savedPassengerId: entry.id }],
+          { as: owner },
+        ),
+      ),
+    ).toEqual({
+      status: 400,
+      message:
+        'The same saved passenger appears more than once in this booking.',
+    });
+    expect(
+      await failure(() =>
+        book(trips.g, [{ phone: '0978000941' }], { as: owner }),
+      ),
+    ).toEqual({
+      status: 400,
+      message: "Each passenger needs a full name or a saved passenger's id.",
+    });
+    // nothing was held
+    expect(
+      await prisma.tripSeat.count({
+        where: { tripId: trips.g, status: { not: 'AVAILABLE' } },
+      }),
+    ).toBe(heldBefore);
+  });
+
+  it('"save" adds passengers to the list, reusing an entry with the same ID, or the same name and phone', async () => {
+    const countFor = () =>
+      prisma.savedPassenger.count({ where: { ownerId: owner } });
+    const before = await countFor();
+    const first = await book(
+      trips.g,
+      [
+        { fullName: 'Selam Ayele', idNumber: 'et-42-300', save: true },
+        { fullName: 'Kid Ayele', phone: '0978000951', save: true },
+        // the account holder is never saved
+        { fullName: 'F42 Owner', save: true },
+        { fullName: 'Not Saved', phone: '0978000952' },
+      ],
+      { as: owner },
+    );
+    expect(await countFor()).toBe(before + 2);
+    const selam = await prisma.savedPassenger.findFirstOrThrow({
+      where: { ownerId: owner, idNumber: 'ET-42-300' },
+    });
+    expect(selam).toMatchObject({ fullName: 'Selam Ayele', label: null });
+    const linked = (await seatsOf(first.booking.id)).map((p) => [
+      p.passenger.fullName,
+      p.savedPassengerId !== null,
+    ]);
+    expect(linked).toEqual([
+      ['Selam Ayele', true],
+      ['Kid Ayele', true],
+      ['F42 Owner', false],
+      ['Not Saved', false],
+    ]);
+
+    // the same people again: the entries are reused (another name with the ID too)
+    const second = await book(
+      trips.e,
+      [
+        { fullName: 'Selam A.', idNumber: ' ET-42-300 ', save: true },
+        { fullName: 'kid ayele', phone: '+251978000951', save: true },
+      ],
+      { as: owner },
+    );
+    expect(await countFor()).toBe(before + 2);
+    const again = await seatsOf(second.booking.id);
+    expect(again.map((p) => p.savedPassengerId)).toEqual([
+      selam.id,
+      (await seatsOf(first.booking.id))[1].savedPassengerId,
+    ]);
+
+    // a refused booking saves nothing
+    expect(
+      await failure(() =>
+        book(
+          trips.g,
+          [
+            {
+              fullName: 'Late Saver',
+              idNumber: 'ET-42-301',
+              save: true,
+              seatNumber: '1',
+            },
+          ],
+          { as: owner },
+        ),
+      ),
+    ).toMatchObject({ status: 409 });
+    expect(await countFor()).toBe(before + 2);
   });
 });

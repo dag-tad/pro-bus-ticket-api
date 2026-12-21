@@ -9,6 +9,8 @@ import {
   ArrayMaxSize,
   ValidateNested,
   Matches,
+  ValidateIf,
+  IsBoolean,
 } from 'class-validator';
 import {
   ETHIOPIAN_MOBILE,
@@ -24,12 +26,35 @@ export const MAX_SEATS_PER_BOOKING = 10;
 
 export class PassengerDTO {
   @ApiProperty({
-    description: 'Full name',
+    description:
+      "Full name. Not needed with savedPassengerId: the saved passenger's details are used (F42).",
     example: 'Abebe Kebede',
+    required: false,
   })
+  @ValidateIf((o: PassengerDTO) => !o.savedPassengerId)
   @IsString()
   @IsNotEmpty()
   fullName: string;
+
+  @ApiProperty({
+    description:
+      'One of your saved passengers (F42, signed in only): their name, phone and ID are copied into the booking; any sent with it are ignored.',
+    required: false,
+    example: '123e4567-e89b-12d3-a456-426614174000',
+  })
+  @IsOptional()
+  @IsUUID()
+  savedPassengerId?: string;
+
+  @ApiProperty({
+    description:
+      'Add this passenger to your saved passengers once the seats are held (F42, signed in only). An entry with the same national ID, or without an ID the same name and phone, is reused.',
+    required: false,
+    example: false,
+  })
+  @IsOptional()
+  @IsBoolean()
+  save?: boolean;
   
   @ApiProperty({
     description:
@@ -103,6 +128,8 @@ export class CreateBookingDTO {
           fullName: { type: 'string', nullable: false },
           phone: { type: 'string', nullable: true },
           seatNumber: { type: 'string', nullable: true },
+          savedPassengerId: { type: 'string', nullable: true },
+          save: { type: 'boolean', nullable: true },
         },
       },
     },

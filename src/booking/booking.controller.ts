@@ -15,7 +15,6 @@ import { AccessGuard } from 'src/auth/guard/access.guard';
 import { RequireAccess } from 'src/decorators/access.decorator';
 import { CurrentUser } from 'src/decorators/current-user.decorator';
 import { REALM } from 'src/enums/realm.enum';
-import { PaginationDto } from 'src/dto/pagination.dto';
 import { BookingService } from './booking.service';
 import { BookingCancellationService } from './booking-cancellation.service';
 import {
@@ -27,6 +26,7 @@ import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
 import { ApiBody, ApiOperation, ApiQuery, ApiResponse } from '@nestjs/swagger';
 import { CreateBookingDTO } from 'src/dto/create-booking.dto';
 import { PaymentCallbackDTO } from 'src/dto/payment-callback.dto';
+import { MyBookingsQueryDto } from 'src/dto/saved-passenger.dto';
 
 type ServiceResult<K extends keyof BookingService> = BookingService[K] extends (
   ...args: never[]
@@ -94,11 +94,11 @@ export class BookingController {
   @RequireAccess([REALM.PASSANGER, REALM.PROXY_BOOKER], ['*'])
   @ApiOperation({
     summary:
-      "The signed-in passenger's bookings, for themselves and for others (F28)",
+      "The signed-in passenger's bookings, for themselves and for others (F28); savedPassengerId narrows them to one saved passenger (F42)",
   })
   async getMyBookings(
     @CurrentUser('userId') userId: string,
-    @Query() options: PaginationDto,
+    @Query() options: MyBookingsQueryDto,
   ) {
     return await this.service.getMyBookings(userId, options);
   }

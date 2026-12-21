@@ -21,36 +21,40 @@ datasource db {
 }
 
 model BookingPassenger {
-  id            String    @id(map: "PK_cc75ac043d2aee4cca8907ae5d7") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
-  bookingId     String    @db.Uuid
-  passengerId   String    @db.Uuid
-  tripSeatId    String    @db.Uuid
-  tripId        String    @db.Uuid
-  seatNumber    String    @db.VarChar
-  platformFee   Decimal   @default(0) @db.Decimal(10, 2)
-  totalAmount   Decimal   @db.Decimal(10, 2)
-  isBoarded     Boolean   @default(false)
-  boardedAt     DateTime? @db.Timestamptz(6)
-  ticketNumber  String?   @db.VarChar
-  qrCodeUrl     String?   @db.VarChar
-  cancelledAt   DateTime? @db.Timestamptz(6)
-  refundId      String?   @db.Uuid
+  id               String          @id(map: "PK_cc75ac043d2aee4cca8907ae5d7") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  bookingId        String          @db.Uuid
+  passengerId      String          @db.Uuid
+  tripSeatId       String          @db.Uuid
+  tripId           String          @db.Uuid
+  seatNumber       String          @db.VarChar
+  platformFee      Decimal         @default(0) @db.Decimal(10, 2)
+  totalAmount      Decimal         @db.Decimal(10, 2)
+  isBoarded        Boolean         @default(false)
+  boardedAt        DateTime?       @db.Timestamptz(6)
+  ticketNumber     String?         @db.VarChar
+  qrCodeUrl        String?         @db.VarChar
+  cancelledAt      DateTime?       @db.Timestamptz(6)
+  refundId         String?         @db.Uuid
   /// F30: random QR credential of this seat (null until paid).
-  boardingToken String?   @unique(map: "UQ_booking_passengers_boardingToken") @db.VarChar(64)
-  boardedById   String?   @db.Uuid
-  createdAt     DateTime  @default(now()) @db.Timestamptz(6)
-  updatedAt     DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
-  passenger     Passenger @relation(fields: [passengerId], references: [id], onUpdate: NoAction, map: "FK_1ec6ea01f1fbc347e9064d573ec")
-  tripSeat      TripSeat  @relation(fields: [tripSeatId], references: [id], onUpdate: NoAction, map: "FK_782612622c2bb96d299d7ec31ac")
-  booking       Booking   @relation(fields: [bookingId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "FK_89cc361c56db5ac3af384794cc9")
-  trip          Trip      @relation(fields: [tripId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_booking_passengers_tripId")
-  refund        Refund?   @relation(fields: [refundId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_booking_passengers_refundId")
-  boardedBy     User?     @relation("BookingPassengerBoardedBy", fields: [boardedById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_booking_passengers_boardedById")
+  boardingToken    String?         @unique(map: "UQ_booking_passengers_boardingToken") @db.VarChar(64)
+  boardedById      String?         @db.Uuid
+  /// F42: the booker's saved passenger this seat was booked for (null once that entry is deleted).
+  savedPassengerId String?         @db.Uuid
+  createdAt        DateTime        @default(now()) @db.Timestamptz(6)
+  updatedAt        DateTime        @default(now()) @updatedAt @db.Timestamptz(6)
+  passenger        Passenger       @relation(fields: [passengerId], references: [id], onUpdate: NoAction, map: "FK_1ec6ea01f1fbc347e9064d573ec")
+  tripSeat         TripSeat        @relation(fields: [tripSeatId], references: [id], onUpdate: NoAction, map: "FK_782612622c2bb96d299d7ec31ac")
+  booking          Booking         @relation(fields: [bookingId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "FK_89cc361c56db5ac3af384794cc9")
+  trip             Trip            @relation(fields: [tripId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_booking_passengers_tripId")
+  refund           Refund?         @relation(fields: [refundId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_booking_passengers_refundId")
+  boardedBy        User?           @relation("BookingPassengerBoardedBy", fields: [boardedById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_booking_passengers_boardedById")
+  savedPassenger   SavedPassenger? @relation(fields: [savedPassengerId], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "FK_booking_passengers_savedPassengerId")
 
   @@unique([bookingId, passengerId], map: "IDX_03f930c5658548b60c31092868")
   @@unique([bookingId, tripSeatId], map: "IDX_1c94bd46b98b147fc88c729319")
   /// Ticket numbers are unique per trip (Q9).
   @@unique([tripId, ticketNumber], map: "UQ_booking_passengers_tripId_ticketNumber")
+  @@index([savedPassengerId], map: "IDX_booking_passengers_savedPassengerId")
   @@index([ticketNumber], map: "IDX_booking_passengers_ticketNumber")
   @@index([refundId], map: "IDX_booking_passengers_refundId")
   @@map("booking_passengers")
@@ -341,6 +345,27 @@ model Passenger {
   bookingPassengers BookingPassenger[]
 
   @@map("passengers")
+}
+
+/// F42 (PB09, PR01–PR07): a signed-in passenger's address book of people they book for.
+/// Booking copies the details; editing or deleting an entry never changes past bookings.
+model SavedPassenger {
+  id                String             @id(map: "PK_saved_passengers") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  ownerId           String             @db.Uuid
+  /// Private nickname such as "Mother"; never on tickets or manifests.
+  label             String?            @db.VarChar(30)
+  fullName          String             @db.VarChar(100)
+  /// Stored as 09… / 07…; may repeat within one account (a family phone).
+  phoneNumber       String?            @db.VarChar
+  /// Trimmed and upper-cased; unique within one account.
+  idNumber          String?            @db.VarChar(50)
+  createdAt         DateTime           @default(now()) @db.Timestamptz(6)
+  updatedAt         DateTime           @default(now()) @updatedAt @db.Timestamptz(6)
+  owner             User               @relation("SavedPassengerOwner", fields: [ownerId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "FK_saved_passengers_ownerId")
+  bookingPassengers BookingPassenger[]
+
+  @@unique([ownerId, idNumber], map: "UQ_saved_passengers_ownerId_idNumber")
+  @@map("saved_passengers")
 }
 
 model Payment {
@@ -686,6 +711,7 @@ model User {
   updatedPlatformFees PlatformFee[]      @relation("PlatformFeeUpdatedBy")
   platformSettings    PlatformSetting[]
   refundRequests      Refund[]
+  savedPassengers     SavedPassenger[]   @relation("SavedPassengerOwner")
   updatedRoutes       Route[]            @relation("RouteUpdatedBy")
   createdRoutes       Route[]            @relation("RouteCreatedBy")
   approvedCompanies   TransportCompany[] @relation("CompanyApprovedBy")
