@@ -63,6 +63,8 @@ import {
 import { CreateBroadcastDto } from 'src/dto/notification.dto';
 import { RatingService } from 'src/rating/rating.service';
 import { RatingController } from 'src/rating/rating.controller';
+import { ReportService } from 'src/report/report.service';
+import { ReportController } from 'src/report/report.controller';
 import { RespondToRatingDto, SubmitRatingDto } from 'src/dto/rating.dto';
 import { ratingPageUrl, ratingPromptMessage } from 'src/rating/rating-prompts';
 import { normalizeEthiopianPhone } from 'src/common/ethiopian-phone';
@@ -6708,6 +6710,552 @@ describe('F45: rating prompts on trip completion; ratings, replies and hiding (F
     }
     for (const admin of ['listAll', 'hide', 'unhide'] as const) {
       expect(access(admin)).toEqual({
+        realms: ['SYSTEM'],
+        roles: ['SUPER_ADMIN'],
+        mode: 'AND',
+      });
+    }
+  });
+});
+
+describe('F47: company bookings, revenue reports, platform analytics and transactions (TC03, TC04, TC07, AD03–AD05)', () => {
+  const company = randomUUID();
+  const other = randomUUID();
+  const tripA = randomUUID(); // Addis Ababa -> Adama
+  const tripB = randomUUID(); // Adama -> Addis Ababa
+  const tripOther = randomUUID();
+  const seller = randomUUID();
+  const ref: Record<string, string> = {};
+  let reports: ReportService;
+  let refs = 0;
+
+  const failure = async (fn: () => Promise<unknown>) => {
+    const e = (await errorOf(fn)) as { status?: number; message?: string };
+    return { status: e.status, message: e.message };
+  };
+  /** A paid (or pending) booking written directly, with seats and a payment. */
+  const booking = async (b: {
+    key: string;
+    tripId: string;
+    type: 'self' | 'proxy';
+    status: string;
+    paidAt: string | null; // Ethiopian time, YYYY-MM-DDTHH:MM
+    seats: { name: string; total: number; fee: number }[];
+    commission: number | null;
+    method?: 'telebirr' | 'cash';
+    soldBy?: string;
+    contactPhone: string;
+  }) => {
+    const id = randomUUID();
+    const reference = `BT-F47${String(++refs).padStart(5, '0')}`;
+    ref[b.key] = reference;
+    const paid = b.paidAt ? new Date(`${b.paidAt}:00+03:00`) : null;
+    const created = paid ?? new Date('2026-12-03T09:00:00+03:00');
+    const fare = b.seats.reduce((n, s) => n + s.total - s.fee, 0);
+    const fee = b.seats.reduce((n, s) => n + s.fee, 0);
+    await prisma.$executeRaw`
+      INSERT INTO bookings (id, "tripId", status, "bookingType", fare, "platformFee", "totalAmount",
+                            "bookingReference", "contactPhone", "contactName", "paymentTime",
+                            "commissionAmount", "bookerId", "createdById", "createdAt", "updatedAt")
+      VALUES (${id}::uuid, ${b.tripId}::uuid, ${b.status}::bookings_status_enum,
+              ${b.type}::bookings_bookingtype_enum, ${fare}, ${fee}, ${fare + fee}, ${reference},
+              ${b.contactPhone}, 'F47 Contact', ${paid}, ${b.commission},
+              ${b.soldBy ? null : ids.contactUser}::uuid, ${b.soldBy ?? null}::uuid, ${created}, ${created})`;
+    let n = 0;
+    for (const s of b.seats) {
+      const seatId = randomUUID();
+      const passengerId = randomUUID();
+      const seatNumber = `${refs}${++n}`;
+      await prisma.$executeRaw`
+        INSERT INTO trip_seats (id, "tripId", "seatNumber", status, "bookingId")
+        VALUES (${seatId}::uuid, ${b.tripId}::uuid, ${seatNumber}, 'BOOKED', ${id}::uuid)`;
+      await prisma.$executeRaw`
+        INSERT INTO passengers (id, "fullName", "phoneNumber") VALUES (${passengerId}::uuid, ${s.name}, '0978004799')`;
+      await prisma.$executeRaw`
+        INSERT INTO booking_passengers ("bookingId", "passengerId", "tripSeatId", "tripId", "seatNumber",
+                                        "totalAmount", "platformFee", "ticketNumber")
+        VALUES (${id}::uuid, ${passengerId}::uuid, ${seatId}::uuid, ${b.tripId}::uuid, ${seatNumber},
+                ${s.total}, ${s.fee}, ${`47${refs}${n}000`.slice(0, 6)})`;
+    }
+    await prisma.$executeRaw`
+      INSERT INTO payments ("transactionReference", "bookingId", "payerId", "companyId", "paymentMethod",
+                            status, amount, "platformFee", "netAmount", "paymentInitiatedAt",
+                            "paymentCompletedAt")
+      VALUES (${`TX-${reference}`}, ${id}::uuid, ${ids.contactUser}, ${company},
+              ${b.method ?? 'telebirr'}::payments_paymentmethod_enum,
+              ${paid ? 'completed' : 'pending'}::payments_status_enum, ${fare + fee}, ${fee}, ${fare},
+              ${created}, ${paid})`;
+    return id;
+  };
+  const refund = async (
+    bookingId: string,
+    at: string,
+    amount: number,
+    feeRefunded: number,
+    status: string,
+  ) => {
+    await prisma.$executeRaw`
+      INSERT INTO refunds ("refundReference", "bookingId", "requestedById", reason, "originalAmount",
+                           "refundAmount", "platformFeeRefunded", status, "createdAt", "updatedAt")
+      VALUES (${`RF-F47-${++refs}`}, ${bookingId}::uuid, ${ids.admin}::uuid, 'cancellation', 1040,
+              ${amount}, ${feeRefunded}, ${status}::refunds_status_enum,
+              ${new Date(`${at}:00+03:00`)}, ${new Date(`${at}:00+03:00`)})`;
+  };
+  const seat = (name: string, total = 520, fee = 20) => ({ name, total, fee });
+
+  beforeAll(async () => {
+    reports = new ReportService(prisma);
+    for (const [id, name, lic] of [
+      [company, 'F47 Bus', 'LIC-F47'],
+      [other, 'F47 Other', 'LIC-F47B'],
+    ]) {
+      await prisma.$executeRaw`
+        INSERT INTO transport_companies (id, "licenseNumber", name, "phoneNumber", region, city,
+                                         status, "commissionValue", "createdAt", "updatedAt")
+        VALUES (${id}::uuid, ${lic}, ${name}, '0911114747', 'Addis Ababa', 'Addis Ababa',
+                'ACTIVE', 7.5, ${day(1)}, ${day(1)})`;
+    }
+    for (const [id, companyId, from, to] of [
+      [tripA, company, ids.cityAddis, ids.cityAdama],
+      [tripB, company, ids.cityAdama, ids.cityAddis],
+      [tripOther, other, ids.cityAddis, ids.cityAdama],
+    ]) {
+      await prisma.$executeRaw`
+        INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
+                           "originTerminalId", "destinationCityId", "destinationTerminalId",
+                           "estimatedDuration", "baseFare", "currentFare", "totalSeats",
+                           "availableSeats", "bookedSeats", status, "departureTime", "arrivalTime",
+                           "createdAt", "updatedAt")
+        VALUES (${id}::uuid, ${companyId}::uuid, ${ids.route1}::uuid, ${ids.bus1}::uuid,
+                ${ids.driver1}::uuid, ${from}::uuid, ${ids.terminalAddis}::uuid,
+                ${to}::uuid, ${ids.terminalAdama}::uuid, 360, 500, 500, 40, 30, 10,
+                'scheduled', ${new Date('2026-12-20T08:00:00+03:00')},
+                ${new Date('2026-12-20T14:00:00+03:00')}, ${day(5)}, ${day(5)})`;
+    }
+    await prisma.user.create({
+      data: {
+        id: seller,
+        firstName: 'Sara',
+        lastName: 'Seller',
+        phone: '0978004790',
+        role: 'SALES',
+        realm: 'TRANSPORT_COMPANY',
+        companyId: company,
+      },
+    });
+    // Tuesday 1 Dec: a self booking (2 seats) and a proxy booking (3 seats) late in the Ethiopian day
+    await booking({
+      key: 'self1',
+      tripId: tripA,
+      type: 'self',
+      status: 'confirmed',
+      paidAt: '2026-12-01T10:00',
+      seats: [seat('Abebe Kebede'), seat('Almaz Kebede')],
+      commission: 75,
+      contactPhone: '0978004701',
+    });
+    await booking({
+      key: 'proxy1',
+      tripId: tripA,
+      type: 'proxy',
+      status: 'confirmed',
+      paidAt: '2026-12-01T23:30',
+      seats: [seat('P One'), seat('P Two'), seat('P Three')],
+      commission: 112.5,
+      contactPhone: '0978004702',
+    });
+    // 00:30 on 2 Dec in Ethiopia is still 1 Dec in UTC: counted on 2 Dec. A cash counter sale.
+    await booking({
+      key: 'cash',
+      tripId: tripB,
+      type: 'self',
+      status: 'confirmed',
+      paidAt: '2026-12-02T00:30',
+      seats: [seat('Cash Rider', 500, 0)],
+      commission: 0,
+      method: 'cash',
+      soldBy: seller,
+      contactPhone: '0978004703',
+    });
+    // Tuesday 8 Dec (next week): paid, cancelled on 9 Dec with 800 fare + 20 fee refunded
+    const cancelled = await booking({
+      key: 'proxy2',
+      tripId: tripB,
+      type: 'proxy',
+      status: 'cancelled',
+      paidAt: '2026-12-08T09:00',
+      seats: [seat('Q One'), seat('Q Two')],
+      commission: 75,
+      contactPhone: '0978004704',
+    });
+    await refund(cancelled, '2026-12-09T12:00', 820, 20, 'pending');
+    // a rejected refund does not count
+    await refund(cancelled, '2026-12-09T13:00', 100, 0, 'rejected');
+    // never paid: not revenue, but counted by status
+    await booking({
+      key: 'pending',
+      tripId: tripA,
+      type: 'self',
+      status: 'pending',
+      paidAt: null,
+      seats: [seat('Waiting')],
+      commission: null,
+      contactPhone: '0978004705',
+    });
+    // another company's booking on 1 Dec
+    await booking({
+      key: 'other',
+      tripId: tripOther,
+      type: 'self',
+      status: 'confirmed',
+      paidAt: '2026-12-01T12:00',
+      seats: [seat('Other Co')],
+      commission: 37.5,
+      contactPhone: '0978004706',
+    });
+  });
+
+  it('daily revenue: by the Ethiopian day paid, net of refunds on the day refunded', async () => {
+    const report = await reports.revenue(
+      company,
+      { from: '2026-12-01', to: '2026-12-09' },
+      false,
+    );
+    expect(report).toMatchObject({
+      from: '2026-12-01',
+      to: '2026-12-09',
+      period: 'day',
+    });
+    expect(report.series).toHaveLength(9);
+    const byDay = Object.fromEntries(report.series.map((s) => [s.period, s]));
+    expect(byDay['2026-12-01']).toEqual({
+      period: '2026-12-01',
+      from: '2026-12-01',
+      to: '2026-12-01',
+      bookings: 2,
+      tickets: 5,
+      fare: '2500.00',
+      refunds: 0,
+      refundedFare: '0.00',
+      netFare: '2500.00',
+      commission: '187.50',
+      companyShare: '2312.50',
+      byPayment: {
+        cash: { tickets: 0, fare: '0.00' },
+        online: { tickets: 5, fare: '2500.00' },
+      },
+    });
+    expect(byDay['2026-12-02']).toMatchObject({
+      bookings: 1,
+      fare: '500.00',
+      byPayment: { cash: { tickets: 1, fare: '500.00' } },
+    });
+    expect(byDay['2026-12-03']).toMatchObject({ bookings: 0, fare: '0.00' });
+    expect(byDay['2026-12-09']).toMatchObject({
+      bookings: 0,
+      refunds: 1,
+      refundedFare: '800.00',
+      netFare: '-800.00',
+      companyShare: '-800.00',
+    });
+    expect(report.totals).toEqual({
+      bookings: 4,
+      tickets: 8,
+      fare: '4000.00',
+      refunds: 1,
+      refundedFare: '800.00',
+      netFare: '3200.00',
+      commission: '262.50',
+      companyShare: '2937.50',
+      byPayment: {
+        cash: { tickets: 1, fare: '500.00' },
+        online: { tickets: 7, fare: '3500.00' },
+      },
+    });
+    expect(report.totals).not.toHaveProperty('serviceFee');
+  });
+
+  it('weekly (from Monday) and monthly totals; ranges are checked', async () => {
+    const weekly = await reports.revenue(
+      company,
+      { from: '2026-12-01', to: '2026-12-09', period: 'week' },
+      false,
+    );
+    expect(
+      weekly.series.map((s) => [s.period, s.from, s.to, s.fare, s.netFare]),
+    ).toEqual([
+      ['2026-11-30', '2026-12-01', '2026-12-06', '3000.00', '3000.00'],
+      ['2026-12-07', '2026-12-07', '2026-12-09', '1000.00', '200.00'],
+    ]);
+    const monthly = await reports.revenue(
+      company,
+      { from: '2026-11-15', to: '2027-01-10', period: 'month' },
+      false,
+    );
+    expect(monthly.series.map((s) => [s.period, s.netFare])).toEqual([
+      ['2026-11', '0.00'],
+      ['2026-12', '3200.00'],
+      ['2027-01', '0.00'],
+    ]);
+
+    expect(
+      await failure(() =>
+        reports.revenue(
+          company,
+          { from: '2026-01-01', to: '2027-01-02' },
+          false,
+        ),
+      ),
+    ).toEqual({
+      status: 400,
+      message:
+        'The report covers at most 366 days; choose a shorter range or a longer period.',
+    });
+    expect(
+      await failure(() =>
+        reports.revenue(
+          company,
+          { from: '2026-12-09', to: '2026-12-01' },
+          false,
+        ),
+      ),
+    ).toEqual({ status: 400, message: 'from must not be after to.' });
+    expect(
+      await failure(() =>
+        reports.revenue(company, { from: '2026-02-30' }, false),
+      ),
+    ).toEqual({ status: 400, message: 'from and to must be real dates.' });
+    // default: the last 30 Ethiopian days
+    const recent = await reports.revenue(company, {}, false);
+    expect(recent.series).toHaveLength(30);
+    expect(recent.to).toBe(ethiopianDayOf(new Date()));
+  });
+
+  it('the platform sees the service fee and its share, for one company or all', async () => {
+    const one = await reports.revenue(
+      company,
+      { from: '2026-12-01', to: '2026-12-09', period: 'month' },
+      true,
+    );
+    expect(one.totals).toMatchObject({
+      fare: '4000.00',
+      serviceFee: '120.00', // 140 charged, 20 refunded
+      commission: '262.50',
+      platformShare: '382.50',
+    });
+    const all = await reports.revenue(
+      null,
+      { from: '2026-12-01', to: '2026-12-01' },
+      true,
+    );
+    expect(all.totals.bookings).toBeGreaterThanOrEqual(3);
+    expect(Number(all.totals.fare)).toBeGreaterThanOrEqual(3000);
+  });
+
+  it('summary: self vs proxy, online vs counter, proxy analytics, popular routes', async () => {
+    const summary = await reports.summary(
+      company,
+      { from: '2026-12-01', to: '2026-12-09' },
+      false,
+    );
+    expect(summary.totals).toMatchObject({ bookings: 4, netFare: '3200.00' });
+    expect(summary.byBookingType).toEqual({
+      self: { bookings: 2, tickets: 3, fare: '1500.00' },
+      proxy: { bookings: 2, tickets: 5, fare: '2500.00' },
+    });
+    expect(summary.byChannel).toEqual({
+      online: { bookings: 3, tickets: 7, fare: '3500.00' },
+      counter: { bookings: 1, tickets: 1, fare: '500.00' },
+    });
+    expect(summary.proxy).toEqual({
+      share: '50.00',
+      bookers: 1,
+      passengersPerBooking: '2.50',
+    });
+    expect(summary.popularRoutes).toEqual([
+      {
+        origin: 'Addis Ababa',
+        destination: 'Adama',
+        bookings: 2,
+        tickets: 5,
+        fare: '2500.00',
+      },
+      {
+        origin: 'Adama',
+        destination: 'Addis Ababa',
+        bookings: 2,
+        tickets: 3,
+        fare: '1500.00',
+      },
+    ]);
+    expect(summary.bookingsByStatus).toEqual({
+      cancelled: 1,
+      confirmed: 3,
+      pending: 1,
+    });
+    expect(summary).not.toHaveProperty('topCompanies');
+
+    const platform = await reports.summary(
+      null,
+      { from: '2026-12-01', to: '2026-12-09' },
+      true,
+    );
+    const names = (platform.topCompanies ?? []).map((c) => c.name);
+    expect(names).toEqual(expect.arrayContaining(['F47 Bus', 'F47 Other']));
+    expect(platform.topCompanies?.find((c) => c.id === company)).toEqual({
+      id: company,
+      name: 'F47 Bus',
+      bookings: 4,
+      tickets: 8,
+      fare: '4000.00',
+    });
+  });
+
+  it("the company's bookings: its own only, with names, seats and the contact phone", async () => {
+    const page = await reports.companyBookings(company, { page: 1, limit: 10 });
+    expect(page.meta.totalItems).toBe(5);
+    expect(page.data.map((b) => b.bookingReference)).not.toContain(ref.other);
+    const cash = page.data.find((b) => b.bookingReference === ref.cash)!;
+    expect(cash).toMatchObject({
+      bookingType: 'self',
+      channel: 'counter',
+      soldBy: 'Sara Seller',
+      contactPhone: '0978004703',
+      trip: { origin: 'Adama', destination: 'Addis Ababa' },
+      payment: { method: 'cash', status: 'completed' },
+      amounts: {
+        fare: '500.00',
+        serviceFee: '0.00',
+        total: '500.00',
+        commission: '0.00',
+      },
+      passengers: [{ name: 'Cash Rider', boarded: false, cancelled: false }],
+    });
+    expect(cash.passengers[0].ticketNumber).toMatch(/^••••\d{2}$/);
+    // passengers' own phones are never listed
+    expect(JSON.stringify(page)).not.toContain('0978004799');
+
+    const proxy = await reports.companyBookings(company, {
+      page: 1,
+      limit: 10,
+      bookingType: 'proxy',
+    });
+    expect(proxy.data.map((b) => b.bookingReference)).toEqual([
+      ref.proxy2,
+      ref.proxy1,
+    ]);
+    const filtered = await reports.companyBookings(company, {
+      page: 1,
+      limit: 10,
+      status: 'confirmed',
+      from: '2026-12-02',
+      to: '2026-12-08',
+    });
+    expect(filtered.data.map((b) => b.bookingReference)).toEqual([ref.cash]);
+    const byPhone = await reports.companyBookings(company, {
+      page: 1,
+      limit: 10,
+      search: '+251978004702',
+    });
+    expect(byPhone.data.map((b) => b.bookingReference)).toEqual([ref.proxy1]);
+    const byRef = await reports.companyBookings(company, {
+      page: 1,
+      limit: 10,
+      search: ref.self1.toLowerCase(),
+    });
+    expect(byRef.data.map((b) => b.bookingReference)).toEqual([ref.self1]);
+    expect(
+      (
+        await reports.companyBookings(other, {
+          page: 1,
+          limit: 10,
+          tripId: tripA,
+        })
+      ).data,
+    ).toEqual([]);
+  });
+
+  it('transactions: payments with their booking, company and refunds', async () => {
+    const list = await reports.transactions({
+      page: 1,
+      limit: 10,
+      companyId: company,
+    });
+    expect(list.meta.totalItems).toBe(5);
+    const refunded = list.data.find(
+      (t) => t.booking?.bookingReference === ref.proxy2,
+    )!;
+    expect(refunded).toMatchObject({
+      transactionReference: `TX-${ref.proxy2}`,
+      method: 'telebirr',
+      status: 'completed',
+      amount: '1040.00',
+      company: { id: company, name: 'F47 Bus' },
+      booking: {
+        status: 'cancelled',
+        commission: '75.00',
+        trip: { origin: 'Adama', destination: 'Addis Ababa' },
+      },
+    });
+    expect(refunded.booking?.refunds.map((r) => [r.amount, r.status])).toEqual([
+      ['820.00', 'pending'],
+      ['100.00', 'rejected'],
+    ]);
+    expect(
+      (
+        await reports.transactions({
+          page: 1,
+          limit: 10,
+          companyId: company,
+          method: 'cash',
+        })
+      ).data.map((t) => t.booking?.bookingReference),
+    ).toEqual([ref.cash]);
+    expect(
+      (
+        await reports.transactions({
+          page: 1,
+          limit: 10,
+          companyId: company,
+          status: 'pending',
+        })
+      ).data.map((t) => t.booking?.bookingReference),
+    ).toEqual([ref.pending]);
+    expect(
+      (
+        await reports.transactions({ page: 1, limit: 10, search: ref.other })
+      ).data.map((t) => t.company?.name),
+    ).toEqual(['F47 Other']);
+    expect(
+      await failure(() =>
+        reports.transactions({ page: 1, limit: 10, companyId: 'nope' }),
+      ),
+    ).toEqual({ status: 400, message: 'companyId must be a UUID.' });
+  });
+
+  it('company reports are for company admins, platform reports for the super admin', () => {
+    const access = (method: keyof ReportController) =>
+      new Reflector().get<unknown>(
+        ACCESS_KEY,
+        ReportController.prototype[method] as () => unknown,
+      );
+    for (const m of [
+      'companyRevenue',
+      'companySummary',
+      'companyBookings',
+    ] as const) {
+      expect(access(m)).toEqual({
+        realms: ['TRANSPORT_COMPANY'],
+        roles: ['COMPANY_ADMIN'],
+        mode: 'AND',
+      });
+    }
+    for (const m of [
+      'platformRevenue',
+      'platformSummary',
+      'transactions',
+    ] as const) {
+      expect(access(m)).toEqual({
         realms: ['SYSTEM'],
         roles: ['SUPER_ADMIN'],
         mode: 'AND',
