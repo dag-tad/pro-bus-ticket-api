@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Delete,
+  Get,
   HttpCode,
   HttpStatus,
   Param,
@@ -18,6 +19,7 @@ import { CurrentUser } from 'src/decorators/current-user.decorator';
 import { REALM } from 'src/enums/realm.enum';
 import { ROLE } from 'src/enums/role.enum';
 import { CancelTripDto, UpdateTripDto } from 'src/dto/update-trip.dto';
+import { BlockSeatsDto, SeatNumbersDto } from 'src/dto/seat-block.dto';
 import type { ScopeActor } from 'src/common/company-scope';
 import { BookingCancellationService } from './booking-cancellation.service';
 import { TripChangesService } from './trip-changes.service';
@@ -67,6 +69,46 @@ export class TripChangesController {
     @Body() body: CancelTripDto,
   ) {
     return await this.cancellations.cancelTrip(user, id, body.reason);
+  }
+
+  @ApiOperation({
+    summary:
+      "Your trip's seats: status, holds and bookings, and who blocked which seat (F50)",
+  })
+  @Get(':id/seats')
+  @RequireAccess([REALM.TRANSPORT_COMPANY], [ROLE.COMPANY_ADMIN])
+  async seats(
+    @CurrentUser() user: ScopeActor,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return await this.changes.listSeats(user, id);
+  }
+
+  @ApiOperation({
+    summary:
+      'Block available seats of your open trip: nobody can book them until unblocked (TC05)',
+  })
+  @Post(':id/seats/block')
+  @HttpCode(HttpStatus.OK)
+  @RequireAccess([REALM.TRANSPORT_COMPANY], [ROLE.COMPANY_ADMIN])
+  async blockSeats(
+    @CurrentUser() user: ScopeActor & { userId?: string },
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: BlockSeatsDto,
+  ) {
+    return await this.changes.setSeatsBlocked(user, id, body, true);
+  }
+
+  @ApiOperation({ summary: 'Unblock seats of your open trip (TC05)' })
+  @Post(':id/seats/unblock')
+  @HttpCode(HttpStatus.OK)
+  @RequireAccess([REALM.TRANSPORT_COMPANY], [ROLE.COMPANY_ADMIN])
+  async unblockSeats(
+    @CurrentUser() user: ScopeActor & { userId?: string },
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: SeatNumbersDto,
+  ) {
+    return await this.changes.setSeatsBlocked(user, id, body, false);
   }
 
   @ApiOperation({

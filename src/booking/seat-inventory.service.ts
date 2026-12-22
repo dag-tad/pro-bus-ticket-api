@@ -23,6 +23,13 @@ export interface LockedSeat {
 const dbStatus = (status: TripSeatStatus) =>
   status as string as DbTripSeatStatus;
 
+/** Seat numbers for a message, in seat order. */
+const numbers = (seats: { seatNumber: string }[]) =>
+  seats
+    .map((seat) => seat.seatNumber)
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+    .join(', ');
+
 /**
  * The only component allowed to change `trip_seats.status` and the trip seat
  * counters (TRIP_SEAT_INVENTORY_REMEDIATION_PLAN.md §4–§5).
@@ -215,14 +222,21 @@ export class SeatInventoryService {
    *   that number is reopened.
    * The counters are then recomputed from the rows; BLOCKED rows are not seats
    * of the trip and are not counted.
+   *
+   * F50: a seat the company admin blocked stays blocked (and counted) when the
+   * new bus has it; when it does not, it goes like an AVAILABLE seat. Only a
+   * seat removed with an earlier bus is reopened.
    */
   async changeLayout(
     tx: Tx,
     tripId: string,
     seatNumbers: string[],
   ): Promise<void> {
-    const seats = await tx.$queryRaw<LockedSeat[]>`
-      SELECT id, "tripId", "seatNumber", status::text AS status, "bookingId", "expiresAt"
+    const seats = await tx.$queryRaw<
+      (LockedSeat & { blockedAt: Date | null })[]
+    >`
+      SELECT id, "tripId", "seatNumber", status::text AS status, "bookingId", "expiresAt",
+             "blockedAt"
       FROM trip_seats
       WHERE "tripId" = ${tripId}::uuid
       ORDER BY id ASC
@@ -243,9 +257,11 @@ export class SeatInventoryService {
       );
     }
 
+    const companyBlocked = (seat: (typeof seats)[number]) =>
+      seat.status === TripSeatStatus.BLOCKED && seat.blockedAt !== null;
     const gone = seats.filter(
       (seat) =>
-        seat.status === TripSeatStatus.AVAILABLE &&
+        (seat.status === TripSeatStatus.AVAILABLE || companyBlocked(seat)) &&
         !wanted.has(seat.seatNumber),
     );
     if (gone.length > 0) {
@@ -261,7 +277,12 @@ export class SeatInventoryService {
       const block = gone.filter((s) => referenced.has(s.id)).map((s) => s.id);
       const unowned = {
         tripId,
-        status: dbStatus(TripSeatStatus.AVAILABLE),
+        status: {
+          in: [
+            dbStatus(TripSeatStatus.AVAILABLE),
+            dbStatus(TripSeatStatus.BLOCKED),
+          ],
+        },
         bookingId: null,
       };
       if (remove.length > 0) {
@@ -273,7 +294,14 @@ export class SeatInventoryService {
       if (block.length > 0) {
         const result = await tx.tripSeat.updateMany({
           where: { id: { in: block }, ...unowned },
-          data: { status: dbStatus(TripSeatStatus.BLOCKED), expiresAt: null },
+          data: {
+            status: dbStatus(TripSeatStatus.BLOCKED),
+            expiresAt: null,
+            // no longer a seat of the trip: not a company block (F50)
+            blockedAt: null,
+            blockedById: null,
+            blockReason: null,
+          },
         });
         this.assertAffected(result.count, block.length);
       }
@@ -282,7 +310,10 @@ export class SeatInventoryService {
     const byNumber = new Map(seats.map((seat) => [seat.seatNumber, seat]));
     const reopen = seatNumbers
       .map((number) => byNumber.get(number))
-      .filter((seat) => seat?.status === TripSeatStatus.BLOCKED)
+      .filter(
+        (seat) =>
+          seat?.status === TripSeatStatus.BLOCKED && seat.blockedAt === null,
+      )
       .map((seat) => seat!.id);
     if (reopen.length > 0) {
       const result = await tx.tripSeat.updateMany({
@@ -290,6 +321,7 @@ export class SeatInventoryService {
           id: { in: reopen },
           tripId,
           status: dbStatus(TripSeatStatus.BLOCKED),
+          blockedAt: null,
         },
         data: { status: dbStatus(TripSeatStatus.AVAILABLE) },
       });
@@ -305,7 +337,8 @@ export class SeatInventoryService {
     const affected = await tx.$executeRaw`
       UPDATE trips
       SET "totalSeats" = (SELECT count(*) FROM trip_seats
-                          WHERE "tripId" = ${tripId}::uuid AND status <> 'BLOCKED'),
+                          WHERE "tripId" = ${tripId}::uuid
+                            AND (status <> 'BLOCKED' OR "blockedAt" IS NOT NULL)),
           "availableSeats" = (SELECT count(*) FROM trip_seats
                               WHERE "tripId" = ${tripId}::uuid AND status = 'AVAILABLE'),
           "bookedSeats" = (SELECT count(*) FROM trip_seats
@@ -313,6 +346,131 @@ export class SeatInventoryService {
           "updatedAt" = CURRENT_TIMESTAMP
       WHERE id = ${tripId}::uuid`;
     this.assertAffected(affected, 1);
+  }
+
+  /**
+   * F50 (TC05): the company admin blocks AVAILABLE seats of the trip: out of
+   * sale for everyone until unblocked, still counted in the trip's seats.
+   * Already blocked seats are left as they are. 400 for a seat the trip does
+   * not have; 409 for a held or booked seat. Returns the seats now blocked.
+   */
+  async blockSeats(
+    tx: Tx,
+    tripId: string,
+    seatNumbers: string[],
+    actorId: string,
+    reason: string | null,
+  ): Promise<string[]> {
+    const seats = await this.lockForBlocking(tx, tripId, seatNumbers);
+    const taken = seats.filter(
+      (seat) =>
+        seat.status === TripSeatStatus.HELD ||
+        seat.status === TripSeatStatus.BOOKED,
+    );
+    if (taken.length > 0) {
+      throw new ConflictException(
+        `Seat ${numbers(taken)} is held or booked and cannot be blocked.`,
+      );
+    }
+    const open = seats.filter((s) => s.status === TripSeatStatus.AVAILABLE);
+    if (open.length > 0) {
+      const result = await tx.tripSeat.updateMany({
+        where: {
+          id: { in: open.map((s) => s.id) },
+          tripId,
+          status: dbStatus(TripSeatStatus.AVAILABLE),
+          bookingId: null,
+        },
+        data: {
+          status: dbStatus(TripSeatStatus.BLOCKED),
+          blockedAt: new Date(),
+          blockedById: actorId,
+          blockReason: reason,
+        },
+      });
+      this.assertAffected(result.count, open.length);
+      await this.adjustCounters(tx, tripId, { available: -open.length });
+    }
+    return open.map((s) => s.seatNumber);
+  }
+
+  /**
+   * F50: makes seats the company admin blocked AVAILABLE again. Seats already
+   * available are left as they are; 409 for a held or booked seat. Returns
+   * the seats now available.
+   */
+  async unblockSeats(
+    tx: Tx,
+    tripId: string,
+    seatNumbers: string[],
+  ): Promise<string[]> {
+    const seats = await this.lockForBlocking(tx, tripId, seatNumbers);
+    const taken = seats.filter(
+      (seat) =>
+        seat.status === TripSeatStatus.HELD ||
+        seat.status === TripSeatStatus.BOOKED,
+    );
+    if (taken.length > 0) {
+      throw new ConflictException(
+        `Seat ${numbers(taken)} is held or booked, not blocked.`,
+      );
+    }
+    const blocked = seats.filter((s) => s.status === TripSeatStatus.BLOCKED);
+    if (blocked.length > 0) {
+      const result = await tx.tripSeat.updateMany({
+        where: {
+          id: { in: blocked.map((s) => s.id) },
+          tripId,
+          status: dbStatus(TripSeatStatus.BLOCKED),
+          blockedAt: { not: null },
+        },
+        data: {
+          status: dbStatus(TripSeatStatus.AVAILABLE),
+          blockedAt: null,
+          blockedById: null,
+          blockReason: null,
+        },
+      });
+      this.assertAffected(result.count, blocked.length);
+      await this.adjustCounters(tx, tripId, { available: blocked.length });
+    }
+    return blocked.map((s) => s.seatNumber);
+  }
+
+  /**
+   * Locks the seats in id order (as bookings do). A seat the trip's bus no
+   * longer has (BLOCKED without a company block) counts as not on the trip.
+   */
+  private async lockForBlocking(
+    tx: Tx,
+    tripId: string,
+    seatNumbers: string[],
+  ): Promise<LockedSeat[]> {
+    if (seatNumbers.length === 0) {
+      throw new BadRequestException('At least one seat is required');
+    }
+    const rows = await tx.$queryRaw<
+      (LockedSeat & { blockedAt: Date | null })[]
+    >`
+      SELECT id, "tripId", "seatNumber", status::text AS status, "bookingId", "expiresAt",
+             "blockedAt"
+      FROM trip_seats
+      WHERE "tripId" = ${tripId}::uuid
+        AND "seatNumber" IN (${Prisma.join(seatNumbers)})
+      ORDER BY id ASC
+      FOR UPDATE`;
+    const seats = rows.filter(
+      (seat) =>
+        !(seat.status === TripSeatStatus.BLOCKED && seat.blockedAt === null),
+    );
+    const found = new Set(seats.map((seat) => seat.seatNumber));
+    const missing = [...new Set(seatNumbers)].filter((n) => !found.has(n));
+    if (missing.length > 0) {
+      throw new BadRequestException(
+        `Seat ${missing.join(', ')} does not exist on this trip`,
+      );
+    }
+    return seats;
   }
 
   /**

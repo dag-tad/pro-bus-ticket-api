@@ -68,6 +68,8 @@ import { ReportController } from 'src/report/report.controller';
 import { SearchTripsQueryDto } from 'src/dto/trip-search.dto';
 import { TripService } from 'src/trip/trip.service';
 import { TripController } from 'src/trip/trip.controller';
+import { TripChangesController } from 'src/booking/trip-changes.controller';
+import { BlockSeatsDto } from 'src/dto/seat-block.dto';
 import { RespondToRatingDto, SubmitRatingDto } from 'src/dto/rating.dto';
 import { ratingPageUrl, ratingPromptMessage } from 'src/rating/rating-prompts';
 import { normalizeEthiopianPhone } from 'src/common/ethiopian-phone';
@@ -7577,5 +7579,348 @@ describe('F48: trip search filters, sort (incl. rating) and paging; the company 
       'X-Limit': '1',
       'X-Total-Pages': '2',
     });
+  });
+});
+
+describe('F50: the company admin blocks and unblocks seats (TC05)', () => {
+  const hour = 3_600_000;
+  const trip = randomUUID();
+  const cancelled = randomUUID();
+  const departed = randomUUID();
+  const admin1 = randomUUID();
+  const admin2 = randomUUID();
+  const rider = randomUUID();
+  const smallBus = randomUUID(); // company1, seats 1 and 2
+  const staff = (userId: string, companyId: string) => ({
+    userId,
+    role: 'COMPANY_ADMIN',
+    realm: 'TRANSPORT_COMPANY',
+    companyId,
+  });
+  const adm1 = staff(admin1, ids.company1);
+  const adm2 = staff(admin2, ids.company2);
+  let t: TripChangesService;
+  let orderCount = 0;
+  const dto = async <T extends object>(cls: new () => T, value: object) => {
+    const instance = plainToInstance(cls, value);
+    const errors = await validate(instance);
+    return { value: instance, errors: errors.map((e) => e.property) };
+  };
+
+  const failure = async (fn: () => Promise<unknown>) => {
+    const e = (await errorOf(fn)) as { status?: number; message?: string };
+    return { status: e.status, message: e.message };
+  };
+  const counts = () =>
+    prisma.trip.findUniqueOrThrow({
+      where: { id: trip },
+      select: { totalSeats: true, availableSeats: true, bookedSeats: true },
+    });
+  const seat = (seatNumber: string) =>
+    prisma.tripSeat.findFirst({
+      where: { tripId: trip, seatNumber },
+      select: {
+        status: true,
+        blockedAt: true,
+        blockedById: true,
+        blockReason: true,
+      },
+    });
+  const book = async (seatNumber: string) => {
+    const order = `ORD-F50-${++orderCount}`;
+    mockedPost.mockImplementationOnce(() =>
+      Promise.resolve({ data: { data: { order_id: order } } }),
+    );
+    return s.createBooking(
+      {
+        tripId: trip,
+        passengers: [
+          { fullName: 'Rider F50', phone: '0978005001', seatNumber },
+        ],
+      } as CreateBookingDTO,
+      { userId: rider, realm: 'PASSANGER' },
+    );
+  };
+
+  beforeAll(async () => {
+    t = new TripChangesService(prisma, new SeatInventoryService());
+    await prisma.user.createMany({
+      data: [
+        [
+          admin1,
+          '0978005011',
+          'COMPANY_ADMIN',
+          'TRANSPORT_COMPANY',
+          ids.company1,
+        ],
+        [
+          admin2,
+          '0978005012',
+          'COMPANY_ADMIN',
+          'TRANSPORT_COMPANY',
+          ids.company2,
+        ],
+        [rider, '0978005001', 'PASSANGER', 'PASSANGER', null],
+      ].map(([id, phone, role, realm, companyId]) => ({
+        id: id!,
+        firstName: 'F50',
+        lastName: 'Admin',
+        phone: phone!,
+        role: role as never,
+        realm: realm as never,
+        companyId,
+      })),
+    });
+    await prisma.$executeRaw`
+      INSERT INTO buses (id, "companyId", "busModelId", "plateNumber", "busNumber", status,
+                         "seatLayout", "createdById", "createdAt", "updatedAt")
+      VALUES (${smallBus}::uuid, ${ids.company1}::uuid, ${ids.model1}::uuid, 'AA-F50', 'F50',
+              'active', ${JSON.stringify([
+                [
+                  { type: 'seat', seatNumber: '1' },
+                  { type: 'seat', seatNumber: '2' },
+                ],
+              ])}::json,
+              ${ids.admin}::uuid, ${day(1)}, ${day(1)})`;
+    for (const [id, status, offset] of [
+      [trip, 'scheduled', 48],
+      [cancelled, 'cancelled', 48],
+      [departed, 'scheduled', -1],
+    ] as const) {
+      const dep = new Date(
+        Math.floor((Date.now() + offset * hour) / 60_000) * 60_000,
+      );
+      await prisma.$executeRaw`
+        INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
+                           "originTerminalId", "destinationCityId", "destinationTerminalId",
+                           "estimatedDuration", "baseFare", "currentFare", "totalSeats",
+                           "availableSeats", "bookedSeats", status, "departureTime", "arrivalTime",
+                           "createdAt", "updatedAt")
+        VALUES (${id}::uuid, ${ids.company1}::uuid, ${ids.route1}::uuid, ${ids.bus1}::uuid,
+                ${ids.driver1}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
+                ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid, 360, 500, 500, 4, 4, 0,
+                ${status}::trips_status_enum, ${dep}, ${new Date(dep.getTime() + 6 * hour)},
+                ${day(5)}, ${day(5)})`;
+      for (const n of ['1', '2', '3', '4']) {
+        await prisma.$executeRaw`
+          INSERT INTO trip_seats ("tripId", "seatNumber", "createdAt", "updatedAt")
+          VALUES (${id}::uuid, ${n}, ${day(5)}, ${day(5)})`;
+      }
+    }
+  });
+
+  it('blocks available seats: out of sale, still counted; blocking again changes nothing', async () => {
+    const body = await dto(BlockSeatsDto, {
+      seatNumbers: [' 3', '4', '3'],
+      reason: '  Reserved for the crew ',
+    });
+    expect(body.errors).toEqual([]);
+    expect(await t.setSeatsBlocked(adm1, trip, body.value, true)).toEqual({
+      tripId: trip,
+      blocked: ['3', '4'],
+      totalSeats: 4,
+      availableSeats: 2,
+      bookedSeats: 0,
+    });
+    expect(await seat('3')).toMatchObject({
+      status: 'BLOCKED',
+      blockedById: admin1,
+      blockReason: 'Reserved for the crew',
+    });
+    expect((await seat('3'))?.blockedAt).toBeInstanceOf(Date);
+    expect(
+      await t.setSeatsBlocked(adm1, trip, { seatNumbers: ['3'] }, true),
+    ).toMatchObject({ blocked: [], availableSeats: 2 });
+
+    for (const bad of [{ seatNumbers: [] }, { seatNumbers: [''] }, {}]) {
+      expect((await dto(BlockSeatsDto, bad)).errors).toEqual(['seatNumbers']);
+    }
+    expect(
+      (
+        await dto(BlockSeatsDto, {
+          seatNumbers: ['1'],
+          reason: 'x'.repeat(201),
+        })
+      ).errors,
+    ).toEqual(['reason']);
+  });
+
+  it('nobody can book a blocked seat; a held or booked seat cannot be blocked', async () => {
+    expect(await failure(() => book('3'))).toEqual({
+      status: 409,
+      message: 'Seat 3 is no longer available',
+    });
+    const detail = await s.getTripDetail(trip);
+    const map = Object.fromEntries(
+      detail.tripSeats.map((x) => [x.seatNumber, x.status]),
+    );
+    expect(map).toEqual({
+      '1': 'AVAILABLE',
+      '2': 'AVAILABLE',
+      '3': 'BLOCKED',
+      '4': 'BLOCKED',
+    });
+    expect(JSON.stringify(detail)).not.toContain('Reserved for the crew');
+
+    await book('1'); // held while the payment is pending
+    expect(
+      await failure(() =>
+        t.setSeatsBlocked(adm1, trip, { seatNumbers: ['1', '2'] }, true),
+      ),
+    ).toEqual({
+      status: 409,
+      message: 'Seat 1 is held or booked and cannot be blocked.',
+    });
+    expect((await seat('2'))?.status).toBe('AVAILABLE'); // nothing changed
+    expect(
+      await failure(() =>
+        t.setSeatsBlocked(adm1, trip, { seatNumbers: ['9'] }, true),
+      ),
+    ).toEqual({ status: 400, message: 'Seat 9 does not exist on this trip' });
+  });
+
+  it('the company admin sees every seat, who blocked it and why, and the booking on it', async () => {
+    const view = await t.listSeats(adm1, trip);
+    expect(view).toMatchObject({
+      tripId: trip,
+      totalSeats: 4,
+      availableSeats: 1,
+    });
+    expect(view.seats.map((x) => [x.seatNumber, x.status])).toEqual([
+      ['1', 'HELD'],
+      ['2', 'AVAILABLE'],
+      ['3', 'BLOCKED'],
+      ['4', 'BLOCKED'],
+    ]);
+    expect(view.seats[0].bookingReference).toMatch(BOOKING_REFERENCE_PATTERN);
+    expect(view.seats[0].heldUntil).toBeInstanceOf(Date);
+    expect(view.seats[2].blocked).toMatchObject({
+      by: 'F50 Admin',
+      reason: 'Reserved for the crew',
+    });
+    expect(view.seats[1].blocked).toBeNull();
+    expect(await failure(() => t.listSeats(adm2, trip))).toEqual({
+      status: 404,
+      message: 'Trip not found.',
+    });
+  });
+
+  it('unblocks: back on sale; an available seat is left as it is; a held seat is refused', async () => {
+    expect(
+      await t.setSeatsBlocked(adm1, trip, { seatNumbers: ['4', '2'] }, false),
+    ).toEqual({
+      tripId: trip,
+      unblocked: ['4'],
+      totalSeats: 4,
+      availableSeats: 2,
+      bookedSeats: 0,
+    });
+    expect(await seat('4')).toEqual({
+      status: 'AVAILABLE',
+      blockedAt: null,
+      blockedById: null,
+      blockReason: null,
+    });
+    expect(
+      await failure(() =>
+        t.setSeatsBlocked(adm1, trip, { seatNumbers: ['1'] }, false),
+      ),
+    ).toEqual({
+      status: 409,
+      message: 'Seat 1 is held or booked, not blocked.',
+    });
+  });
+
+  it("another company's, a cancelled or a departed trip cannot be changed", async () => {
+    const one = { seatNumbers: ['2'] };
+    expect(
+      await failure(() => t.setSeatsBlocked(adm2, trip, one, true)),
+    ).toEqual({
+      status: 404,
+      message: 'Trip not found.',
+    });
+    expect(
+      await failure(() => t.setSeatsBlocked(adm1, cancelled, one, true)),
+    ).toEqual({
+      status: 409,
+      message: "A cancelled or completed trip's seats can no longer change.",
+    });
+    expect(
+      await failure(() => t.setSeatsBlocked(adm1, departed, one, false)),
+    ).toEqual({
+      status: 409,
+      message: 'The trip has already departed; its seats can no longer change.',
+    });
+  });
+
+  it('a bus change keeps a company block where the new bus has the seat', async () => {
+    // seat 2 blocked; seat 3 blocked but not on the small bus; seat 1 held
+    await t.setSeatsBlocked(adm1, trip, { seatNumbers: ['2'] }, true);
+    await t.update(adm1, trip, { busId: smallBus });
+    expect((await seat('2'))?.status).toBe('BLOCKED');
+    expect((await seat('2'))?.blockedById).toBe(admin1);
+    expect(await seat('3')).toBeNull(); // never booked: removed with the old bus
+    expect(await counts()).toEqual({
+      totalSeats: 2,
+      availableSeats: 0,
+      bookedSeats: 0,
+    });
+
+    await t.update(adm1, trip, { busId: ids.bus1 });
+    expect((await seat('2'))?.status).toBe('BLOCKED');
+    expect((await seat('3'))?.status).toBe('AVAILABLE');
+    expect(await counts()).toEqual({
+      totalSeats: 4,
+      availableSeats: 2,
+      bookedSeats: 0,
+    });
+
+    // a seat the bus no longer has (F40) is neither listed nor unblocked
+    await prisma.$executeRaw`
+      UPDATE trip_seats SET status = 'BLOCKED' WHERE "tripId" = ${trip}::uuid AND "seatNumber" = '4'`;
+    expect(
+      (await t.listSeats(adm1, trip)).seats.map((x) => x.seatNumber),
+    ).toEqual(['1', '2', '3']);
+    expect(
+      await failure(() =>
+        t.setSeatsBlocked(adm1, trip, { seatNumbers: ['4'] }, false),
+      ),
+    ).toEqual({ status: 400, message: 'Seat 4 does not exist on this trip' });
+    await prisma.$executeRaw`
+      UPDATE trip_seats SET status = 'AVAILABLE' WHERE "tripId" = ${trip}::uuid AND "seatNumber" = '4'`;
+  });
+
+  it('the database keeps a block consistent; only company admins call these endpoints', async () => {
+    expect(
+      JSON.stringify(
+        await errorOf(
+          () => prisma.$executeRaw`
+            UPDATE trip_seats SET "blockedAt" = NOW(), "blockedById" = ${admin1}::uuid
+            WHERE "tripId" = ${trip}::uuid AND "seatNumber" = '3'`,
+        ),
+      ),
+    ).toContain('CHK_trip_seats_block');
+    expect(
+      JSON.stringify(
+        await errorOf(
+          () => prisma.$executeRaw`
+            UPDATE trip_seats SET "blockReason" = 'x'
+            WHERE "tripId" = ${trip}::uuid AND "seatNumber" = '3'`,
+        ),
+      ),
+    ).toContain('CHK_trip_seats_block');
+
+    const access = (method: keyof TripChangesController) =>
+      new Reflector().get<unknown>(
+        ACCESS_KEY,
+        TripChangesController.prototype[method] as () => unknown,
+      );
+    for (const m of ['seats', 'blockSeats', 'unblockSeats'] as const) {
+      expect(access(m)).toEqual({
+        realms: ['TRANSPORT_COMPANY'],
+        roles: ['COMPANY_ADMIN'],
+        mode: 'AND',
+      });
+    }
   });
 });

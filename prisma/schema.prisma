@@ -629,9 +629,15 @@ model TripSeat {
   status            TripSeatStatus     @default(AVAILABLE)
   bookingId         String?            @db.Uuid
   expiresAt         DateTime?          @db.Timestamptz(6)
+  /// F50 (TC05): blocked by the company admin (status BLOCKED): out of sale, still a seat of the
+  /// trip. A BLOCKED row without blockedAt is a seat the trip's bus no longer has (F40).
+  blockedAt         DateTime?          @db.Timestamptz(6)
+  blockedById       String?            @db.Uuid
+  blockReason       String?            @db.VarChar(200)
   createdAt         DateTime           @default(now()) @db.Timestamptz(6)
   updatedAt         DateTime           @default(now()) @updatedAt @db.Timestamptz(6)
   bookingPassengers BookingPassenger[]
+  blockedBy         User?              @relation("TripSeatBlockedBy", fields: [blockedById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_trip_seats_blockedById")
   trip              Trip               @relation(fields: [tripId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "FK_d96322c68924e81ea660a9fc69e")
   booking           Booking?           @relation(fields: [bookingId], references: [id], onUpdate: NoAction, map: "FK_fa977a0cd428ba2d55730225eb0")
 
@@ -739,6 +745,7 @@ model User {
   savedPassengers     SavedPassenger[]   @relation("SavedPassengerOwner")
   respondedRatings    CompanyRating[]    @relation("RatingRespondedBy")
   hiddenRatings       CompanyRating[]    @relation("RatingHiddenBy")
+  blockedSeats        TripSeat[]         @relation("TripSeatBlockedBy")
   broadcasts          Broadcast[]        @relation("BroadcastCreatedBy")
   updatedRoutes       Route[]            @relation("RouteUpdatedBy")
   createdRoutes       Route[]            @relation("RouteCreatedBy")

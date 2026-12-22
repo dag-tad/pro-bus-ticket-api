@@ -17,6 +17,7 @@ import {
 import { parsePlatformDateTime } from 'src/common/ethiopian-time';
 import { TripStatus } from 'src/enums/trip-status.enum';
 import { UpdateTripDto } from 'src/dto/update-trip.dto';
+import { BlockSeatsDto } from 'src/dto/seat-block.dto';
 import { seatNumbersOf } from 'src/trip/trip.service';
 import { OutboxItem, deliverQueued, queueSms } from 'src/notification/outbox';
 import { formatDateTime } from 'src/util/format-date';
@@ -68,6 +69,118 @@ export class TripChangesService {
     private readonly prisma: PrismaService,
     private readonly seatInventory: SeatInventoryService,
   ) {}
+
+  /**
+   * F50 (TC05; user decisions 2026-12-22): the company admin blocks or
+   * unblocks AVAILABLE seats of their open trip before it departs. A blocked
+   * seat is out of sale for everyone (online and counter) until unblocked.
+   */
+  async setSeatsBlocked(
+    actor: ScopeActor & { userId?: string },
+    tripId: string,
+    dto: BlockSeatsDto,
+    blocked: boolean,
+  ) {
+    const scope = companyScopeOf(actor);
+    const seatNumbers = [...new Set(dto.seatNumbers)];
+    return this.prisma.$transaction(async (tx) => {
+      // Key share, as bookings take: a trip cancellation or edit (FOR UPDATE)
+      // waits, and the seats are then locked in the same order as bookings.
+      await tx.$queryRaw`SELECT id FROM trips WHERE id = ${tripId}::uuid FOR KEY SHARE`;
+      const trip = await tx.trip.findFirst({
+        where: { id: tripId, ...companyFilter(scope) },
+        select: { id: true, status: true, departureTime: true },
+      });
+      if (!trip) throw new NotFoundException('Trip not found.');
+      const status = trip.status as string as TripStatus;
+      if (status === TripStatus.CANCELLED || status === TripStatus.COMPLETED) {
+        throw new ConflictException(
+          "A cancelled or completed trip's seats can no longer change.",
+        );
+      }
+      if (trip.departureTime.getTime() <= Date.now()) {
+        throw new ConflictException(
+          'The trip has already departed; its seats can no longer change.',
+        );
+      }
+      const changed = blocked
+        ? await this.seatInventory.blockSeats(
+            tx,
+            tripId,
+            seatNumbers,
+            actor.userId ?? '',
+            dto.reason ?? null,
+          )
+        : await this.seatInventory.unblockSeats(tx, tripId, seatNumbers);
+      const counts = await tx.trip.findUniqueOrThrow({
+        where: { id: tripId },
+        select: { totalSeats: true, availableSeats: true, bookedSeats: true },
+      });
+      return {
+        tripId,
+        [blocked ? 'blocked' : 'unblocked']: changed.sort((a, b) =>
+          a.localeCompare(b, undefined, { numeric: true }),
+        ),
+        ...counts,
+      };
+    }, TX_OPTIONS);
+  }
+
+  /** F50: the company's view of a trip's seats, with blocks and bookings. */
+  async listSeats(actor: ScopeActor, tripId: string) {
+    const scope = companyScopeOf(actor);
+    const trip = await this.prisma.trip.findFirst({
+      where: { id: tripId, ...companyFilter(scope) },
+      select: {
+        id: true,
+        totalSeats: true,
+        availableSeats: true,
+        bookedSeats: true,
+        tripSeats: {
+          // a seat the bus no longer has (F40) is not listed
+          where: {
+            OR: [{ status: { not: 'BLOCKED' } }, { blockedAt: { not: null } }],
+          },
+          select: {
+            seatNumber: true,
+            status: true,
+            expiresAt: true,
+            blockedAt: true,
+            blockReason: true,
+            blockedBy: { select: { firstName: true, lastName: true } },
+            booking: { select: { bookingReference: true } },
+          },
+        },
+      },
+    });
+    if (!trip) throw new NotFoundException('Trip not found.');
+    const seats = trip.tripSeats
+      .sort((a, b) =>
+        a.seatNumber.localeCompare(b.seatNumber, undefined, { numeric: true }),
+      )
+      .map((seat) => ({
+        seatNumber: seat.seatNumber,
+        status: seat.status,
+        heldUntil: seat.status === 'HELD' ? seat.expiresAt : null,
+        bookingReference: seat.booking?.bookingReference ?? null,
+        blocked: seat.blockedAt
+          ? {
+              at: seat.blockedAt,
+              by: seat.blockedBy
+                ? `${seat.blockedBy.firstName} ${seat.blockedBy.lastName}`.trim()
+                : null,
+              reason: seat.blockReason,
+            }
+          : null,
+      }));
+    return {
+      tripId: trip.id,
+      totalSeats: trip.totalSeats,
+      availableSeats: trip.availableSeats,
+      bookedSeats: trip.bookedSeats,
+      seats,
+    };
+  }
 
   async update(actor: ScopeActor, tripId: string, dto: UpdateTripDto) {
     const scope = companyScopeOf(actor);
