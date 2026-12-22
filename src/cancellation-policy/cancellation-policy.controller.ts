@@ -15,7 +15,7 @@ import {
   CancellationPolicyService,
 } from './cancellation-policy.service';
 import { ApiBody, ApiOperation, ApiParam, ApiResponse } from '@nestjs/swagger';
-import { CancellationPolicyTierDTO, CreateCancellationPolicyDTO } from 'src/dto/cancellation-policy-tier.dto';
+import { CreateCancellationPolicyDTO } from 'src/dto/cancellation-policy-tier.dto';
 import { CurrentUser } from 'src/decorators/current-user.decorator';
 import type { User } from 'src/generated/prisma/client';
 import { RequireAccess } from 'src/decorators/access.decorator';
@@ -98,6 +98,7 @@ export class CancellationPolicyController {
     @Body() data: CreateCancellationPolicyDTO,
     @CurrentUser() user: User,
   ) {
+    // F52: a company admin always saves for their own company
     const companyId = user.companyId ? user.companyId : data.companyId;
     const result = await this.service.createCancellationPolicy({
       ...data,
@@ -114,27 +115,23 @@ export class CancellationPolicyController {
     )
     @ApiOperation({ summary: 'Update cancellation policy for a company' })
     @ApiBody({
-      type: CancellationPolicyTierDTO,
-      description: 'Update cancellation policy for a company',
+      type: UpdateCancellationPolicyDTO,
+      description: "A new version of the company's current policy; it replaces it for new bookings",
     })
-    @ApiResponse({ status: 201, description: 'Cancellation policy updated successfully' })
-    @ApiResponse({ status: 400, description: 'Cancellation policy request' })
+    @ApiResponse({ status: 200, description: 'The new version of the policy' })
+    @ApiResponse({ status: 400, description: 'Invalid tiers' })
+    @ApiResponse({ status: 404, description: "Not found, or another company's policy" })
+    @ApiResponse({ status: 409, description: 'The policy has already been replaced' })
     async updateCancellationPolicy(
       @Param('id', ParseUUIDPipe) id: string,
       @CurrentUser() user: User,
-      @Body() data: { tiers: CancellationPolicyTierDTO[], companyId?: string | null | undefined },
+      @Body() data: UpdateCancellationPolicyDTO,
     ) {
-      let companyId: string | undefined | null = null
-      
-      if (user.companyId){
-        companyId = user.companyId
-      } else {
-        companyId = data.companyId!
-      }
-      
+      // F52: `id` names the policy; a company admin reaches only their company's policies
       return await this.service.updateCancellationPolicy({
-        companyId,
         id,
+        companyId: user.companyId ?? undefined,
+        description: data.description,
         tiers: data.tiers,
       });
     }

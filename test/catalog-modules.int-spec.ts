@@ -18,9 +18,17 @@ import { randomUUID } from 'crypto';
 import { ConfigService } from '@nestjs/config';
 import { CityService } from 'src/city/city.service';
 import { TerminalsService } from 'src/terminals/terminals.service';
-import { CancellationPolicyService } from 'src/cancellation-policy/cancellation-policy.service';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
+import {
+  CancellationPolicyService,
+  checkTiers,
+} from 'src/cancellation-policy/cancellation-policy.service';
 import { PaginationDto } from 'src/dto/pagination.dto';
-import { CancellationPolicyTierDTO } from 'src/dto/cancellation-policy-tier.dto';
+import {
+  CancellationPolicyTierDTO,
+  CreateCancellationPolicyDTO,
+} from 'src/dto/cancellation-policy-tier.dto';
 import { REGION } from 'src/enums/region.enum';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { GUARDS_METADATA } from '@nestjs/common/constants';
@@ -433,7 +441,7 @@ describe('CancellationPolicyService', () => {
     expect(sortTiers(normRow(updated))).toMatchSnapshot();
   });
 
-  it('create: an invalid tier fails (an unhandled error: plain 500, F24) and leaves nothing behind', async () => {
+  it('create: an invalid tier fails with 400 (F52; was a plain 500) and leaves nothing behind', async () => {
     const before = await prisma.cancellationPolicy.findMany({
       where: { companyId: ids.company2 },
       orderBy: { createdAt: 'asc' },
@@ -452,10 +460,10 @@ describe('CancellationPolicyService', () => {
         ],
       }),
     );
-    // Not a client error: Nest answers 500 without details (was a 502).
+    // F52: checked before anything is written
     expect(err).toMatchObject({
-      error: 'PrismaClientValidationError',
-      status: undefined,
+      error: 'BadRequestException',
+      status: 400,
     });
     const after = await prisma.cancellationPolicy.findMany({
       where: { companyId: ids.company2 },
@@ -552,9 +560,9 @@ describe('Changes made during the Prisma port (step 4a)', () => {
         }),
       ),
     ).toMatchObject({
-      error: 'Error',
-      status: undefined,
-      message: 'companyId is required',
+      error: 'BadRequestException',
+      status: 400,
+      message: 'companyId is required.',
     });
     expect(
       await prisma.cancellationPolicy.count({ where: { enabled: true } }),
@@ -597,5 +605,232 @@ describe('F15: the terminals API checks its access rules', () => {
         },
       });
     }
+  });
+});
+
+// ---------------------------------------------------------------- F52
+describe('F52: cancellation policies are validated and edited as versions (TC10, BR13)', () => {
+  const tier = (
+    hoursBeforeDeparture: number,
+    refundPercentage: number,
+    timeWindowLabel = `${hoursBeforeDeparture} hours`,
+  ) => ({ hoursBeforeDeparture, refundPercentage, timeWindowLabel });
+  const enabledOf = (companyId: string) =>
+    prisma.cancellationPolicy.findMany({
+      where: { companyId, enabled: true },
+      select: { id: true, description: true },
+    });
+  const failure = async (fn: () => Promise<unknown>) => {
+    const e = (await errorOf(fn)) as { status?: number; message?: string };
+    return { status: e.status, message: e.message };
+  };
+
+  it('the DTO validates each tier, the tier count and the ranges', async () => {
+    const errors = async (body: object) => {
+      const dto = plainToInstance(CreateCancellationPolicyDTO, body);
+      const found = await validate(dto, { whitelist: true });
+      const flat = (list: typeof found, path = ''): string[] =>
+        list.flatMap((e) => [
+          ...Object.keys(e.constraints ?? {}).map(
+            (c) => `${path}${e.property}:${c}`,
+          ),
+          ...flat(e.children ?? [], `${path}${e.property}.`),
+        ]);
+      return flat(found);
+    };
+    expect(await errors({ tiers: [tier(24, 80), tier(2, 50)] })).toEqual([]);
+    expect(await errors({})).toContain('tiers:arrayMinSize');
+    expect(await errors({ tiers: [] })).toEqual(['tiers:arrayMinSize']);
+    expect(
+      await errors({ tiers: Array.from({ length: 11 }, (_, i) => tier(i, 0)) }),
+    ).toEqual(['tiers:arrayMaxSize']);
+    expect(await errors({ tiers: [tier(24, 150)] })).toEqual([
+      'tiers.0.refundPercentage:max',
+    ]);
+    expect(await errors({ tiers: [tier(-1, 50)] })).toEqual([
+      'tiers.0.hoursBeforeDeparture:min',
+    ]);
+    expect(await errors({ tiers: [tier(1000, 50)] })).toEqual([
+      'tiers.0.hoursBeforeDeparture:max',
+    ]);
+    expect(await errors({ tiers: [tier(1.234, 50)] })).toEqual([
+      'tiers.0.hoursBeforeDeparture:isNumber',
+    ]);
+    expect(await errors({ tiers: [tier(24, 50, '   ')] })).toEqual([
+      'tiers.0.timeWindowLabel:isNotEmpty',
+    ]);
+    expect(
+      await errors({ tiers: [{ ...tier(24, 50), refundPercentage: '50' }] }),
+    ).toContain('tiers.0.refundPercentage:isNumber');
+    expect(await errors({ tiers: [tier(24, 50)], companyId: 'x' })).toEqual([
+      'companyId:isUuid',
+    ]);
+  });
+
+  it('the service refuses equal hours and a refund that rises closer to departure, and sorts the tiers', async () => {
+    expect(checkTiers([tier(2, 50), tier(48, 90), tier(24, 50)])).toEqual([
+      tier(48, 90),
+      tier(24, 50),
+      tier(2, 50),
+    ]);
+    expect(
+      await failure(() =>
+        Promise.resolve().then(() => checkTiers([tier(24, 80), tier(24, 50)])),
+      ),
+    ).toEqual({
+      status: 400,
+      message: 'Two tiers start at 24 hours before departure.',
+    });
+    expect(
+      await failure(() =>
+        Promise.resolve().then(() => checkTiers([tier(48, 50), tier(2, 80)])),
+      ),
+    ).toEqual({
+      status: 400,
+      message:
+        'A tier closer to departure cannot refund more: 2 hours refunds 80% but 48 hours refunds 50%.',
+    });
+    expect(
+      await failure(() => Promise.resolve().then(() => checkTiers([]))),
+    ).toEqual({
+      status: 400,
+      message: 'A cancellation policy needs 1 to 10 tiers.',
+    });
+    expect(
+      (
+        await failure(() =>
+          Promise.resolve().then(() => checkTiers([tier(24, 100.5)])),
+        )
+      ).status,
+    ).toBe(400);
+  });
+
+  it('create stores the tiers furthest first, leaves one enabled policy, and refuses an unknown company', async () => {
+    const created = await s.policies.createCancellationPolicy({
+      companyId: ids.company1,
+      description: 'F52',
+      tiers: [tier(2, 40, ' 2 hours '), tier(24, 80)],
+    });
+    expect(
+      created.tiers.map((t) => [
+        t.hoursBeforeDeparture,
+        t.refundPercentage,
+        t.timeWindowLabel,
+      ]),
+    ).toEqual([
+      ['24.00', '80.00', '24 hours'],
+      ['2.00', '40.00', '2 hours'],
+    ]);
+    expect(await enabledOf(ids.company1)).toEqual([
+      { id: created.id, description: 'F52' },
+    ]);
+    expect(
+      await failure(() =>
+        s.policies.createCancellationPolicy({
+          companyId: randomUUID(),
+          tiers: [tier(24, 80)],
+        }),
+      ),
+    ).toEqual({ status: 404, message: 'Company not found.' });
+  });
+
+  it('concurrent saves for one company leave exactly one enabled policy', async () => {
+    const results = await Promise.all(
+      [1, 2, 3].map((n) =>
+        s.policies.createCancellationPolicy({
+          companyId: ids.company1,
+          description: `Race ${n}`,
+          tiers: [tier(n, 10)],
+        }),
+      ),
+    );
+    const enabled = await enabledOf(ids.company1);
+    expect(enabled).toHaveLength(1);
+    expect(results.map((r) => r.id)).toContain(enabled[0].id);
+  });
+
+  it('edit creates a new version of the enabled policy and keeps the old one for its bookings', async () => {
+    const [current] = await enabledOf(ids.company1);
+    const oldTiers = await prisma.cancellationPolicyTier.findMany({
+      where: { policy_tier_id: current.id },
+    });
+    const v2 = await s.policies.updateCancellationPolicy({
+      id: current.id,
+      companyId: ids.company1,
+      tiers: [tier(12, 60)],
+    });
+    expect(v2.id).not.toBe(current.id);
+    expect(v2.description).toBe(current.description); // kept
+    expect(await enabledOf(ids.company1)).toEqual([
+      { id: v2.id, description: current.description },
+    ]);
+    expect(
+      await prisma.cancellationPolicyTier.findMany({
+        where: { policy_tier_id: current.id },
+      }),
+    ).toEqual(oldTiers);
+
+    // the super admin (no company scope), with a new description
+    const v3 = await s.policies.updateCancellationPolicy({
+      id: v2.id,
+      companyId: undefined,
+      description: 'Summer',
+      tiers: [tier(12, 60)],
+    });
+    expect(v3.description).toBe('Summer');
+
+    // a replaced version, another company's policy, an unknown id
+    expect(
+      await failure(() =>
+        s.policies.updateCancellationPolicy({
+          id: v2.id,
+          companyId: ids.company1,
+          tiers: [tier(12, 60)],
+        }),
+      ),
+    ).toEqual({
+      status: 409,
+      message:
+        "Only the company's current cancellation policy can be edited; this one has been replaced.",
+    });
+    for (const id of [v3.id, randomUUID()]) {
+      expect(
+        await failure(() =>
+          s.policies.updateCancellationPolicy({
+            id,
+            companyId: ids.company2,
+            tiers: [tier(12, 60)],
+          }),
+        ),
+      ).toEqual({ status: 404, message: 'Cancellation policy not found.' });
+    }
+    // invalid tiers change nothing
+    expect(
+      (
+        await failure(() =>
+          s.policies.updateCancellationPolicy({
+            id: v3.id,
+            companyId: ids.company1,
+            tiers: [tier(12, 60), tier(12, 50)],
+          }),
+        )
+      ).status,
+    ).toBe(400);
+    expect(await enabledOf(ids.company1)).toEqual([
+      { id: v3.id, description: 'Summer' },
+    ]);
+  });
+
+  it('the database allows one enabled policy per company', async () => {
+    const e = await errorOf(
+      () =>
+        prisma.$executeRaw`
+        INSERT INTO cancellation_policies ("companyId", enabled) VALUES (${ids.company1}::uuid, true)`,
+    );
+    expect(JSON.stringify(e)).toContain(
+      'UQ_cancellation_policies_enabled_company',
+    );
+    await prisma.$executeRaw`
+      INSERT INTO cancellation_policies ("companyId", enabled) VALUES (${ids.company1}::uuid, false)`;
   });
 });
