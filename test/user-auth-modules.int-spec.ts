@@ -36,6 +36,10 @@ import { VerifyOtpDTO } from 'src/dto/verify-otp.dto';
 import { JwtStrategy } from 'src/auth/jwt-strategy';
 import { RefreshJwtStrategy } from 'src/auth/refresh-token-jwt-strategy';
 import { AccessTokenJWTGuard } from 'src/auth/guard/access-token-jwt.guard';
+import { OptionalAccessTokenJWTGuard } from 'src/auth/guard/optional-access-token-jwt.guard';
+import { AuthController } from 'src/auth/auth.controller';
+import { BookingController } from 'src/booking/booking.controller';
+import { UserController } from 'src/user/user.controller';
 import { OTPVerifyJWTGuard } from 'src/auth/guard/otp-verify-jwt.guard';
 import {
   resetSchemaFromMigrations,
@@ -1973,8 +1977,10 @@ describe('F28: passenger sign-up with an SMS code; claims the passwordless user 
     ).toEqual(invalid);
 
     const tokens = await confirm('+251988000001', code);
+    // F53: the token carries no phone (the profile is read from /auth/me)
+    expect(token(tokens.accessToken)).not.toHaveProperty('phone');
     expect(token(tokens.accessToken)).toMatchObject({
-      phone: '0988000001',
+      passwordSet: true,
       role: 'PASSANGER',
       realm: 'PASSANGER',
       purpose: 'accessToken',
@@ -2092,5 +2098,114 @@ describe('F28: passenger sign-up with an SMS code; claims the passwordless user 
     expect(await errorsFor({ firstName: '' })).toEqual([
       'firstName should not be empty',
     ]);
+  });
+});
+
+// ---------------------------------------------------------------- F53
+describe('F53: minimal token claims and the first password change enforced by the API', () => {
+  const pending = {
+    userId: 'u1',
+    role: 'SALES',
+    purpose: 'accessToken',
+    passwordSet: false,
+  };
+  /** The context of a controller route, by class and method name. */
+  const at = (cls: { prototype: object }, name: string) =>
+    ({
+      getHandler: () => (cls.prototype as Record<string, unknown>)[name],
+      getClass: () => cls,
+    }) as unknown as ExecutionContext;
+
+  it('access tokens carry only the claims authorization and routing need', async () => {
+    const login = (await s.auth.login({
+      phone: '0911000000',
+      password: PASSWORDS.current,
+    })) as { accessToken: string; refreshToken: string };
+    const refreshed = (await s.auth.refreshToken(
+      ids.admin,
+      login.refreshToken,
+    )) as { accessToken: string };
+    for (const raw of [login.accessToken, refreshed.accessToken]) {
+      const payload = jwt.decode<Record<string, unknown>>(raw);
+      expect(Object.keys(payload).sort()).toEqual([
+        'companyId',
+        'exp',
+        'iat',
+        'passwordSet',
+        'purpose',
+        'realm',
+        'role',
+        'sub',
+      ]);
+    }
+  });
+
+  it('the JWT strategy passes passwordSet on', async () => {
+    const strategy = new JwtStrategy({
+      get: () => 'test-access-secret',
+    } as unknown as ConfigService);
+    expect(
+      await strategy.validate({
+        sub: 'u1',
+        purpose: 'accessToken',
+        passwordSet: false,
+      }),
+    ).toMatchObject({ userId: 'u1', passwordSet: false });
+  });
+
+  it('a user who must change their password reaches only me, change-password and logout', () => {
+    const guards = [
+      new AccessTokenJWTGuard(),
+      new OptionalAccessTokenJWTGuard(),
+    ];
+    for (const guard of guards) {
+      for (const route of ['me', 'changePassword', 'logout']) {
+        expect(
+          guard.handleRequest<unknown>(
+            null,
+            pending,
+            null,
+            at(AuthController, route),
+          ),
+        ).toBe(pending);
+      }
+      for (const route of [
+        [BookingController, 'createTrip'],
+        [UserController, 'createUser'],
+      ]) {
+        expect(() =>
+          guard.handleRequest<unknown>(
+            null,
+            pending,
+            null,
+            at(...(route as [{ prototype: object }, string])),
+          ),
+        ).toThrow('Change your password first.');
+      }
+      // a set password, or an older token without the claim, is not limited
+      for (const user of [
+        { ...pending, passwordSet: true },
+        { userId: 'u1', purpose: 'accessToken' },
+      ]) {
+        expect(
+          guard.handleRequest<unknown>(
+            null,
+            user,
+            null,
+            at(BookingController, 'createTrip'),
+          ),
+        ).toBe(user);
+      }
+    }
+    try {
+      new AccessTokenJWTGuard().handleRequest<unknown>(
+        null,
+        pending,
+        null,
+        at(BookingController, 'createTrip'),
+      );
+    } catch (e) {
+      expect((e as HttpException).getStatus()).toBe(403);
+    }
   });
 });

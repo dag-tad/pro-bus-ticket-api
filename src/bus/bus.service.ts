@@ -5,7 +5,7 @@ import {
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
-import { CreateBusModelDTO } from 'src/dto/bus-model.dto';
+import { CreateBusModelDTO, UpdateBusModelDTO } from 'src/dto/bus-model.dto';
 import { CreateBusDTO } from 'src/dto/create-bus.dto';
 import { BusStatus } from 'src/enums/bus-status.enum';
 import { PaginationDto } from 'src/dto/pagination.dto';
@@ -447,7 +447,7 @@ export class BusService {
 
   async updateBusModel(
     id: string,
-    _data: CreateBusModelDTO,
+    _data: UpdateBusModelDTO,
     userId: string,
   ): Promise<BusModelRow | null> {
     if (!(await this.userExists(userId))) {

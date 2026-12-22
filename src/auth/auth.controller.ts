@@ -1,3 +1,4 @@
+import { AllowPendingPassword } from 'src/decorators/allow-pending-password.decorator';
 import {
   Body,
   Controller,
@@ -105,6 +106,7 @@ export class AuthController {
 
   @Get('me')
   @UseGuards(AccessTokenJWTGuard)
+  @AllowPendingPassword()
   @RequireAccess(['*'], ['*'])
   async me(@CurrentUser('userId') id: string) {
     return await this.authService.getMe(id);
@@ -134,6 +136,7 @@ export class AuthController {
 
   @Post('change-password')
   @UseGuards(AccessTokenJWTGuard)
+  @AllowPendingPassword()
   @RequireAccess(['*'], ['*'])
   async changePassword(
     @Body() changePasswordDTO: ChangePasswordDto,
@@ -157,6 +160,7 @@ export class AuthController {
 
   @Post('logout')
   @UseGuards(AccessTokenJWTGuard)
+  @AllowPendingPassword()
   @RequireAccess(['*'], ['*'])
   async logout(@Req() req): Promise<{ message: string } | HttpException> {
     const { userId } = req.user;

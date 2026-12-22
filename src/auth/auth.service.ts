@@ -32,23 +32,21 @@ import {
 } from '../prisma/selects';
 
 /**
- * Columns kept out of access-token claims. fanNumber was added during the Prisma
- * port (D7: no user secrets in what the client receives).
+ * The access-token claims (F53, user decision): only what authorization and the web app's
+ * routing need. The profile (name, phone, email) is read from /auth/me, not the token.
  */
-const NON_CLAIM_COLUMNS = new Set([
-  'password',
-  'passwordHistory',
-  'enabled',
-  'enable2FA',
-  'lastLogin',
-  'fanNumber',
-  'id',
-]);
-
-function accessTokenClaims(user: object): Record<string, unknown> {
-  return Object.fromEntries(
-    Object.entries(user).filter(([key]) => !NON_CLAIM_COLUMNS.has(key)),
-  );
+function accessTokenClaims(user: {
+  role: string;
+  realm: string;
+  companyId: string | null;
+  passwordSet: boolean;
+}): Record<string, unknown> {
+  return {
+    role: user.role,
+    realm: user.realm,
+    companyId: user.companyId,
+    passwordSet: user.passwordSet,
+  };
 }
 
 /** Password reset limits (audit F12). */

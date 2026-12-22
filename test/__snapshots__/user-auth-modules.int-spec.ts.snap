@@ -4,22 +4,12 @@ exports[`AuthService login success without 2FA: tokens, refresh token kept in re
 {
   "accessToken": {
     "companyId": "<company1>",
-    "createdAt": "2026-01-02T08:30:00.000Z",
-    "createdById": "<admin>",
-    "email": "cora@selam.test",
-    "firstName": "Cora",
-    "gender": "MALE",
-    "lastName": "Tester",
     "lifetime": 600,
-    "notificationMethod": "SMS",
     "passwordSet": false,
-    "phone": "0911000001",
-    "profilePictureUrl": "https://img/p.png",
     "purpose": "accessToken",
     "realm": "TRANSPORT_COMPANY",
     "role": "COMPANY_ADMIN",
     "sub": "<companyAdmin>",
-    "updatedAt": "2026-01-02T08:30:00.000Z",
   },
   "refreshToken": {
     "jti": "<jti>",
@@ -187,21 +177,12 @@ exports[`AuthService tokens and passwords refreshToken: unknown user; new tokens
 exports[`AuthService tokens and passwords refreshToken: unknown user; new tokens 2`] = `
 {
   "accessToken": {
-    "createdAt": "2026-01-01T08:30:00.000Z",
-    "email": "ada@example.com",
-    "firstName": "Ada",
-    "gender": "MALE",
-    "lastName": "Tester",
     "lifetime": 300,
-    "notificationMethod": "SMS",
     "passwordSet": false,
-    "phone": "0911000000",
-    "profilePictureUrl": "https://img/p.png",
     "purpose": "accessToken",
     "realm": "SYSTEM",
     "role": "SUPER_ADMIN",
     "sub": "<admin>",
-    "updatedAt": "2026-01-01T08:30:00.000Z",
   },
   "refreshToken": {
     "jti": "<jti>",

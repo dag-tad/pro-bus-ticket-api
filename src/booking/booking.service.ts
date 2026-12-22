@@ -470,7 +470,8 @@ export class BookingService {
    * lookups are limited per phone and per number (F27).
    */
   async getBookingDetailByBookingNumber(bookingNumber: string, phone: string) {
-    if (!phone || !phone.trim()) {
+    // F53: a repeated query parameter arrives as an array
+    if (typeof phone !== 'string' || !phone.trim()) {
       throw new BadRequestException('The passenger phone number is required.');
     }
 
@@ -550,10 +551,11 @@ export class BookingService {
    * 404. Failed lookups are limited per phone and per reference.
    */
   async lookupBookingByReference(reference: string, phone: string) {
-    if (!reference || !reference.trim()) {
+    // F53: a repeated query parameter arrives as an array
+    if (typeof reference !== 'string' || !reference.trim()) {
       throw new BadRequestException('The booking reference is required.');
     }
-    if (!phone || !phone.trim()) {
+    if (typeof phone !== 'string' || !phone.trim()) {
       throw new BadRequestException('The phone number is required.');
     }
     const bookingReference = reference.trim().toUpperCase();

@@ -29,7 +29,7 @@ import {
   ApiResponse,
   ApiTags,
 } from '@nestjs/swagger';
-import { CreateBusModelDTO } from 'src/dto/bus-model.dto';
+import { CreateBusModelDTO, UpdateBusModelDTO } from 'src/dto/bus-model.dto';
 import { CreateBusDTO } from 'src/dto/create-bus.dto';
 import { CurrentUser } from 'src/decorators/current-user.decorator';
 import { PaginationDto } from 'src/dto/pagination.dto';
@@ -85,7 +85,7 @@ export class BusController {
   @Post('model/create')
   async createBusModel(
     @CurrentUser('userId') id: string,
-    @Body() model: any,
+    @Body() model: CreateBusModelDTO, // F53: validated
   ): Promise<any> {
     return this.busService.createBusModel(model, id);
   }
@@ -102,14 +102,14 @@ export class BusController {
 
   @ApiOperation({ summary: 'Update bus model' })
   @ApiBody({
-    type: CreateBusModelDTO,
+    type: UpdateBusModelDTO,
   })
   @RequireAccess([REALM.SYSTEM], [ROLE.SUPER_ADMIN])
   @Patch('model/:id')
   async updateBusModel(
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentUser('userId') userId: string,
-    @Body() model: any,
+    @Body() model: UpdateBusModelDTO, // F53: validated; only the fields sent change
   ): Promise<any> {
     return this.busService.updateBusModel(id, model, userId);
   }

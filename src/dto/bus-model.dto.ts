@@ -1,156 +1,95 @@
-import { ApiProperty } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
+import { ApiProperty, PartialType } from '@nestjs/swagger';
+import { Transform, Type } from 'class-transformer';
 import {
   IsArray,
   IsBoolean,
   IsIn,
   IsInt,
   IsNotEmpty,
-  IsNumber,
   IsObject,
   IsOptional,
-  IsPositive,
   IsString,
+  Min,
   ValidateNested,
 } from 'class-validator';
 import { BusClass } from 'src/enums/bus-class.enum';
 import { FuelType } from 'src/enums/fuel-type.enum';
 
-class SeatCellDTO {
-  @ApiProperty({
-    enum: ['seat', 'aisle', 'door', 'restroom'],
-    example: 'seat',
-  })
-  @IsString()
-  @IsIn(['seat', 'aisle', 'door', 'restroom', 'driver'])
-  type!: 'seat' | 'aisle' | 'door' | 'restroom' | 'driver';
+const CELL_TYPES = ['driver', 'seat', 'aisle', 'door', 'restroom'] as const;
+
+/** F53: a cell of a bus model layout; seat numbers are text, as the web app sends them. */
+class BusModelSeatCellDTO {
+  @ApiProperty({ enum: CELL_TYPES, example: 'seat' })
+  @IsIn(CELL_TYPES)
+  type!: (typeof CELL_TYPES)[number];
 
   @ApiProperty({
-    type: 'number',
+    type: 'string',
     nullable: true,
-    example: 12,
+    required: false,
+    example: '12',
+    description: 'Text; a number is accepted and stored as text',
   })
-  @IsNumber()
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'number' ? String(value) : value,
+  )
+  @IsString()
   @IsOptional()
-  seatNumber!: string | number | null;
+  seatNumber?: string | null;
 }
 
 export class BusAmenitiesDTO {
-  @ApiProperty({
-    description: 'TV availability',
-    example: true,
-    required: true,
-  })
+  @ApiProperty({ description: 'TV availability', example: true })
   @IsBoolean()
-  @IsNotEmpty()
   tv: boolean;
 
-  @ApiProperty({
-    description: 'WiFi availability',
-    example: false,
-    required: true,
-  })
+  @ApiProperty({ description: 'WiFi availability', example: false })
   @IsBoolean()
-  @IsNotEmpty()
   wifi: boolean;
 
-  @ApiProperty({
-    description: 'Restroom availability',
-    example: true,
-    required: true,
-  })
+  @ApiProperty({ description: 'Restroom availability', example: true })
   @IsBoolean()
-  @IsNotEmpty()
   restroom: boolean;
 
-  @ApiProperty({
-    description: 'Power outlet availability',
-    example: true,
-    required: true,
-  })
+  @ApiProperty({ description: 'Power outlet availability', example: true })
   @IsBoolean()
-  @IsNotEmpty()
   usbCharging: boolean;
 
-  @ApiProperty({
-    description: 'Air conditioning availability',
-    example: true,
-    required: true,
-  })
+  @ApiProperty({ description: 'Air conditioning availability', example: true })
   @IsBoolean()
-  @IsNotEmpty()
   ac: boolean;
 
-  @ApiProperty({
-    description: 'Reclining seats availability',
-    example: true,
-    required: true,
-  })
+  @ApiProperty({ description: 'Reclining seats availability', example: true })
   @IsBoolean()
-  @IsNotEmpty()
   recliningSeats: boolean;
 
-  @ApiProperty({
-    description: 'Reading light availability',
-    example: true,
-    required: true,
-  })
+  @ApiProperty({ description: 'Reading light availability', example: true })
   @IsBoolean()
-  @IsNotEmpty()
   readingLight: boolean;
 }
 
+/** F53: validated against what the web app's bus model form sends. */
 export class CreateBusModelDTO {
-  @ApiProperty({
-    description: 'Bus manufacturer name',
-    example: 'Toyota',
-    required: true,
-  })
+  @ApiProperty({ description: 'Bus manufacturer name', example: 'Toyota' })
   @IsString()
   @IsNotEmpty()
   manufacturer: string;
 
-  @ApiProperty({
-    description: 'Bus model',
-    example: 'Coaster',
-    required: true,
-  })
+  @ApiProperty({ description: 'Bus model', example: 'Coaster' })
   @IsString()
   @IsNotEmpty()
   model: string;
 
-  @ApiProperty({
-    description: 'Manufacutred year',
-    example: 2026,
-    required: true,
-  })
+  @ApiProperty({ description: 'Year of manufacture', example: 2026 })
   @IsInt()
-  @IsNotEmpty()
   yearOfManufacture: number;
 
-  @ApiProperty({
-    description: 'Total seat',
-    example: 40,
-    required: true,
-  })
+  @ApiProperty({ description: 'Total seats', example: 40 })
   @IsInt()
-  @IsNotEmpty()
+  @Min(1)
   totalSeats: number;
 
-  @ApiProperty({
-    description: 'Bus amenities',
-    type: BusAmenitiesDTO,
-    required: false,
-    example: {
-      tv: true,
-      wifi: false,
-      restroom: true,
-      powerOutlet: true,
-      ac: true,
-      recliningSeats: true,
-      readingLight: true,
-    },
-  })
+  @ApiProperty({ description: 'Bus amenities', type: BusAmenitiesDTO })
   @IsObject()
   @ValidateNested()
   @Type(() => BusAmenitiesDTO)
@@ -158,69 +97,52 @@ export class CreateBusModelDTO {
 
   @ApiProperty({
     description: 'Bus class',
+    enum: BusClass,
     example: 'standard',
-    required: true,
+    required: false,
   })
-  @IsString()
-  @IsNotEmpty()
-  class: BusClass;
+  @IsIn(Object.values(BusClass))
+  @IsOptional()
+  class?: BusClass;
 
   @ApiProperty({
     description: 'Fuel type',
+    enum: FuelType,
     example: 'diesel',
-    required: true,
+    required: false,
   })
-  @IsString()
-  @IsNotEmpty()
-  fuelType: FuelType;
+  @IsIn(Object.values(FuelType))
+  @IsOptional()
+  fuelType?: FuelType;
 
-  //   @ApiProperty({
-  //     description: 'Baggage capacity in kg per passenger',
-  //     example: 40,
-  //     required: true,
-  //   })
-  //   @IsPositive()
-  //   @IsNotEmpty()
-  //   baggageCapacity: number;
+  @ApiProperty({ description: 'Description', required: false })
+  @IsString()
+  @IsOptional()
+  description?: string;
 
   @ApiProperty({
-    description: 'Description',
-    example: 'description',
-    required: true,
-  })
-  @IsString()
-  @IsNotEmpty()
-  description: string;
-
-  @ApiProperty({
-    description: '2D Seat layout array',
+    description: '2D seat layout: rows of cells',
     type: 'array',
-    items: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: {
-          type: { type: 'string', enum: ['seat', 'aisle', 'door', 'restroom'] },
-          seatNumber: { type: 'number', nullable: true },
-        },
-      },
-    },
+    items: { type: 'array', items: { type: 'object' } },
     example: [
       [
-        { type: 'seat', seatNumber: 1 },
-        { type: 'seat', seatNumber: 2 },
+        { type: 'seat', seatNumber: '1' },
+        { type: 'seat', seatNumber: '2' },
         { type: 'door', seatNumber: null },
       ],
       [
-        { type: 'seat', seatNumber: 3 },
-        { type: 'seat', seatNumber: 4 },
+        { type: 'seat', seatNumber: '3' },
         { type: 'aisle', seatNumber: null },
-        { type: 'seat', seatNumber: 5 },
+        { type: 'seat', seatNumber: '4' },
       ],
     ],
   })
   @IsArray()
+  @IsArray({ each: true })
   @ValidateNested({ each: true })
-  @Type(() => SeatCellDTO)
-  seatLayout!: SeatCellDTO[][];
+  @Type(() => BusModelSeatCellDTO)
+  seatLayout!: BusModelSeatCellDTO[][];
 }
+
+/** F53: an edit may send only some fields. */
+export class UpdateBusModelDTO extends PartialType(CreateBusModelDTO) {}

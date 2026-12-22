@@ -30,24 +30,27 @@ async function bootstrap() {
     }),
   );
 
-  const config = new DocumentBuilder()
-    .setTitle('API Documentation')
-    .setDescription('API documentation for B-Ticketing')
-    .setVersion('1.0')
-    .addTag('Booking', 'Integrated bus booking system')
-    .addBearerAuth(
-      {
-        type: 'http',
-        scheme: 'bearer',
-        bearerFormat: 'JWT',
-        in: 'header',
-      },
-      'accessToken',
-    )
-    .build();
+  // F53 (user decision): the API documentation is not served in production.
+  if (process.env.NODE_ENV !== 'production') {
+    const config = new DocumentBuilder()
+      .setTitle('API Documentation')
+      .setDescription('API documentation for B-Ticketing')
+      .setVersion('1.0')
+      .addTag('Booking', 'Integrated bus booking system')
+      .addBearerAuth(
+        {
+          type: 'http',
+          scheme: 'bearer',
+          bearerFormat: 'JWT',
+          in: 'header',
+        },
+        'accessToken',
+      )
+      .build();
 
-  const document = SwaggerModule.createDocument(app, config);
-  SwaggerModule.setup('docs', app, document);
+    const document = SwaggerModule.createDocument(app, config);
+    SwaggerModule.setup('docs', app, document);
+  }
 
   await app.listen(process.env.PORT ?? 3001, () => {
     console.log(`🚀 Pro-bus is running on ${process.env.PORT}`);

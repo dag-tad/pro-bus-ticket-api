@@ -27,6 +27,8 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       role: payload.role,
       realm: payload.realm,
       companyId: payload.companyId,
+      // F53: false until a first password is changed (checked by the access guards)
+      passwordSet: (payload as { passwordSet?: boolean }).passwordSet,
       // checked by AccessTokenJWTGuard and OTPVerifyJWTGuard (F17)
       purpose: payload.purpose,
     };
