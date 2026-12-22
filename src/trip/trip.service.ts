@@ -227,7 +227,7 @@ export class TripService {
   }
 
   async findAllBusses(
-    options: PaginationDto & { departureDate: string },
+    options: { page?: number; limit?: number; departureDate: string },
     companyId: string,
   ): Promise<PaginatedResponse<unknown>> {
     const { page = 1, limit = 100 } = options;
@@ -261,7 +261,29 @@ export class TripService {
         where,
         include: {
           model: true,
-          driverBuses: { include: { driver: { include: { user: true } } } },
+          // F56: only the current assignment, and only the driver fields shown
+          driverBuses: {
+            where: { isActive: true },
+            orderBy: { assignedAt: 'desc' },
+            take: 1,
+            select: {
+              isActive: true,
+              driver: {
+                select: {
+                  id: true,
+                  user: {
+                    select: {
+                      firstName: true,
+                      lastName: true,
+                      email: true,
+                      phone: true,
+                      gender: true,
+                    },
+                  },
+                },
+              },
+            },
+          },
         },
         orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
         ...toSkipTake(page, limit),
@@ -305,17 +327,20 @@ export class TripService {
     const scope = companyFilter(companyId);
     const statuses = Object.values(TripStatus);
 
-    // Count for each status individually
-    const counts = await Promise.all(
-      statuses.map(async (status) => {
-        const count = await this.prisma.trip.count({
-          where: { ...scope, status: status as string as DbTripStatus },
-        });
-        return { status, count };
-      }),
+    // F56: one grouped count instead of one count per status
+    const grouped = await this.prisma.trip.groupBy({
+      by: ['status'],
+      where: scope,
+      _count: { _all: true },
+    });
+    const byStatus = new Map<string, number>(
+      grouped.map((row) => [row.status as string, row._count._all]),
     );
-
-    const totalTrips = await this.prisma.trip.count({ where: scope });
+    const counts = statuses.map((status) => ({
+      status,
+      count: byStatus.get(status) ?? 0,
+    }));
+    const totalTrips = grouped.reduce((sum, row) => sum + row._count._all, 0);
 
     return [{ status: 'total_trips', count: totalTrips }, ...counts];
   }

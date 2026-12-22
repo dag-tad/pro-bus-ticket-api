@@ -172,3 +172,21 @@ export class CompanyTripsQueryDto extends TolerantPageDto {
   @IsString()
   search?: string;
 }
+
+/**
+ * F56: the company's buses free on a day (trip planning). Was typed inline, so `page` and
+ * `limit` reached the query as text and the route failed.
+ */
+export class AvailableBusesQueryDto extends TolerantPageDto {
+  @ApiPropertyOptional({
+    description: 'The Ethiopian day (YYYY-MM-DD, or a date string with offset)',
+  })
+  @IsString()
+  departureDate: string;
+
+  @ApiPropertyOptional({ description: 'Sent by the web app; not used' })
+  @Transform(blank)
+  @IsOptional()
+  @IsString()
+  search?: string;
+}

@@ -14,7 +14,7 @@ import { CurrentUser } from 'src/decorators/current-user.decorator';
 import type { User } from 'src/generated/prisma/client';
 import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
 import { PaginationDto } from 'src/dto/pagination.dto';
-import { CompanyTripsQueryDto } from 'src/dto/trip-search.dto';
+import { CompanyTripsQueryDto, AvailableBusesQueryDto } from 'src/dto/trip-search.dto';
 import { RequireAccess } from 'src/decorators/access.decorator';
 import { REALM } from 'src/enums/realm.enum';
 import { ROLE } from 'src/enums/role.enum';
@@ -59,7 +59,7 @@ export class TripController {
   @Get('busses')
   async getBusses(
     @CurrentUser() user: User,
-    @Query(new NormalizeQueryPipe()) options: PaginationDto & { departureDate: string },
+    @Query() options: AvailableBusesQueryDto, // F56: validated and converted
   ) {
     const _user = user as unknown as any;
     const companyId = _user.companyId ? _user.companyId : _user.companyId;

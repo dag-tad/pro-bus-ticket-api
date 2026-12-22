@@ -12,6 +12,9 @@
  * keys with null values dropped, user secrets dropped.
  */
 // Time zone: test/support/global-setup.ts sets TZ=UTC (production runs in UTC).
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
+import { AvailableBusesQueryDto } from 'src/dto/trip-search.dto';
 import { randomUUID } from 'crypto';
 import { ConfigService } from '@nestjs/config';
 import { TripService } from 'src/trip/trip.service';
@@ -889,5 +892,35 @@ describe('F35: trip stats per company, or for every company (super admin)', () =
         where: { companyId: ids.company1, status: 'scheduled' },
       }),
     );
+  });
+});
+
+describe('F56: the bus list for trip planning takes its paging as query text', () => {
+  it('converts what the web app sends, and still needs the day', async () => {
+    const parse = async (query: object) => {
+      const dto = plainToInstance(AvailableBusesQueryDto, query, {
+        enableImplicitConversion: true,
+      });
+      const errors = await validate(dto, { whitelist: true });
+      return {
+        page: dto.page,
+        limit: dto.limit,
+        errors: errors.map((e) => e.property),
+      };
+    };
+    expect(
+      await parse({
+        page: '2',
+        limit: '20',
+        search: 'undefined',
+        departureDate: '2026-12-25',
+      }),
+    ).toEqual({ page: 2, limit: 20, errors: [] });
+    expect(
+      await parse({ page: 'NaN', limit: 'NaN', departureDate: '2026-12-25' }),
+    ).toEqual({ page: 1, limit: 10, errors: [] });
+    expect((await parse({ page: '1', limit: '10' })).errors).toEqual([
+      'departureDate',
+    ]);
   });
 });

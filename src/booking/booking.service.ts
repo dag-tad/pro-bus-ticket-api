@@ -11,6 +11,7 @@ import {
 import { REALM } from 'src/enums/realm.enum';
 import { buildPaginatedResponse, toSkipTake } from 'src/common/pagination';
 import axios from 'axios';
+import { randomUUID } from 'crypto';
 import {
   CreateBookingDTO,
   MAX_SEATS_PER_BOOKING,
@@ -908,20 +909,21 @@ export class BookingService {
           select: { id: true },
         });
 
+        // F56: the passengers and their seats in two inserts, not two per passenger
+        const passengerRows: Prisma.PassengerCreateManyInput[] = [];
+        const seatRows: Prisma.BookingPassengerCreateManyInput[] = [];
         for (const passengerData of requestedPassengers) {
           const tripSeat = seatByNumber.get(passengerData.seatNumber)!;
           // F26: none of their own is allowed; the contact phone is used.
           const phoneNumber = passengerData.phone?.trim()
             ? normalizeEthiopianPhone(passengerData.phone)
             : null;
-
-          const passenger = await tx.passenger.create({
-            data: {
-              phoneNumber,
-              fullName: passengerData.fullName,
-              idNumber: passengerData.idNumber,
-            },
-            select: { id: true },
+          const passengerId = randomUUID();
+          passengerRows.push({
+            id: passengerId,
+            phoneNumber,
+            fullName: passengerData.fullName,
+            idNumber: passengerData.idNumber,
           });
 
           // F42: the saved passenger this seat is for; "save" adds the
@@ -940,20 +942,20 @@ export class BookingService {
                 })
               : null);
 
-          await tx.bookingPassenger.create({
-            data: {
-              bookingId: savedBooking.id,
-              passengerId: passenger.id,
-              tripSeatId: tripSeat.id,
-              tripId: trip.id,
-              seatNumber: passengerData.seatNumber,
-              platformFee: seat.platformFee,
-              totalAmount: seat.total,
-              isBoarded: false,
-              savedPassengerId,
-            },
+          seatRows.push({
+            bookingId: savedBooking.id,
+            passengerId,
+            tripSeatId: tripSeat.id,
+            tripId: trip.id,
+            seatNumber: passengerData.seatNumber,
+            platformFee: seat.platformFee,
+            totalAmount: seat.total,
+            isBoarded: false,
+            savedPassengerId,
           });
         }
+        await tx.passenger.createMany({ data: passengerRows });
+        await tx.bookingPassenger.createMany({ data: seatRows });
 
         // AVAILABLE → HELD for exactly these seats of this trip, owned by this
         // booking; decrements this trip's counter once.
