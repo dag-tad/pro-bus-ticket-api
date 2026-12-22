@@ -36,6 +36,9 @@ import { VerifyOtpDTO } from 'src/dto/verify-otp.dto';
 import { JwtStrategy } from 'src/auth/jwt-strategy';
 import { RefreshJwtStrategy } from 'src/auth/refresh-token-jwt-strategy';
 import { AccessTokenJWTGuard } from 'src/auth/guard/access-token-jwt.guard';
+import { AccessGuard } from 'src/auth/guard/access.guard';
+import { ACCESS_KEY } from 'src/decorators/access.decorator';
+import { Reflector } from '@nestjs/core';
 import { OptionalAccessTokenJWTGuard } from 'src/auth/guard/optional-access-token-jwt.guard';
 import { AuthController } from 'src/auth/auth.controller';
 import { BookingController } from 'src/booking/booking.controller';
@@ -2207,5 +2210,58 @@ describe('F53: minimal token claims and the first password change enforced by th
     } catch (e) {
       expect((e as HttpException).getStatus()).toBe(403);
     }
+  });
+});
+
+// ---------------------------------------------------------------- F55
+describe('F55: a refused route does not reveal its roles or the caller', () => {
+  const at = (
+    user: object | undefined,
+    requirements: object | undefined,
+  ): ExecutionContext => {
+    const handler = () => undefined;
+    if (requirements) Reflect.defineMetadata(ACCESS_KEY, requirements, handler);
+    class SomeController {}
+    return {
+      switchToHttp: () => ({ getRequest: () => ({ user }) }),
+      getHandler: () => handler,
+      getClass: () => SomeController,
+    } as unknown as ExecutionContext;
+  };
+  const guard = new AccessGuard(new Reflector());
+  const failure = (ctx: ExecutionContext) => {
+    try {
+      guard.canActivate(ctx);
+      return 'allowed';
+    } catch (e) {
+      const err = e as HttpException;
+      return { status: err.getStatus(), message: err.message };
+    }
+  };
+  const sales = { userId: 'u1', realm: 'TRANSPORT_COMPANY', role: 'SALES' };
+
+  it('a wrong role gets the same 403 as a route without rules, with no details', () => {
+    const denied = {
+      status: 403,
+      message: "You don't have access to this resource.",
+    };
+    expect(
+      failure(
+        at(sales, { realms: ['SYSTEM'], roles: ['SUPER_ADMIN'], mode: 'AND' }),
+      ),
+    ).toEqual(denied);
+    expect(
+      failure(
+        at(sales, { realms: ['SYSTEM'], roles: ['SUPER_ADMIN'], mode: 'OR' }),
+      ),
+    ).toEqual(denied);
+    expect(failure(at(sales, undefined))).toEqual(denied);
+    expect(
+      failure(at(sales, { realms: ['TRANSPORT_COMPANY'], roles: ['SALES'] })),
+    ).toBe('allowed');
+    expect(failure(at(undefined, { realms: ['*'], roles: ['*'] }))).toEqual({
+      status: 401,
+      message: 'User not authenticated',
+    });
   });
 });

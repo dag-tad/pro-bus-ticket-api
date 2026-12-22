@@ -4,6 +4,7 @@ import {
   CanActivate,
   ExecutionContext,
   ForbiddenException,
+  Logger,
   UnauthorizedException,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
@@ -12,8 +13,13 @@ import {
   AccessRequirements,
 } from 'src/decorators/access.decorator';
 
+/** F55: the caller is not told which roles or realms a route needs, nor their own. */
+export const ACCESS_DENIED = "You don't have access to this resource.";
+
 @Injectable()
 export class AccessGuard implements CanActivate {
+  private readonly logger = new Logger(AccessGuard.name);
+
   constructor(private reflector: Reflector) {}
 
   canActivate(context: ExecutionContext): boolean {
@@ -33,9 +39,11 @@ export class AccessGuard implements CanActivate {
 
     // If no access requirements defined, deny access by default (secure by default)
     if (!requirements) {
-      throw new ForbiddenException(
-        'No access requirements defined for this endpoint',
+      // a route without @RequireAccess is a programming error: visible in the logs only
+      this.logger.warn(
+        `No access requirements on ${context.getClass().name}.${context.getHandler().name}`,
       );
+      throw new ForbiddenException(ACCESS_DENIED);
     }
 
     const { realms, roles, mode = 'AND' } = requirements;
@@ -80,10 +88,10 @@ export class AccessGuard implements CanActivate {
     }
 
     if (!hasAccess) {
-      throw new ForbiddenException(
-        `Access denied: Required ${requiredMessage}. ` +
-          `User has realm="${user.realm || 'undefined'}", role="${user.role || 'undefined'}"`,
+      this.logger.debug(
+        `Access denied on ${context.getClass().name}.${context.getHandler().name}: required ${requiredMessage}; caller realm=${user.realm || 'undefined'}, role=${user.role || 'undefined'}`,
       );
+      throw new ForbiddenException(ACCESS_DENIED);
     }
 
     return hasAccess;
