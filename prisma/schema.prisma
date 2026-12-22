@@ -63,49 +63,50 @@ model BookingPassenger {
 }
 
 model Booking {
-  id                   String             @id(map: "PK_bee6805982cc1e248e94ce94957") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
-  orderNumber          String?            @db.VarChar
-  bookingReference     String             @unique(map: "UQ_bookings_bookingReference") @db.VarChar(11)
-  contactName          String?            @db.VarChar
-  contactPhone         String?            @db.VarChar
-  externalReferenceId  String?            @db.VarChar
+  id                   String              @id(map: "PK_bee6805982cc1e248e94ce94957") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  orderNumber          String?             @db.VarChar
+  bookingReference     String              @unique(map: "UQ_bookings_bookingReference") @db.VarChar(11)
+  contactName          String?             @db.VarChar
+  contactPhone         String?             @db.VarChar
+  externalReferenceId  String?             @db.VarChar
   bookingType          BookingType
-  status               BookingStatus      @default(pending)
-  fare                 Decimal            @db.Decimal(10, 2)
-  platformFee          Decimal            @db.Decimal(10, 2)
-  totalAmount          Decimal            @db.Decimal(10, 2)
+  status               BookingStatus       @default(pending)
+  fare                 Decimal             @db.Decimal(10, 2)
+  platformFee          Decimal             @db.Decimal(10, 2)
+  totalAmount          Decimal             @db.Decimal(10, 2)
   /// F43: the company's commission when the booking was paid online (null before payment
   /// or for bookings paid before F43; 0 with no type for a cash counter sale). Charged on
   /// the seat fares and kept when seats are refunded.
   commissionType       CommissionType?
   /// F43: the company's setting then: percent of each fare, or ETB per seat.
-  commissionRate       Decimal?           @db.Decimal(10, 2)
-  commissionAmount     Decimal?           @db.Decimal(10, 2)
-  expiresAt            DateTime?          @db.Timestamptz(6)
-  paymentTime          DateTime?          @db.Timestamptz(6)
-  cancellationTime     DateTime?          @db.Timestamptz(6)
-  cancellationReason   String?            @db.VarChar
-  refundAmount         Decimal?           @db.Decimal(10, 2)
-  isBoarded            Boolean            @default(false)
-  boardedAt            DateTime?          @db.Timestamptz(6)
-  qrCodeUrl            String?            @db.VarChar
+  commissionRate       Decimal?            @db.Decimal(10, 2)
+  commissionAmount     Decimal?            @db.Decimal(10, 2)
+  expiresAt            DateTime?           @db.Timestamptz(6)
+  paymentTime          DateTime?           @db.Timestamptz(6)
+  cancellationTime     DateTime?           @db.Timestamptz(6)
+  cancellationReason   String?             @db.VarChar
+  refundAmount         Decimal?            @db.Decimal(10, 2)
+  isBoarded            Boolean             @default(false)
+  boardedAt            DateTime?           @db.Timestamptz(6)
+  qrCodeUrl            String?             @db.VarChar
   specialRequests      Json?
-  cancellationPolicyId String?            @db.VarChar
-  bookerId             String?            @db.Uuid
+  cancellationPolicyId String?             @db.Uuid
+  bookerId             String?             @db.Uuid
   /// F31: the sales person who made the booking at the counter.
-  createdById          String?            @db.Uuid
+  createdById          String?             @db.Uuid
   /// F40: when the trip departure moved by an hour or more after this booking was made;
   /// the booker may then cancel with the full amount paid refunded.
-  scheduleChangedAt    DateTime?          @db.Timestamptz(6)
-  tripId               String             @db.Uuid
-  createdAt            DateTime           @default(now()) @db.Timestamptz(6)
-  updatedAt            DateTime           @default(now()) @updatedAt @db.Timestamptz(6)
-  reviewRequired       Boolean?           @default(false)
+  scheduleChangedAt    DateTime?           @db.Timestamptz(6)
+  tripId               String              @db.Uuid
+  createdAt            DateTime            @default(now()) @db.Timestamptz(6)
+  updatedAt            DateTime            @default(now()) @updatedAt @db.Timestamptz(6)
+  reviewRequired       Boolean?            @default(false)
   reviewReason         String?
   passengers           BookingPassenger[]
-  booker               User?              @relation(fields: [bookerId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_90a688dc05b1e57bb15ce040d92")
-  createdBy            User?              @relation("BookingCreatedBy", fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_bookings_createdById")
-  trip                 Trip               @relation(fields: [tripId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_e33f0b046a54956d011b3d377ef")
+  booker               User?               @relation(fields: [bookerId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_90a688dc05b1e57bb15ce040d92")
+  createdBy            User?               @relation("BookingCreatedBy", fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_bookings_createdById")
+  trip                 Trip                @relation(fields: [tripId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_e33f0b046a54956d011b3d377ef")
+  cancellationPolicy   CancellationPolicy? @relation(fields: [cancellationPolicyId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_bookings_cancellationPolicyId")
   ratings              CompanyRating[]
   payments             Payment[]
   ratingRequests       RatingRequest[]
@@ -116,6 +117,7 @@ model Booking {
   @@index([status, expiresAt], map: "IDX_7d895a3f015624351717b1ef0a")
   @@index([tripId, status], map: "IDX_9e20110f546c6dc24d8d88b8db")
   @@index([createdById, createdAt], map: "IDX_bookings_createdById_createdAt")
+  @@index([cancellationPolicyId], map: "IDX_bookings_cancellationPolicyId")
   @@map("bookings")
 }
 
@@ -197,6 +199,7 @@ model CancellationPolicy {
   company                  TransportCompany         @relation(fields: [companyId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_d5b1d338c416add0e791d868d09")
   tiers                    CancellationPolicyTier[]
   tripCancellationPolicies TripCancellationPolicy[]
+  bookings                 Booking[]
 
   @@map("cancellation_policies")
 }
@@ -389,36 +392,41 @@ model SavedPassenger {
 }
 
 model Payment {
-  id                         String          @id(map: "PK_197ab7af18c93fbb0c9b28b4a59") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
-  transactionReference       String          @unique(map: "UQ_3ce03173f1f1ca0ef77a09175ff") @db.VarChar
-  gatewayTransactionId       String?         @db.VarChar
-  bookingId                  String?         @db.Uuid
-  payerId                    String          @db.VarChar
-  companyId                  String          @db.VarChar
+  id                         String           @id(map: "PK_197ab7af18c93fbb0c9b28b4a59") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  transactionReference       String           @unique(map: "UQ_3ce03173f1f1ca0ef77a09175ff") @db.VarChar
+  gatewayTransactionId       String?          @db.VarChar
+  bookingId                  String?          @db.Uuid
+  payerId                    String           @db.Uuid
+  companyId                  String           @db.Uuid
   paymentMethod              PaymentMethod?
   paymentChannel             PaymentChannel?
-  status                     PaymentStatus   @default(pending)
-  amount                     Decimal         @db.Decimal(10, 2)
-  platformFee                Decimal         @default(0) @db.Decimal(10, 2)
-  gatewayFee                 Decimal         @default(0) @db.Decimal(10, 2)
-  netAmount                  Decimal         @db.Decimal(10, 2)
-  currency                   String          @default("ETB") @db.VarChar
-  refundReason               String?         @db.VarChar
-  refundAmount               Decimal?        @db.Decimal(10, 2)
-  refundTransactionReference String?         @db.VarChar
-  paymentMetadata            Json?           @db.Json
-  failureDetails             Json?           @db.Json
-  settlementReference        String?         @db.VarChar
-  paymentInitiatedAt         DateTime        @db.Timestamptz(6)
-  paymentCompletedAt         DateTime?       @db.Timestamptz(6)
-  paymentFailedAt            DateTime?       @db.Timestamptz(6)
-  refundProcessedAt          DateTime?       @db.Timestamptz(6)
-  settledAt                  DateTime?       @db.Timestamptz(6)
-  createdAt                  DateTime        @default(now()) @db.Timestamptz(6)
-  updatedAt                  DateTime        @default(now()) @updatedAt @db.Timestamptz(6)
-  booking                    Booking?        @relation(fields: [bookingId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_1ead3dc5d71db0ea822706e389d")
+  status                     PaymentStatus    @default(pending)
+  amount                     Decimal          @db.Decimal(10, 2)
+  platformFee                Decimal          @default(0) @db.Decimal(10, 2)
+  gatewayFee                 Decimal          @default(0) @db.Decimal(10, 2)
+  netAmount                  Decimal          @db.Decimal(10, 2)
+  currency                   String           @default("ETB") @db.VarChar
+  refundReason               String?          @db.VarChar
+  refundAmount               Decimal?         @db.Decimal(10, 2)
+  refundTransactionReference String?          @db.VarChar
+  paymentMetadata            Json?            @db.Json
+  failureDetails             Json?            @db.Json
+  settlementReference        String?          @db.VarChar
+  paymentInitiatedAt         DateTime         @db.Timestamptz(6)
+  paymentCompletedAt         DateTime?        @db.Timestamptz(6)
+  paymentFailedAt            DateTime?        @db.Timestamptz(6)
+  refundProcessedAt          DateTime?        @db.Timestamptz(6)
+  settledAt                  DateTime?        @db.Timestamptz(6)
+  createdAt                  DateTime         @default(now()) @db.Timestamptz(6)
+  updatedAt                  DateTime         @default(now()) @updatedAt @db.Timestamptz(6)
+  booking                    Booking?         @relation(fields: [bookingId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_1ead3dc5d71db0ea822706e389d")
+  payer                      User             @relation("PaymentPayer", fields: [payerId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_payments_payerId")
+  company                    TransportCompany @relation(fields: [companyId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_payments_companyId")
+  refunds                    Refund[]
 
   @@index([bookingId], map: "IDX_payments_bookingId")
+  @@index([payerId], map: "IDX_payments_payerId")
+  @@index([companyId], map: "IDX_payments_companyId")
   @@map("payments")
 }
 
@@ -481,7 +489,7 @@ model RatingRequest {
 model Refund {
   id                  String             @id(map: "PK_5106efb01eeda7e49a78b869738") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
   refundReference     String             @unique(map: "UQ_ebb1308cf93c4a07c2cf6b4c964") @db.VarChar
-  paymentId           String?            @db.VarChar
+  paymentId           String?            @db.Uuid
   bookingId           String             @db.Uuid
   requestedById       String             @db.Uuid
   reason              RefundReason
@@ -499,9 +507,11 @@ model Refund {
   updatedAt           DateTime           @default(now()) @updatedAt @db.Timestamptz(6)
   requestedBy         User               @relation(fields: [requestedById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_d629c71e0de9132100a4b4b81fc")
   booking             Booking            @relation(fields: [bookingId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_fe9b2d56085ba9f921253b663c8")
+  payment             Payment?           @relation(fields: [paymentId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_refunds_paymentId")
   passengers          BookingPassenger[]
 
   @@index([bookingId], map: "IDX_refunds_bookingId")
+  @@index([paymentId], map: "IDX_refunds_paymentId")
   @@map("refunds")
 }
 
@@ -605,6 +615,7 @@ model TransportCompany {
   createdBy               User?                @relation("CompanyCreatedBy", fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_bc0ea720feafa17594a8850375c")
   trips                   Trip[]
   users                   User[]               @relation("UserCompany")
+  payments                Payment[]
 
   @@map("transport_companies")
 }
@@ -742,6 +753,7 @@ model User {
   updatedPlatformFees PlatformFee[]      @relation("PlatformFeeUpdatedBy")
   platformSettings    PlatformSetting[]
   refundRequests      Refund[]
+  payments            Payment[]          @relation("PaymentPayer")
   savedPassengers     SavedPassenger[]   @relation("SavedPassengerOwner")
   respondedRatings    CompanyRating[]    @relation("RatingRespondedBy")
   hiddenRatings       CompanyRating[]    @relation("RatingHiddenBy")
