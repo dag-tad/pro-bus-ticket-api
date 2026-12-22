@@ -27,6 +27,7 @@ import { ApiBody, ApiOperation, ApiQuery, ApiResponse } from '@nestjs/swagger';
 import { CreateBookingDTO } from 'src/dto/create-booking.dto';
 import { PaymentCallbackDTO } from 'src/dto/payment-callback.dto';
 import { MyBookingsQueryDto } from 'src/dto/saved-passenger.dto';
+import { SearchTripsQueryDto } from 'src/dto/trip-search.dto';
 
 type ServiceResult<K extends keyof BookingService> = BookingService[K] extends (
   ...args: never[]
@@ -42,21 +43,14 @@ export class BookingController {
   ) {}
 
   @Get('search')
+  @ApiOperation({
+    summary:
+      'Bookable trips on a route and Ethiopian day: filters, sort (price, departure, arrival, rating) and paging (F48)',
+  })
   async searchTrip(
-    @Query(new NormalizeQueryPipe())
-    options: {
-      departureCityId: string;
-      arrivalCityId: string;
-      departureDate: string;
-    },
-  ): Promise<{ data: ServiceResult<'searchTrips'> }> {
-    const result = await this.service.searchTrips(options);
-
-    if (!result) {
-      throw new NotFoundException(`Trip not found.`);
-    }
-
-    return { data: result };
+    @Query() options: SearchTripsQueryDto,
+  ): Promise<ServiceResult<'searchTrips'>> {
+    return await this.service.searchTrips(options);
   }
 
   @Get('cancellation-policy/:id')

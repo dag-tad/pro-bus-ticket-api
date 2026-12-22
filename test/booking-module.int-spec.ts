@@ -65,6 +65,9 @@ import { RatingService } from 'src/rating/rating.service';
 import { RatingController } from 'src/rating/rating.controller';
 import { ReportService } from 'src/report/report.service';
 import { ReportController } from 'src/report/report.controller';
+import { SearchTripsQueryDto } from 'src/dto/trip-search.dto';
+import { TripService } from 'src/trip/trip.service';
+import { TripController } from 'src/trip/trip.controller';
 import { RespondToRatingDto, SubmitRatingDto } from 'src/dto/rating.dto';
 import { ratingPageUrl, ratingPromptMessage } from 'src/rating/rating-prompts';
 import { normalizeEthiopianPhone } from 'src/common/ethiopian-phone';
@@ -386,11 +389,13 @@ const sortSeats = (trip: Row) => ({
 describe('Booking reads', () => {
   it('searchTrips: bookable trips between two cities on a date (F34: not the cancelled one)', async () => {
     const result = norm(
-      await s.searchTrips({
-        departureCityId: ids.cityAddis,
-        arrivalCityId: ids.cityAdama,
-        departureDate: '2099-03-10',
-      } as never),
+      (
+        await s.searchTrips({
+          departureCityId: ids.cityAddis,
+          arrivalCityId: ids.cityAdama,
+          departureDate: '2099-03-10',
+        } as never)
+      ).data,
     ) as Row[];
     expect(result.map((t) => t.id)).toMatchSnapshot();
     expect(result[0]).toMatchSnapshot();
@@ -399,11 +404,13 @@ describe('Booking reads', () => {
   it('F36: the search day is an Ethiopian day (tripD leaves 2099-03-10 23:00 UTC, 02:00 on the 11th in Addis Ababa)', async () => {
     const found = async (departureDate: string) =>
       (
-        (await s.searchTrips({
-          departureCityId: ids.cityAddis,
-          arrivalCityId: ids.cityAdama,
-          departureDate,
-        } as never)) as { id: string }[]
+        (
+          await s.searchTrips({
+            departureCityId: ids.cityAddis,
+            arrivalCityId: ids.cityAdama,
+            departureDate,
+          } as never)
+        ).data as { id: string }[]
       ).map((t) => t.id);
     expect(await found('2099-03-10')).toEqual([ids.tripA]);
     expect(await found('2099-03-11')).toEqual([ids.tripD, ids.tripB]);
@@ -726,9 +733,12 @@ describe('F13: public trip and policy reads show only public fields', () => {
   const expectPublicTrip = (trip: Row) => {
     expect(trip).not.toHaveProperty('driver');
     expect(trip).not.toHaveProperty('driverId');
-    expect(Object.keys(trip.company as Row).sort()).toEqual(
-      COMPANY_PUBLIC_KEYS,
-    );
+    // F48: search results also carry the company's public rating
+    expect(
+      Object.keys(trip.company as Row)
+        .filter((key) => key !== 'rating')
+        .sort(),
+    ).toEqual(COMPANY_PUBLIC_KEYS);
     const bus = trip.bus as Row;
     expect(Object.keys(bus).sort()).toEqual([
       'busNumber',
@@ -746,12 +756,15 @@ describe('F13: public trip and policy reads show only public fields', () => {
   };
 
   it('searchTrips and getTripDetail: no driver, the company profile, the bus without its plate', async () => {
-    const [found] = (await s.searchTrips({
-      departureCityId: ids.cityAddis,
-      arrivalCityId: ids.cityAdama,
-      departureDate: '2099-03-10',
-    } as never)) as Row[];
+    const [found] = (
+      await s.searchTrips({
+        departureCityId: ids.cityAddis,
+        arrivalCityId: ids.cityAdama,
+        departureDate: '2099-03-10',
+      } as never)
+    ).data as Row[];
     expectPublicTrip(found);
+    expect((found.company as Row).rating).toEqual({ average: null, count: 0 });
     expectPublicTrip((await s.getTripDetail(ids.tripB)) as Row);
   });
 
@@ -3963,11 +3976,13 @@ describe('F34: only open trips of ACTIVE companies, before departure, are found 
 
   it('search shows only the open trip of an ACTIVE company that has not departed', async () => {
     const found = (
-      (await s.searchTrips({
-        departureCityId: ids.cityAddis,
-        arrivalCityId: ids.cityAdama,
-        departureDate: tripDay,
-      } as never)) as Row[]
+      (
+        await s.searchTrips({
+          departureCityId: ids.cityAddis,
+          arrivalCityId: ids.cityAdama,
+          departureDate: tripDay,
+        } as never)
+      ).data as Row[]
     ).map((t) => t.id);
     expect(found).toContain(trips.open);
     expect(found).not.toContain(trips.departed);
@@ -7261,5 +7276,306 @@ describe('F47: company bookings, revenue reports, platform analytics and transac
         mode: 'AND',
       });
     }
+  });
+});
+
+describe('F48: trip search filters, sort (incl. rating) and paging; the company trip list is paged', () => {
+  const day = '2099-06-01';
+  const atDay1 = new Date(Date.UTC(2026, 0, 1, 8, 30, 0));
+  const rated = randomUUID(); // average 4.5 from 2 reviews
+  const lower = randomUUID(); // average 3 (a hidden 5 does not count)
+  const none = randomUUID(); // no reviews
+  const vipModel = randomUUID();
+  const vipBus = randomUUID();
+  const t = {
+    one: randomUUID(), // rated, 06:00-12:00, 600, standard
+    two: randomUUID(), // lower, 08:30-13:00, 450, vip
+    three: randomUUID(), // none, 05:00-15:00, 500, standard
+    four: randomUUID(), // rated, 21:00-23:30, 700, vip
+  };
+  const search = (over: Record<string, unknown> = {}) =>
+    s.searchTrips({
+      departureCityId: ids.cityAddis,
+      arrivalCityId: ids.cityAdama,
+      departureDate: day,
+      page: 1,
+      limit: 10,
+      ...over,
+    } as SearchTripsQueryDto);
+  const order = async (over: Record<string, unknown> = {}) =>
+    (await search(over)).data.map((trip) => trip.id);
+  const failure = async (fn: () => Promise<unknown>) => {
+    const e = (await errorOf(fn)) as { status?: number; message?: string };
+    return { status: e.status, message: e.message };
+  };
+  const query = async (body: Record<string, unknown>) => {
+    const value = plainToInstance(SearchTripsQueryDto, body, {
+      enableImplicitConversion: true,
+    });
+    const errors = (await validate(value, { whitelist: true })).map(
+      (e) => e.property,
+    );
+    return { value, errors };
+  };
+
+  beforeAll(async () => {
+    for (const [id, name, lic] of [
+      [rated, 'F48 Rated', 'LIC-F48A'],
+      [lower, 'F48 Lower', 'LIC-F48B'],
+      [none, 'F48 New', 'LIC-F48C'],
+    ]) {
+      await prisma.$executeRaw`
+        INSERT INTO transport_companies (id, "licenseNumber", name, "phoneNumber", region, city,
+                                         status, "commissionValue", "createdAt", "updatedAt")
+        VALUES (${id}::uuid, ${lic}, ${name}, '0911114848', 'Addis Ababa', 'Addis Ababa',
+                'ACTIVE', 7.5, ${atDay1}, ${atDay1})`;
+    }
+    await prisma.$executeRaw`
+      INSERT INTO bus_models (id, model, manufacturer, "yearOfManufacture", "totalSeats", class,
+                              "seatLayout", enabled, "createdById", "createdAt", "updatedAt")
+      VALUES (${vipModel}::uuid, 'F48 VIP', 'Golden Dragon', 2022, 4, 'vip',
+              ${JSON.stringify(layout)}::json, true, ${ids.admin}::uuid, ${atDay1}, ${atDay1})`;
+    await prisma.$executeRaw`
+      INSERT INTO buses (id, "companyId", "busModelId", "plateNumber", "busNumber", status,
+                         "seatLayout", "createdById", "createdAt", "updatedAt")
+      VALUES (${vipBus}::uuid, ${rated}::uuid, ${vipModel}::uuid, 'F48-VIP', 'V48',
+              'active', ${JSON.stringify(layout)}::json, ${ids.admin}::uuid, ${atDay1}, ${atDay1})`;
+    for (const [id, companyId, dep, arr, fare, bus] of [
+      [t.one, rated, '06:00', '12:00', 600, ids.bus1],
+      [t.two, lower, '08:30', '13:00', 450, vipBus],
+      [t.three, none, '05:00', '15:00', 500, ids.bus1],
+      [t.four, rated, '21:00', '23:30', 700, vipBus],
+    ] as const) {
+      await prisma.$executeRaw`
+        INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
+                           "originTerminalId", "destinationCityId", "destinationTerminalId",
+                           "estimatedDuration", "baseFare", "currentFare", "totalSeats",
+                           "availableSeats", "bookedSeats", status, "departureTime", "arrivalTime",
+                           "createdAt", "updatedAt")
+        VALUES (${id}::uuid, ${companyId}::uuid, ${ids.route1}::uuid, ${bus}::uuid,
+                ${ids.driver1}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
+                ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid, 360, ${fare}, ${fare}, 4, 4, 0,
+                'scheduled', ${new Date(`${day}T${dep}:00+03:00`)},
+                ${new Date(`${day}T${arr}:00+03:00`)}, ${atDay1}, ${atDay1})`;
+    }
+    for (const [companyId, rating, hidden] of [
+      [rated, 4, false],
+      [rated, 5, false],
+      [lower, 3, false],
+      [lower, 5, true],
+    ] as const) {
+      await prisma.companyRating.create({
+        data: {
+          companyId,
+          rating,
+          passengerPhone: '0978004899',
+          ...(hidden
+            ? {
+                hiddenAt: new Date(),
+                hiddenById: ids.admin,
+                hiddenReason: 'Abusive',
+              }
+            : {}),
+        },
+      });
+    }
+  });
+
+  it('by default: departure order, paged, each company with its rating', async () => {
+    const page = await search();
+    expect(page.data.map((trip) => trip.id)).toEqual([
+      t.three,
+      t.one,
+      t.two,
+      t.four,
+    ]);
+    expect(page.meta).toMatchObject({
+      totalItems: 4,
+      page: 1,
+      limit: 10,
+      totalPages: 1,
+    });
+    const rating = Object.fromEntries(
+      page.data.map((trip) => [trip.id, trip.company?.rating]),
+    );
+    expect(rating[t.one]).toEqual({ average: 4.5, count: 2 });
+    expect(rating[t.two]).toEqual({ average: 3, count: 1 });
+    expect(rating[t.three]).toEqual({ average: null, count: 0 });
+  });
+
+  it('sorts by seat fare, arrival or rating (highest first; no reviews last)', async () => {
+    expect(await order({ sortBy: 'price' })).toEqual([
+      t.two,
+      t.three,
+      t.one,
+      t.four,
+    ]);
+    expect(await order({ sortBy: 'price', sortOrder: 'DESC' })).toEqual([
+      t.four,
+      t.one,
+      t.three,
+      t.two,
+    ]);
+    expect(await order({ sortBy: 'arrival' })).toEqual([
+      t.one,
+      t.two,
+      t.three,
+      t.four,
+    ]);
+    expect(await order({ sortBy: 'departure', sortOrder: 'DESC' })).toEqual([
+      t.four,
+      t.two,
+      t.one,
+      t.three,
+    ]);
+    // ties (the same company) by departure
+    expect(await order({ sortBy: 'rating' })).toEqual([
+      t.one,
+      t.four,
+      t.two,
+      t.three,
+    ]);
+    expect(await order({ sortBy: 'rating', sortOrder: 'ASC' })).toEqual([
+      t.two,
+      t.one,
+      t.four,
+      t.three,
+    ]);
+  });
+
+  it('filters by seat fare, departure time (Ethiopian), bus class and company', async () => {
+    expect(await order({ minPrice: 500, maxPrice: 650 })).toEqual([
+      t.three,
+      t.one,
+    ]);
+    expect(await order({ maxPrice: 450 })).toEqual([t.two]);
+    expect(
+      await order({ departureFrom: '06:00', departureTo: '08:30' }),
+    ).toEqual([t.one, t.two]);
+    expect(await order({ departureFrom: '21:00' })).toEqual([t.four]);
+    expect(await order({ busClass: ['vip'] })).toEqual([t.two, t.four]);
+    expect(await order({ busClass: ['vip', 'standard'] })).toHaveLength(4);
+    expect(await order({ companyId: [rated] })).toEqual([t.one, t.four]);
+    expect(await order({ companyId: [rated, none], sortBy: 'price' })).toEqual([
+      t.three,
+      t.one,
+      t.four,
+    ]);
+    expect(
+      await failure(() => search({ minPrice: 700, maxPrice: 500 })),
+    ).toEqual({
+      status: 400,
+      message: 'minPrice must not be more than maxPrice.',
+    });
+    expect(
+      await failure(() =>
+        search({ departureFrom: '12:00', departureTo: '06:00' }),
+      ),
+    ).toEqual({
+      status: 400,
+      message: 'departureFrom must not be after departureTo.',
+    });
+  });
+
+  it('pages after sorting; no cities is an empty page', async () => {
+    const second = await search({ sortBy: 'price', page: 2, limit: 2 });
+    expect(second.data.map((trip) => trip.id)).toEqual([t.one, t.four]);
+    expect(second.meta).toMatchObject({
+      totalItems: 4,
+      totalPages: 2,
+      hasNextPage: false,
+      hasPreviousPage: true,
+    });
+    expect(await search({ departureCityId: undefined })).toEqual({
+      data: [],
+      meta: expect.objectContaining({ totalItems: 0 }) as unknown,
+    });
+  });
+
+  it('the query accepts what the web app sends and rejects bad filters', async () => {
+    const sent = await query({
+      page: 'NaN',
+      limit: 'NaN',
+      search: 'undefined',
+      departureCityId: ids.cityAddis,
+      arrivalCityId: ids.cityAdama,
+      departureDate: 'Mon Jun 01 2099 00:00:00 GMT+0300 (East Africa Time)',
+    });
+    expect(sent.errors).toEqual([]);
+    expect(sent.value).toMatchObject({ page: 1, limit: 10 });
+    expect((await query({ limit: '500' })).value.limit).toBe(100);
+    const parsed = await query({
+      sortBy: 'rating',
+      sortOrder: 'desc',
+      busClass: 'vip,standard',
+      companyId: `${rated},${none}`,
+      minPrice: '100',
+      departureCityId: 'undefined',
+    });
+    expect(parsed.errors).toEqual([]);
+    expect(parsed.value).toMatchObject({
+      sortOrder: 'DESC',
+      busClass: ['vip', 'standard'],
+      companyId: [rated, none],
+      minPrice: 100,
+    });
+    expect(parsed.value.departureCityId).toBeUndefined();
+    expect(
+      (
+        await query({
+          sortBy: 'name',
+          departureFrom: '25:00',
+          busClass: 'gold',
+          companyId: 'x',
+          minPrice: '-1',
+          departureCityId: 'nope',
+        })
+      ).errors.sort(),
+    ).toEqual([
+      'busClass',
+      'companyId',
+      'departureCityId',
+      'departureFrom',
+      'minPrice',
+      'sortBy',
+    ]);
+  });
+
+  it('the company trip list is paged and searched; the paging is in headers', async () => {
+    const trips = new TripService(prisma);
+    const first = await trips.findAllTrips({ page: 1, limit: 1 }, rated);
+    expect(first.data.map((trip) => trip.id)).toEqual([t.one]);
+    expect(first.meta).toMatchObject({ totalItems: 2, totalPages: 2 });
+    expect(
+      (await trips.findAllTrips({ search: 'f48-vip' }, rated)).data.map(
+        (trip) => trip.id,
+      ),
+    ).toEqual([t.four]);
+    expect(
+      (await trips.findAllTrips({ search: 'adama' }, rated)).data.map(
+        (trip) => trip.id,
+      ),
+    ).toEqual([t.one, t.four]);
+    expect((await trips.findAllTrips({}, undefined)).data).toEqual([]);
+
+    const headers: Record<string, string> = {};
+    const res = {
+      setHeader: (name: string, value: string) => {
+        headers[name] = value;
+      },
+    };
+    const body = await new TripController(trips).getTrips(
+      { companyId: rated } as never,
+      { page: 2, limit: 1 } as never,
+      res as never,
+    );
+    expect(Array.isArray(body)).toBe(true);
+    expect((body as { id: string }[]).map((trip) => trip.id)).toEqual([t.four]);
+    expect(headers).toEqual({
+      'X-Total-Count': '2',
+      'X-Page': '2',
+      'X-Limit': '1',
+      'X-Total-Pages': '2',
+    });
   });
 });

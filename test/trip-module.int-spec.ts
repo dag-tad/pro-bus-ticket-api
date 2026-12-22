@@ -444,13 +444,19 @@ afterAll(async () => {
 
 describe('Trip reads', () => {
   it('findAllTrips: company trips by departure time, with relations', async () => {
-    expect(norm(await s.findAllTrips(page(), ids.company1))).toMatchSnapshot();
+    expect(
+      norm((await s.findAllTrips(page(), ids.company1)).data),
+    ).toMatchSnapshot();
   });
 
   it('findAllTrips: other company; no company', async () => {
-    const other = norm(await s.findAllTrips(page(), ids.company2)) as Row[];
+    const other = norm(
+      (await s.findAllTrips(page(), ids.company2)).data,
+    ) as Row[];
     expect(other.map((t) => t.id)).toMatchSnapshot();
-    expect(norm(await s.findAllTrips(page(), undefined))).toMatchSnapshot();
+    expect(
+      norm((await s.findAllTrips(page(), undefined)).data),
+    ).toMatchSnapshot();
   });
 
   it('getDetail: own trip with bus model and route; other company; no company', async () => {
@@ -696,7 +702,9 @@ describe('Changes made during the Prisma port (step 4e)', () => {
   it('trip lists and detail carry no user secrets', async () => {
     const secrets = (value: unknown) =>
       [...SECRET_KEYS].filter((k) => JSON.stringify(value).includes(`"${k}"`));
-    expect(secrets(await s.findAllTrips(page(), ids.company1))).toEqual([]);
+    expect(secrets((await s.findAllTrips(page(), ids.company1)).data)).toEqual(
+      [],
+    );
     expect(secrets(await s.getDetail(ids.trip1, ids.company1))).toEqual([]);
     expect(
       secrets(

@@ -566,6 +566,9 @@ exports[`Booking reads searchTrips: bookable trips between two cities on a date 
     "id": "<company1>",
     "name": "Selam Bus",
     "phoneNumber": "0911111111",
+    "rating": {
+      "count": 0,
+    },
     "region": "Addis Ababa",
   },
   "companyId": "<company1>",

@@ -1,4 +1,5 @@
-import { Body, Controller, Get, Param, ParseUUIDPipe, Post, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Param, ParseUUIDPipe, Post, Query, Res, UseGuards } from '@nestjs/common';
+import type { Response } from 'express';
 import {
   ApiBearerAuth,
   ApiBody,
@@ -13,6 +14,7 @@ import { CurrentUser } from 'src/decorators/current-user.decorator';
 import type { User } from 'src/generated/prisma/client';
 import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
 import { PaginationDto } from 'src/dto/pagination.dto';
+import { CompanyTripsQueryDto } from 'src/dto/trip-search.dto';
 import { RequireAccess } from 'src/decorators/access.decorator';
 import { REALM } from 'src/enums/realm.enum';
 import { ROLE } from 'src/enums/role.enum';
@@ -34,9 +36,19 @@ export class TripController {
   @Get('paginate')
   async getTrips(
     @CurrentUser() user: User,
-    @Query(new NormalizeQueryPipe()) options: PaginationDto,
+    @Query() options: CompanyTripsQueryDto,
+    @Res({ passthrough: true }) res: Response,
   ) {
-    return await this.service.findAllTrips(options, user.companyId ?? undefined);
+    // F48: the body stays the list the web app reads; the paging is in headers.
+    const { data, meta } = await this.service.findAllTrips(
+      options,
+      user.companyId ?? undefined,
+    );
+    res.setHeader('X-Total-Count', String(meta.totalItems));
+    res.setHeader('X-Page', String(meta.page));
+    res.setHeader('X-Limit', String(meta.limit));
+    res.setHeader('X-Total-Pages', String(meta.totalPages));
+    return data;
   }
 
   @ApiOperation({ summary: 'fetch busses' })

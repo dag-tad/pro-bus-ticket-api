@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { CreateTripDTO } from 'src/dto/create-trip.dto';
 import { PaginationDto } from 'src/dto/pagination.dto';
+import { CompanyTripsQueryDto } from 'src/dto/trip-search.dto';
 import { TripStatus } from 'src/enums/trip-status.enum';
 import { PaginatedResponse } from 'src/interfaces/paginatedResponse.interface';
 import { PrismaService } from 'src/prisma/prisma.service';
@@ -134,21 +135,53 @@ function tripInstant(text: string): Date {
 export class TripService {
   constructor(private readonly prisma: PrismaService) {}
 
+  /**
+   * The company's trips by departure (F48: paged, and searched by origin or
+   * destination city, bus number or plate).
+   */
   async findAllTrips(
-    options: PaginationDto,
+    options: Pick<CompanyTripsQueryDto, 'search'> & {
+      page?: number;
+      limit?: number;
+    },
     companyId?: string,
-  ): Promise<TripListItem[]> {
-    void options;
+  ): Promise<PaginatedResponse<TripListItem>> {
+    const page = options.page ?? 1;
+    const limit = options.limit ?? 10;
     // TypeORM compared `companyId = NULL` without a company: no trips.
-    if (!companyId) return [];
+    if (!companyId) return buildPaginatedResponse([], 0, page, limit);
 
-    const trips = await this.prisma.trip.findMany({
-      where: { companyId },
-      include: tripListInclude,
-      orderBy: [{ departureTime: 'asc' }, { id: 'asc' }],
-    });
+    const search = options.search?.trim();
+    const contains = { contains: search, mode: 'insensitive' as const };
+    const where: Prisma.TripWhereInput = {
+      companyId,
+      ...(search
+        ? {
+            OR: [
+              { originCity: { cityName: contains } },
+              { destinationCity: { cityName: contains } },
+              { bus: { busNumber: contains } },
+              { bus: { plateNumber: contains } },
+            ],
+          }
+        : {}),
+    };
+    const [trips, total] = await Promise.all([
+      this.prisma.trip.findMany({
+        where,
+        include: tripListInclude,
+        orderBy: [{ departureTime: 'asc' }, { id: 'asc' }],
+        ...toSkipTake(page, limit),
+      }),
+      this.prisma.trip.count({ where }),
+    ]);
 
-    return trips.map((trip) => formatTripRelations(trip));
+    return buildPaginatedResponse(
+      trips.map((trip) => formatTripRelations(trip)),
+      total,
+      page,
+      limit,
+    );
   }
 
   /** Not routed by TripController. */

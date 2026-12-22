@@ -15,7 +15,6 @@ import {
   CreateBookingDTO,
   MAX_SEATS_PER_BOOKING,
 } from 'src/dto/create-booking.dto';
-import { PaginationDto } from 'src/dto/pagination.dto';
 import { BookingStatus } from 'src/enums/booking-status.enum';
 import { BookingType } from 'src/enums/booking-type.enum';
 import { TripSeatStatus } from 'src/enums/trip-seat-status.enum';
@@ -36,7 +35,13 @@ import {
   normalizeEthiopianPhone,
   phoneSpellings,
 } from 'src/common/ethiopian-phone';
-import { ethiopianDayFrom, ethiopianDayRange } from 'src/common/ethiopian-time';
+import {
+  ETHIOPIAN_UTC_OFFSET,
+  ethiopianDayFrom,
+  ethiopianDayRange,
+} from 'src/common/ethiopian-time';
+import { SearchTripsQueryDto } from 'src/dto/trip-search.dto';
+import { companyRatings } from 'src/rating/company-ratings';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { formatDecimal } from 'src/prisma/decimal';
 import {
@@ -267,29 +272,72 @@ export class BookingService {
     private readonly savedPassengers: SavedPassengersService,
   ) {}
 
-  async searchTrips(
-    options: PaginationDto & {
-      departureCityId: string;
-      arrivalCityId: string;
-      departureDate: string;
-    },
-  ) {
+  /**
+   * F48 (FR05–FR07, RR04; user decisions 2026-12-22): bookable trips between
+   * two cities on an Ethiopian day, filtered by seat fare, departure time
+   * (HH:MM Ethiopian), bus class and company; sorted by seat fare, departure,
+   * arrival or company rating (highest first by default; companies without
+   * reviews last); ties by departure. Each trip's company carries its rating
+   * (F45, shown reviews only). Paged: `data` stays the list, `meta` beside it.
+   * A route has few trips a day, so they are sorted and paged here.
+   */
+  async searchTrips(options: SearchTripsQueryDto) {
     const { departureCityId, arrivalCityId, departureDate } = options;
+    const page = options.page ?? 1;
+    const limit = options.limit ?? 10;
     // F36: trips departing on that Ethiopian day. The web app sends a
     // browser Date.toString() (with its offset); YYYY-MM-DD is taken as is.
     const date = ethiopianDayFrom(departureDate);
     if (!date) throw new BadRequestException('departureDate must be a date.');
     const { gte: startOfDay, lte: endOfDay } = ethiopianDayRange(date);
+    if (
+      options.minPrice !== undefined &&
+      options.maxPrice !== undefined &&
+      options.minPrice > options.maxPrice
+    ) {
+      throw new BadRequestException('minPrice must not be more than maxPrice.');
+    }
+    if (
+      options.departureFrom &&
+      options.departureTo &&
+      options.departureFrom > options.departureTo
+    ) {
+      throw new BadRequestException(
+        'departureFrom must not be after departureTo.',
+      );
+    }
 
     // TypeORM compared `id = NULL` for a missing city: no trips.
-    if (!departureCityId || !arrivalCityId) return [];
+    if (!departureCityId || !arrivalCityId) {
+      return buildPaginatedResponse([], 0, page, limit);
+    }
 
+    const at = (time: string, seconds: string) =>
+      new Date(`${date}T${time}:${seconds}${ETHIOPIAN_UTC_OFFSET}`);
     const trips = await this.prisma.trip.findMany({
       where: {
         originCityId: departureCityId,
         destinationCityId: arrivalCityId,
         AND: [
           { departureTime: { gte: startOfDay, lte: endOfDay } },
+          ...(options.departureFrom
+            ? [{ departureTime: { gte: at(options.departureFrom, '00.000') } }]
+            : []),
+          ...(options.departureTo
+            ? [{ departureTime: { lte: at(options.departureTo, '59.999') } }]
+            : []),
+          ...(options.minPrice !== undefined
+            ? [{ baseFare: { gte: new Prisma.Decimal(options.minPrice) } }]
+            : []),
+          ...(options.maxPrice !== undefined
+            ? [{ baseFare: { lte: new Prisma.Decimal(options.maxPrice) } }]
+            : []),
+          ...(options.busClass?.length
+            ? [{ bus: { model: { class: { in: options.busClass } } } }]
+            : []),
+          ...(options.companyId?.length
+            ? [{ companyId: { in: options.companyId } }]
+            : []),
           // F34: only trips that can still be booked
           bookableTripsWhere(new Date()),
         ],
@@ -300,7 +348,48 @@ export class BookingService {
       orderBy: [{ departureTime: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
     });
 
-    return trips.map((trip) => formatPublicTrip(trip));
+    const ratings = await companyRatings(this.prisma, [
+      ...new Set(trips.map((t) => t.companyId)),
+    ]);
+    const ratingOf = (companyId: string) =>
+      ratings.get(companyId) ?? { average: null, count: 0 };
+    const sortBy = options.sortBy ?? 'departure';
+    const descending =
+      (options.sortOrder ?? (sortBy === 'rating' ? 'DESC' : 'ASC')) === 'DESC';
+    const compare = (a: (typeof trips)[number], b: (typeof trips)[number]) => {
+      let result = 0;
+      if (sortBy === 'price') result = a.baseFare.comparedTo(b.baseFare);
+      if (sortBy === 'arrival') {
+        result = a.arrivalTime.getTime() - b.arrivalTime.getTime();
+      }
+      if (sortBy === 'departure') {
+        result = a.departureTime.getTime() - b.departureTime.getTime();
+      }
+      if (sortBy === 'rating') {
+        const ra = ratingOf(a.companyId).average;
+        const rb = ratingOf(b.companyId).average;
+        // without reviews: last, whichever the order
+        if (ra === null || rb === null) {
+          if (ra !== rb) return ra === null ? 1 : -1;
+        } else {
+          result = ra - rb;
+        }
+      }
+      return descending ? -result : result;
+    };
+    // stable: the departure order from the query breaks ties
+    const sorted = [...trips].sort(compare);
+    const { skip, take } = toSkipTake(page, limit);
+    const data = sorted.slice(skip, skip + take).map((trip) => {
+      const formatted = formatPublicTrip(trip);
+      return {
+        ...formatted,
+        company: formatted.company
+          ? { ...formatted.company, rating: ratingOf(trip.companyId) }
+          : null,
+      };
+    });
+    return buildPaginatedResponse(data, trips.length, page, limit);
   }
 
   async getTripDetail(id: string) {
