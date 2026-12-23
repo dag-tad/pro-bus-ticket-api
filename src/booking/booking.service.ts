@@ -10,7 +10,6 @@ import {
 } from '@nestjs/common';
 import { REALM } from 'src/enums/realm.enum';
 import { buildPaginatedResponse, toSkipTake } from 'src/common/pagination';
-import axios from 'axios';
 import { randomUUID } from 'crypto';
 import {
   CreateBookingDTO,
@@ -71,13 +70,11 @@ import { BookingLookupLimiter } from './lookup-limiter';
 import { SavedPassengersService } from './saved-passengers.service';
 import { OutboxItem, deliverQueued, queueSms } from 'src/notification/outbox';
 import { MyBookingsQueryDto } from 'src/dto/saved-passenger.dto';
+import { StarPayClient, StarPayCreateOrderResponse } from './starpay.client';
 import {
   assertNoPassengerOverlap,
   passengerIdentities,
 } from './passenger-overlap';
-
-/** How long to wait for StarPay to create an order before giving up. */
-const STARPAY_TIMEOUT_MS = 15_000;
 
 /**
  * Where StarPay sends the passenger after payment (F08): STARPAY_REDIRECT_URL,
@@ -202,11 +199,6 @@ const PASSENGER_REALMS: string[] = [REALM.PASSANGER, REALM.PROXY_BOOKER];
 const SESSION_INVALID = 'Your session is no longer valid. Please log in again.';
 
 /** The part of StarPay's create-order response this service reads. */
-type StarPayCreateOrderResponse = {
-  data?: { order_id?: unknown };
-  [key: string]: unknown;
-};
-
 type BookingTransitionFields = {
   paymentTime?: Date;
   cancellationTime?: Date;
@@ -271,6 +263,7 @@ export class BookingService {
     private readonly seatInventory: SeatInventoryService,
     private readonly lookupLimiter: BookingLookupLimiter,
     private readonly savedPassengers: SavedPassengersService,
+    private readonly starPay: StarPayClient,
   ) {}
 
   /**
@@ -1027,31 +1020,18 @@ export class BookingService {
     // ---------------------------------------------------
     // Create the StarPay order after the seats are committed as held.
     // ---------------------------------------------------
-    let result: { data: StarPayCreateOrderResponse };
+    let order: StarPayCreateOrderResponse;
     try {
-      result = await axios.post<StarPayCreateOrderResponse>(
-        process.env.STARPAY_PAYMENT_URL!,
-        {
-          amount: amounts.total.toNumber(),
-          description: `${trip.originCity.cityName} -> ${trip.destinationCity.cityName}`,
-          currency: 'ETB',
-          customerName: contactName,
-          customerPhoneNumber: contactPhone,
-          items: _items,
-          callbackURL: `${process.env.STARPAY_CALLBACK}/booking/payment-callback`,
-          expiredAt: expiresAt,
-          redirectUrl: returnUrlFor(redirectUrl!, bookingId),
-          // Our booking id, so a StarPay order or payment can be matched to
-          // its booking even if the order id was never saved (F08).
-          metadata: { order_reference: bookingId },
-        },
-        {
-          headers: {
-            'x-api-secret': process.env.STARPAY_API_KEY,
-          },
-          timeout: STARPAY_TIMEOUT_MS,
-        },
-      );
+      order = await this.starPay.createOrder({
+        amount: amounts.total.toNumber(),
+        description: `${trip.originCity.cityName} -> ${trip.destinationCity.cityName}`,
+        customerName: contactName,
+        customerPhoneNumber: contactPhone,
+        items: _items,
+        expiredAt: expiresAt,
+        redirectUrl: returnUrlFor(redirectUrl!, bookingId),
+        orderReference: bookingId,
+      });
     } catch (error) {
       this.logger.error(
         `StarPay order creation failed for booking ${bookingId}: ${(error as Error)?.message}`,
@@ -1062,7 +1042,7 @@ export class BookingService {
       );
     }
 
-    const orderId = result.data?.data?.order_id;
+    const orderId = order?.data?.order_id;
     if (typeof orderId !== 'string' && typeof orderId !== 'number') {
       this.logger.error(
         `StarPay returned no order id for booking ${bookingId}`,
@@ -1109,7 +1089,7 @@ export class BookingService {
     // StarPay's reply as before (the app reads data.payment_url), plus our
     // booking so the app can follow it after the payment (F25).
     return {
-      ...result.data,
+      ...order,
       booking: {
         id: bookingId,
         bookingReference,

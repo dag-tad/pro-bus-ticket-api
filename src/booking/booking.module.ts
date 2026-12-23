@@ -14,6 +14,7 @@ import { TripChangesController } from './trip-changes.controller';
 import { TripChangesService } from './trip-changes.service';
 import { SavedPassengersController } from './saved-passengers.controller';
 import { SavedPassengersService } from './saved-passengers.service';
+import { StarPayClient } from './starpay.client';
 
 @Module({
   exports: [BookingService],
@@ -35,6 +36,7 @@ import { SavedPassengersService } from './saved-passengers.service';
     SalesService,
     TripChangesService,
     SavedPassengersService,
+    StarPayClient,
   ],
 })
 export class BookingModule {}

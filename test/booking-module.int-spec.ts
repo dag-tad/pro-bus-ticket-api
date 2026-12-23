@@ -50,6 +50,10 @@ import { SalesBookingDto } from 'src/dto/sales.dto';
 import { SalesService } from 'src/booking/sales.service';
 import { TripChangesService } from 'src/booking/trip-changes.service';
 import { SavedPassengersService } from 'src/booking/saved-passengers.service';
+import {
+  StarPayClient,
+  type StarPayCreateOrderResponse,
+} from 'src/booking/starpay.client';
 import { Reflector } from '@nestjs/core';
 import { ACCESS_KEY } from 'src/decorators/access.decorator';
 import { NotificationController } from 'src/notification/notification.controller';
@@ -120,6 +124,7 @@ function buildService(client: PrismaService): BookingService {
     new SeatInventoryService(),
     new BookingLookupLimiter(redis as unknown as Redis),
     new SavedPassengersService(client),
+    new StarPayClient(),
   );
 }
 
@@ -7922,5 +7927,104 @@ describe('F50: the company admin blocks and unblocks seats (TC05)', () => {
         mode: 'AND',
       });
     }
+  });
+});
+
+describe('F58: StarPay is called through a client that tests can replace', () => {
+  const hour = 3_600_000;
+  const trip = randomUUID();
+  const rider = randomUUID();
+  const orders: unknown[] = [];
+  let next: () => Promise<StarPayCreateOrderResponse>;
+  const fake = {
+    createOrder: (order: unknown) => {
+      orders.push(order);
+      return next();
+    },
+  } as unknown as StarPayClient;
+  const service = () =>
+    new BookingService(
+      prisma,
+      new SeatInventoryService(),
+      new BookingLookupLimiter(redis as unknown as Redis),
+      new SavedPassengersService(prisma),
+      fake,
+    );
+  const book = (seatNumber: string, phone = '0978005801') =>
+    service().createBooking(
+      {
+        tripId: trip,
+        passengers: [{ fullName: 'Rider F58', phone, seatNumber }],
+      } as CreateBookingDTO,
+      { userId: rider, realm: 'PASSANGER' },
+    );
+
+  beforeAll(async () => {
+    await prisma.user.create({
+      data: {
+        id: rider,
+        firstName: 'F58',
+        lastName: 'Rider',
+        phone: '0978005801',
+        role: 'PASSANGER' as never,
+        realm: 'PASSANGER' as never,
+      },
+    });
+    const dep = new Date(
+      Math.floor((Date.now() + 48 * hour) / 60_000) * 60_000,
+    );
+    await prisma.$executeRaw`
+      INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
+                         "originTerminalId", "destinationCityId", "destinationTerminalId",
+                         "estimatedDuration", "baseFare", "currentFare", "totalSeats",
+                         "availableSeats", "bookedSeats", status, "departureTime", "arrivalTime",
+                         "createdAt", "updatedAt")
+      VALUES (${trip}::uuid, ${ids.company1}::uuid, ${ids.route1}::uuid, ${ids.bus1}::uuid,
+              ${ids.driver1}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
+              ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid, 360, 500, 500, 2, 2, 0,
+              'scheduled'::trips_status_enum, ${dep}, ${new Date(dep.getTime() + 6 * hour)},
+              now(), now())`;
+    for (const n of ['1', '2']) {
+      await prisma.$executeRaw`
+        INSERT INTO trip_seats ("tripId", "seatNumber", "createdAt", "updatedAt")
+        VALUES (${trip}::uuid, ${n}, now(), now())`;
+    }
+  });
+
+  it('the order is sent in our terms; its id is saved; axios is not used', async () => {
+    next = () => Promise.resolve({ data: { order_id: 'ORD-F58-1' } });
+    const result = (await book('1')) as { booking: { id: string } };
+    expect(mockedPost).not.toHaveBeenCalled();
+    expect(orders).toHaveLength(1);
+    expect(orders[0]).toMatchObject({
+      customerName: 'F58 Rider',
+      customerPhoneNumber: '0978005801',
+      orderReference: result.booking.id,
+      items: [expect.objectContaining({ productId: trip, quantity: 1 })],
+    });
+    expect(
+      await prisma.booking.findUniqueOrThrow({
+        where: { id: result.booking.id },
+        select: { orderNumber: true },
+      }),
+    ).toEqual({ orderNumber: 'ORD-F58-1' });
+  });
+
+  it('a failing client cancels the hold with a 502', async () => {
+    next = () => Promise.reject(new Error('timeout of 15000ms exceeded'));
+    const e = (await errorOf(() => book('2', '0978005802'))) as {
+      status?: number;
+      message?: string;
+    };
+    expect({ status: e.status, message: e.message }).toEqual({
+      status: 502,
+      message: 'Unable to initiate payment. Please try again.',
+    });
+    expect(
+      await prisma.tripSeat.findFirstOrThrow({
+        where: { tripId: trip, seatNumber: '2' },
+        select: { status: true, bookingId: true },
+      }),
+    ).toEqual({ status: 'AVAILABLE', bookingId: null });
   });
 });
