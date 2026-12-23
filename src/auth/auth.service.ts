@@ -189,13 +189,14 @@ export class AuthService {
       where: { phone: loginDTO.phone },
     });
 
-    const passwordMatched = user
-      ? await bcrypt.compare(
-          loginDTO.password,
-          // a null password fails the comparison, as it did under TypeORM
-          user.password as string,
-        )
-      : await bcrypt.compare(loginDTO.password, UNKNOWN_USER_HASH);
+    // A user without a password is refused like a wrong password, after the
+    // same comparison time (F57: bcrypt throws on a null hash, which was a 500).
+    let passwordMatched = false;
+    if (user?.password) {
+      passwordMatched = await bcrypt.compare(loginDTO.password, user.password);
+    } else {
+      await bcrypt.compare(loginDTO.password, UNKNOWN_USER_HASH);
+    }
 
     // Unknown number and wrong password get the same reply (F20).
     if (!user || !passwordMatched) {
@@ -439,11 +440,11 @@ export class AuthService {
       }
     }
 
-    const passwordMatched = await bcrypt.compare(
-      currentPassword.trim(),
-      // a null password fails the comparison, as it did under TypeORM
-      user.password as string,
-    );
+    // A user without a password has no current password to match (F57:
+    // bcrypt throws on a null hash, which was a 500).
+    const passwordMatched =
+      !!user.password &&
+      (await bcrypt.compare(currentPassword.trim(), user.password));
 
     if (!passwordMatched) {
       throw new BadRequestException('Invalid current password');

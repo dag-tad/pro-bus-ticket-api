@@ -14,6 +14,7 @@
  * keys with null values dropped, user secrets dropped.
  */
 // Time zone: test/support/global-setup.ts sets TZ=UTC (production runs in UTC).
+import type { AuthUser } from 'src/decorators/current-user.decorator';
 import { randomUUID } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -28,7 +29,7 @@ import { CreateDriverDTO } from 'src/dto/create-driver.dto';
 import { CreateTransportCompanyDTO } from 'src/dto/create-transport-company.dto';
 import { DriverStatus } from 'src/enums/driver-status.enum';
 import { CompanyStatus } from 'src/enums/transport-company.enum';
-import { Prisma, type User } from 'src/generated/prisma/client';
+import { Prisma } from 'src/generated/prisma/client';
 import { prismaErrorToHttp } from 'src/common/prisma-exception.filter';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { Reflector } from '@nestjs/core';
@@ -187,7 +188,7 @@ function page(over: Partial<PaginationDto> = {}): PaginationDto {
 
 /** The JWT payload the controllers receive as `user`. */
 const jwtUser = (companyId?: string) =>
-  ({ userId: ids.companyAdmin, companyId }) as unknown as User;
+  ({ userId: ids.companyAdmin, companyId }) as unknown as AuthUser;
 
 async function seedUser(
   prisma: PrismaService,

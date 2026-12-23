@@ -55,7 +55,7 @@ export class CityController {
   @ApiResponse({ status: 201, description: 'City created successfully' })
   @ApiResponse({ status: 400, description: 'Bad request' })
   async addModelForCompany(
-    @CurrentUser('sub') id: any,
+    @CurrentUser('userId') id: string, // F57: was 'sub', always undefined
     @Body() data: CreateCityDTO,
   ) {
     return await this.service.create(id, data);

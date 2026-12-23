@@ -23,7 +23,7 @@ import { RegisterConfirmDto, RegisterRequestDto } from '../dto/register.dto';
 import { ApiBody, ApiOperation, ApiResponse } from '@nestjs/swagger';
 import type { Response } from 'express';
 import { RequireAccess } from 'src/decorators/access.decorator';
-import { CurrentUser } from 'src/decorators/current-user.decorator';
+import { type AuthUser, CurrentUser } from 'src/decorators/current-user.decorator';
 import type { User } from 'src/generated/prisma/client';
 
 const sameSite: 'lax' | 'none' =
@@ -140,8 +140,7 @@ export class AuthController {
   @RequireAccess(['*'], ['*'])
   async changePassword(
     @Body() changePasswordDTO: ChangePasswordDto,
-    @Req() req,
-    @CurrentUser() user: any,
+    @CurrentUser() user: AuthUser,
     @Res({ passthrough: true }) response: Response,
   ): Promise<{ message: string }> {
     const { userId } = user;
@@ -162,8 +161,9 @@ export class AuthController {
   @UseGuards(AccessTokenJWTGuard)
   @AllowPendingPassword()
   @RequireAccess(['*'], ['*'])
-  async logout(@Req() req): Promise<{ message: string } | HttpException> {
-    const { userId } = req.user;
+  async logout(
+    @CurrentUser('userId') userId: string,
+  ): Promise<{ message: string } | HttpException> {
 
     return await this.authService.logout(userId);
   }

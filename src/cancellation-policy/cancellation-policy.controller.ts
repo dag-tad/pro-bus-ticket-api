@@ -16,8 +16,10 @@ import {
 } from './cancellation-policy.service';
 import { ApiBody, ApiOperation, ApiParam, ApiResponse } from '@nestjs/swagger';
 import { CreateCancellationPolicyDTO } from 'src/dto/cancellation-policy-tier.dto';
-import { CurrentUser } from 'src/decorators/current-user.decorator';
-import type { User } from 'src/generated/prisma/client';
+import {
+  type AuthUser,
+  CurrentUser,
+} from 'src/decorators/current-user.decorator';
 import { RequireAccess } from 'src/decorators/access.decorator';
 import { REALM } from 'src/enums/realm.enum';
 import { ROLE } from 'src/enums/role.enum';
@@ -39,7 +41,7 @@ export class CancellationPolicyController {
   )
   @Get('paginate')
   async findAllCancellationPolicies(
-    @CurrentUser() user: User,
+    @CurrentUser() user: AuthUser,
     @Query(new NormalizeQueryPipe()) options: PaginationDto,
   ) {
     const companyId = user.companyId ? user.companyId : options.companyId;
@@ -65,7 +67,7 @@ export class CancellationPolicyController {
   })
   @Get('detail/:id')
   async getBusModelById(
-    @CurrentUser() user: User,
+    @CurrentUser() user: AuthUser,
     @Param('id', ParseUUIDPipe) id: string,
   ): Promise<{ data: CancellationPolicyResponse }> {
     const companyId = user.companyId;
@@ -96,7 +98,7 @@ export class CancellationPolicyController {
   @ApiResponse({ status: 400, description: 'Bad request' })
   async createCancellationPolicy(
     @Body() data: CreateCancellationPolicyDTO,
-    @CurrentUser() user: User,
+    @CurrentUser() user: AuthUser,
   ) {
     // F52: a company admin always saves for their own company
     const companyId = user.companyId ? user.companyId : data.companyId;
@@ -124,7 +126,7 @@ export class CancellationPolicyController {
     @ApiResponse({ status: 409, description: 'The policy has already been replaced' })
     async updateCancellationPolicy(
       @Param('id', ParseUUIDPipe) id: string,
-      @CurrentUser() user: User,
+      @CurrentUser() user: AuthUser,
       @Body() data: UpdateCancellationPolicyDTO,
     ) {
       // F52: `id` names the policy; a company admin reaches only their company's policies

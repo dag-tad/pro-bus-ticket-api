@@ -21,9 +21,11 @@ import {
 import { AccessTokenJWTGuard } from 'src/auth/guard/access-token-jwt.guard';
 import { AccessGuard } from 'src/auth/guard/access.guard';
 import { RequireAccess } from 'src/decorators/access.decorator';
-import { CurrentUser } from 'src/decorators/current-user.decorator';
+import {
+  type AuthUser,
+  CurrentUser,
+} from 'src/decorators/current-user.decorator';
 import { CreateRouteDto } from 'src/dto/create-route.dto';
-import type { User } from 'src/generated/prisma/client';
 import { REALM } from 'src/enums/realm.enum';
 import { ROLE } from 'src/enums/role.enum';
 import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
@@ -49,7 +51,7 @@ export class DriverController {
   )
   @Get('paginate')
   async paginate(
-    @CurrentUser() user: User,
+    @CurrentUser() user: AuthUser,
     @Query(new NormalizeQueryPipe()) options: PaginationDto,
   ) {
     const _user = user as unknown as any;
@@ -110,7 +112,10 @@ export class DriverController {
   })
   @ApiResponse({ status: 201, description: 'Driver created successfully' })
   @ApiResponse({ status: 400, description: 'Bad request' })
-  async createDriver(@CurrentUser() user: User, @Body() data: CreateDriverDTO) {
+  async createDriver(
+    @CurrentUser() user: AuthUser,
+    @Body() data: CreateDriverDTO,
+  ) {
     const _user = user as unknown as any;
 
     // const companyId = user.companyId ? user.companyId : data.companyId;
@@ -134,7 +139,7 @@ export class DriverController {
   @Get('detail/:id')
   async getDriverById(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() user: User,
+    @CurrentUser() user: AuthUser,
   ): Promise<{ data: any }> {
     const result = await this.service.getDriverById(id, companyScopeOf(user));
 
@@ -182,7 +187,7 @@ export class DriverController {
   @ApiResponse({ status: 201, description: 'Driver assigned successfully' })
   @ApiResponse({ status: 400, description: 'Bad request' })
   async assignBus(
-    @CurrentUser() user: User,
+    @CurrentUser() user: AuthUser,
     @Param('id', ParseUUIDPipe) id: string,
     @Body() data: AssignDriverToBusDTO,
   ) {
@@ -206,7 +211,7 @@ export class DriverController {
   @ApiResponse({ status: 201, description: 'Driver status updated successfully' })
   @ApiResponse({ status: 400, description: 'Bad request' })
   async updateStatus(
-    @CurrentUser() user: User,
+    @CurrentUser() user: AuthUser,
     @Param('id', ParseUUIDPipe) id: string,
     @Body() data: UpdateDriverStatusSchema,
   ) {

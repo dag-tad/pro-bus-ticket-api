@@ -13,9 +13,11 @@ import { UserService } from './user.service';
 import type { UserActor } from './user.service';
 import { ApiOperation } from '@nestjs/swagger';
 import { RequireAccess } from 'src/decorators/access.decorator';
-import { CurrentUser } from 'src/decorators/current-user.decorator';
+import {
+  type AuthUser,
+  CurrentUser,
+} from 'src/decorators/current-user.decorator';
 import { PaginationDto } from 'src/dto/pagination.dto';
-import type { User } from 'src/generated/prisma/client';
 import { REALM } from 'src/enums/realm.enum';
 import { ROLE } from 'src/enums/role.enum';
 import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
@@ -65,7 +67,7 @@ export class UserController {
   )
   @Get('paginate')
   async findAllBusses(
-    @CurrentUser() user: User,
+    @CurrentUser() user: AuthUser,
     @Query(new NormalizeQueryPipe()) options: PaginationDto,
   ) {
     const companyId = user.companyId ? user.companyId : options.companyId;
@@ -79,7 +81,7 @@ export class UserController {
   )
   @Get('count')
   async countUsers(
-    @CurrentUser() user: User,
+    @CurrentUser() user: AuthUser,
     @Query(new NormalizeQueryPipe()) options: PaginationDto,
   ) {
     const companyId = user.companyId ? user.companyId : options.companyId;
@@ -106,7 +108,7 @@ export class UserController {
   )
   @Get('phone/:phone')
   async getUserByPhone(
-    @CurrentUser() user: User,
+    @CurrentUser() user: AuthUser,
     @Param('phone') id: string,
     // A company admin always searches their own company; a super admin names one.
     @Query('companyId', new ParseUUIDPipe({ optional: true }))

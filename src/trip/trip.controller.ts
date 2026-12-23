@@ -10,8 +10,10 @@ import {
 import { AccessTokenJWTGuard } from 'src/auth/guard/access-token-jwt.guard';
 import { AccessGuard } from 'src/auth/guard/access.guard';
 import { TripService } from './trip.service';
-import { CurrentUser } from 'src/decorators/current-user.decorator';
-import type { User } from 'src/generated/prisma/client';
+import {
+  type AuthUser,
+  CurrentUser,
+} from 'src/decorators/current-user.decorator';
 import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
 import { PaginationDto } from 'src/dto/pagination.dto';
 import { CompanyTripsQueryDto, AvailableBusesQueryDto } from 'src/dto/trip-search.dto';
@@ -35,7 +37,7 @@ export class TripController {
   )
   @Get('paginate')
   async getTrips(
-    @CurrentUser() user: User,
+    @CurrentUser() user: AuthUser,
     @Query() options: CompanyTripsQueryDto,
     @Res({ passthrough: true }) res: Response,
   ) {
@@ -58,7 +60,7 @@ export class TripController {
   )
   @Get('busses')
   async getBusses(
-    @CurrentUser() user: User,
+    @CurrentUser() user: AuthUser,
     @Query() options: AvailableBusesQueryDto, // F56: validated and converted
   ) {
     const _user = user as unknown as any;
@@ -75,7 +77,7 @@ export class TripController {
     [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
   )
   @Get('stats')
-  async getStats(@CurrentUser() user: User) {
+  async getStats(@CurrentUser() user: AuthUser) {
     // F35: a super admin (no company) sees every company's trips; passing
     // their null companyId to Prisma was a 500.
     return await this.service.getStats(companyScopeOf(user));
@@ -87,7 +89,7 @@ export class TripController {
     [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
   )
   @Get(':id')
-  async getTripDetail(@CurrentUser() user: User, @Param('id', ParseUUIDPipe) id: string,) {
+  async getTripDetail(@CurrentUser() user: AuthUser, @Param('id', ParseUUIDPipe) id: string,) {
     const _user = user as unknown as any;
     const companyId = user.companyId ? _user.companyId : _user.companyId;
 
@@ -106,7 +108,7 @@ export class TripController {
   })
   @ApiResponse({ status: 201, description: 'Trip created successfully' })
   @ApiResponse({ status: 400, description: 'Bad request' })
-  async createTrip(@CurrentUser() user: User, @Body() data: CreateTripDTO) {
+  async createTrip(@CurrentUser() user: AuthUser, @Body() data: CreateTripDTO) {
     const _user = user as unknown as any;
     const companyId = user.companyId ? user.companyId : user.companyId;
 

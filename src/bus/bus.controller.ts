@@ -31,10 +31,12 @@ import {
 } from '@nestjs/swagger';
 import { CreateBusModelDTO, UpdateBusModelDTO } from 'src/dto/bus-model.dto';
 import { CreateBusDTO } from 'src/dto/create-bus.dto';
-import { CurrentUser } from 'src/decorators/current-user.decorator';
+import {
+  type AuthUser,
+  CurrentUser,
+} from 'src/decorators/current-user.decorator';
 import { PaginationDto } from 'src/dto/pagination.dto';
 import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
-import type { User } from 'src/generated/prisma/client';
 import { DuplicateBusDTO } from 'src/dto/duplicate-bus.dto';
 import { UpdateBusDTO } from 'src/dto/update-bus.dto';
 import { UpdateBusStatusDto } from 'src/dto/update-bus-status.dto';
@@ -120,7 +122,7 @@ export class BusController {
     [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
   )
   @Get('paginate')
-  async findAllBusses(@CurrentUser() user: User, @Query(new NormalizeQueryPipe()) options: PaginationDto) {
+  async findAllBusses(@CurrentUser() user: AuthUser, @Query(new NormalizeQueryPipe()) options: PaginationDto) {
     return await this.busService.findAllBusses(options, user.companyId ?? undefined);
   }
 
@@ -174,7 +176,7 @@ export class BusController {
   @ApiResponse({ status: 201, description: 'Bus created successfully' })
   @ApiResponse({ status: 400, description: 'Bad request' })
   async createBus(
-    @CurrentUser() user: User,
+    @CurrentUser() user: AuthUser,
     @Body() data: CreateBusDTO,
   ) {
     const _user = user as unknown as any;
@@ -201,7 +203,7 @@ export class BusController {
   @ApiResponse({ status: 400, description: 'Bad request' })
   async updateBus(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() user: User,
+    @CurrentUser() user: AuthUser,
     @Body() data: UpdateBusDTO,
   ) {
     const _user = user as unknown as any;
@@ -229,7 +231,7 @@ export class BusController {
   @ApiResponse({ status: 201, description: 'Bus duplicated successfully' })
   @ApiResponse({ status: 400, description: 'Bad request' })
   async duplicateBus(
-    @CurrentUser() user: User,
+    @CurrentUser() user: AuthUser,
     @Body() data: DuplicateBusDTO,
   ) {
     const _user = user as unknown as any;

@@ -21,9 +21,11 @@ import {
 import { AccessTokenJWTGuard } from 'src/auth/guard/access-token-jwt.guard';
 import { AccessGuard } from 'src/auth/guard/access.guard';
 import { RequireAccess } from 'src/decorators/access.decorator';
-import { CurrentUser } from 'src/decorators/current-user.decorator';
+import {
+  type AuthUser,
+  CurrentUser,
+} from 'src/decorators/current-user.decorator';
 import { CreateRouteDto } from 'src/dto/create-route.dto';
-import type { User } from 'src/generated/prisma/client';
 import { REALM } from 'src/enums/realm.enum';
 import { ROLE } from 'src/enums/role.enum';
 import { RouteRecord, RouteService } from './route.service';
@@ -45,7 +47,7 @@ export class RouteController {
   )
   @Get('paginate')
   async paginate(
-    @CurrentUser() user: User,
+    @CurrentUser() user: AuthUser,
     @Query(new NormalizeQueryPipe()) options: PaginationDto,
   ) {
     return await this.service.getRoutes(options, companyScopeOf(user));
@@ -57,7 +59,7 @@ export class RouteController {
     [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
   )
   @Get('count')
-  async countUsers(@CurrentUser() user: User) {
+  async countUsers(@CurrentUser() user: AuthUser) {
     return await this.service.countRoutes(companyScopeOf(user));
   }
 
@@ -69,7 +71,7 @@ export class RouteController {
   @Get(':id')
   async getRouteDetail(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() user: User,
+    @CurrentUser() user: AuthUser,
   ) {
     return await this.service.getRouteDetail(id, companyScopeOf(user));
   }
@@ -86,7 +88,10 @@ export class RouteController {
   })
   @ApiResponse({ status: 201, description: 'Route created successfully' })
   @ApiResponse({ status: 400, description: 'Bad request' })
-  async createRoute(@CurrentUser() user: User, @Body() data: CreateRouteDto) {
+  async createRoute(
+    @CurrentUser() user: AuthUser,
+    @Body() data: CreateRouteDto,
+  ) {
     const _user = user as unknown as any;
     const companyId = companyScopeOf(user) ?? data.companyId;
 
@@ -115,7 +120,7 @@ export class RouteController {
   })
   @Patch('status/:id')
   async toggleRouteStatus(
-    @CurrentUser() user: User & { userId: string },
+    @CurrentUser() user: AuthUser & { userId: string },
     @Param('id', ParseUUIDPipe) id: string,
   ): Promise<RouteRecord | null> {
     return await this.service.toggleRouteStatus(
@@ -139,7 +144,7 @@ export class RouteController {
   @ApiResponse({ status: 400, description: 'Bad request' })
   async updateRoute(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() user: User,
+    @CurrentUser() user: AuthUser,
     @Body() data: CreateRouteDto,
   ) {
     const _user = user as unknown as any;

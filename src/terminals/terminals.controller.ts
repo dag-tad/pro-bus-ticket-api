@@ -23,7 +23,10 @@ import {
   ApiParam,
   ApiResponse,
 } from '@nestjs/swagger';
-import { CurrentUser } from 'src/decorators/current-user.decorator';
+import {
+  type AuthUser,
+  CurrentUser,
+} from 'src/decorators/current-user.decorator';
 import type { User } from 'src/generated/prisma/client';
 import { CreateTerminalDTO } from 'src/dto/create-terminal.dto';
 import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
@@ -118,7 +121,7 @@ export class TerminalsController {
   @ApiResponse({ status: 201, description: 'Terminal created successfully' })
   @ApiResponse({ status: 400, description: 'Bad request' })
   async createTerminal(
-    @CurrentUser() user: User,
+    @CurrentUser() user: AuthUser,
     @Body() data: CreateTerminalDTO,
   ) {
     return await this.service.create(data);
@@ -138,7 +141,7 @@ export class TerminalsController {
   @ApiResponse({ status: 400, description: 'Bad request' })
   async updateTerminal(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() user: User,
+    @CurrentUser() user: AuthUser,
     @Body() data: UpdateTerminalDTO,
   ) {
     return await this.service.update(id, data);

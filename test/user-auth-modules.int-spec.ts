@@ -2265,3 +2265,43 @@ describe('F55: a refused route does not reveal its roles or the caller', () => {
     });
   });
 });
+
+describe('F57: a user without a password is refused, not a server error', () => {
+  it('login and change-password reply as for a wrong password', async () => {
+    const user = await prisma.user.create({
+      data: {
+        firstName: 'No',
+        lastName: 'Password',
+        phone: '0988000057',
+        role: 'DRIVER',
+        realm: 'TRANSPORT_COMPANY',
+      },
+    });
+    try {
+      expect(
+        await settle(() =>
+          s.auth.login({ phone: user.phone, password: PASSWORDS.current }),
+        ),
+      ).toEqual({
+        thrown: {
+          error: 'UnauthorizedException',
+          status: 401,
+          message: 'Invalid phone number or password',
+        },
+      });
+      expect(
+        await settle(() =>
+          s.auth.changePassword(user.id, PASSWORDS.current, 'New#57pass'),
+        ),
+      ).toEqual({
+        thrown: {
+          error: 'BadRequestException',
+          status: 400,
+          message: 'Invalid current password',
+        },
+      });
+    } finally {
+      await prisma.user.delete({ where: { id: user.id } });
+    }
+  });
+});
