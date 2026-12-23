@@ -40,8 +40,17 @@ $ npm run start
 # watch mode
 $ npm run start:dev
 
-# production mode
+# production mode (after npm run build)
 $ npm run start:prod
+```
+
+## Docker
+
+The image builds the app and runs `node dist/main` with production packages only (`NODE_ENV=production`, so Swagger is off). No env file goes into the image (`.dockerignore`): pass the settings from `.env.example` as environment variables. Migrations are not run by the image; deploy them with `npm run prisma:migrate:deploy` against a backed-up database.
+
+```bash
+# local stack: API + PostgreSQL + Redis; other settings from .env.development
+$ docker compose up -d --build
 ```
 
 ## Run tests

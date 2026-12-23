@@ -2,6 +2,7 @@ import {
   ConflictException,
   Injectable,
   InternalServerErrorException,
+  Logger,
 } from '@nestjs/common';
 import { CreateCityDTO } from 'src/dto/create-city.dto';
 import { PaginationDto } from 'src/dto/pagination.dto';
@@ -28,6 +29,8 @@ const CITY_SORT_FIELDS = [
 
 @Injectable()
 export class CityService {
+  private readonly logger = new Logger(CityService.name);
+
   constructor(private readonly prisma: PrismaService) {}
 
   async findAll(
@@ -84,8 +87,6 @@ export class CityService {
         updatedByUser: city.updatedByUser,
       };
     } catch (error) {
-      console.error('Error creating city:', error);
-
       // The TypeORM version looked for '23505' in the error message, which never
       // contains it, so duplicates surfaced as 500. P2002 = unique constraint.
       if (
@@ -97,6 +98,10 @@ export class CityService {
         );
       }
 
+      // The message only: the error object carries the query and its values (F60).
+      this.logger.error(
+        `City creation failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
       throw new InternalServerErrorException('Failed to create city');
     }
   }

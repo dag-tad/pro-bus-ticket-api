@@ -1,0 +1,15 @@
+# Keep secrets, local state and build output out of the image (audit F60).
+.env
+.env.*
+!.env.example
+node_modules
+dist
+uploads
+coverage
+.git
+.github
+.vscode
+*.log
+docker-compose.yml
+Dockerfile
+.dockerignore

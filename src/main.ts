@@ -1,6 +1,6 @@
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
-import { ValidationPipe } from '@nestjs/common';
+import { Logger, ValidationPipe } from '@nestjs/common';
 import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
 import cookieParser from "cookie-parser"
 async function bootstrap() {
@@ -53,7 +53,9 @@ async function bootstrap() {
   }
 
   await app.listen(process.env.PORT ?? 3001, () => {
-    console.log(`🚀 Pro-bus is running on ${process.env.PORT}`);
+    new Logger('Bootstrap').log(
+      `Pro-bus is running on ${process.env.PORT ?? 3001}`,
+    );
   });
 
   process.on('SIGTERM', async () => {

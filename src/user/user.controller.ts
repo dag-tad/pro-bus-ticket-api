@@ -24,7 +24,7 @@ import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
 import { AccessTokenJWTGuard } from 'src/auth/guard/access-token-jwt.guard';
 import { AccessGuard } from 'src/auth/guard/access.guard';
 import { CreateUserDTO } from 'src/dto/create-user.dto';
-import { UpdateUserDTO } from 'src/dto/update-user.dto ';
+import { UpdateUserDTO } from 'src/dto/update-user.dto';
 
 @Controller('user')
 @UseGuards(AccessTokenJWTGuard, AccessGuard)

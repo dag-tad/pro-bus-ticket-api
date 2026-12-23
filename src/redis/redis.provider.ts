@@ -1,4 +1,7 @@
+import { Logger } from '@nestjs/common';
 import Redis from 'ioredis';
+
+const logger = new Logger('Redis');
 
 export const REDIS_CLIENT = 'REDIS_CLIENT';
 
@@ -16,11 +19,12 @@ export const RedisProvider = {
     // });
 
     client.on('connect', () => {
-      console.log('✅ Redis connected');
+      logger.log('Redis connected');
     });
 
-    client.on('error', (err) => {
-      console.error('❌ Redis error', err);
+    // The message only: the error object can carry the connection URL (F60).
+    client.on('error', (err: Error) => {
+      logger.error(`Redis error: ${err.message}`);
     });
 
     return client;

@@ -25,20 +25,6 @@ import { RefreshJwtStrategy } from './refresh-token-jwt-strategy';
         };
       },
     }),
-    // ClientsModule.register([
-    //   {
-    //     name: 'NOTIFICATION_SERVICE',
-    //     transport: Transport.RMQ,
-    //     options: {
-    //       urls: ["amqps://elmmmbip:Dd8P-atTw38DKbZPd2_jW51V6O-V0HL1@collie.lmq.cloudamqp.com/elmmmbip",],
-    //       exchange: 'notifications',
-    //       exchangeType: 'topic',
-    //       queueOptions: {
-    //         durable: true,
-    //       },
-    //     },
-    //   },
-    // ]),
   ],
   providers: [AuthService, JwtStrategy, RefreshJwtStrategy],
   controllers: [AuthController],

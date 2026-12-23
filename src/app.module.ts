@@ -9,7 +9,6 @@ import { UserModule } from './user/user.module';
 import { RedisModule } from './redis/redis.module';
 
 import configuration from './config/configuration';
-// import { RabbitMQModule } from './rabbitmq/rabbitmq.module';
 import { BusModule } from './bus/bus.module';
 import { AccessGuard } from './auth/guard/access.guard';
 import { TransportCompanyService } from './transport-company/transport-company.service';

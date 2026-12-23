@@ -24,7 +24,7 @@ import { UserService } from 'src/user/user.service';
 import { AuthService } from 'src/auth/auth.service';
 import { PaginationDto } from 'src/dto/pagination.dto';
 import { CreateUserDTO } from 'src/dto/create-user.dto';
-import { UpdateUserDTO } from 'src/dto/update-user.dto ';
+import { UpdateUserDTO } from 'src/dto/update-user.dto';
 import { ROLE } from 'src/enums/role.enum';
 import { REALM } from 'src/enums/realm.enum';
 import { Gender } from 'src/enums/gender.enum';

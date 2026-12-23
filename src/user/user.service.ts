@@ -13,7 +13,7 @@ import { PaginationDto } from 'src/dto/pagination.dto';
 import { PaginatedResponse } from 'src/interfaces/paginatedResponse.interface';
 import { generateOtp } from 'src/auth/auth.service';
 import { sendAndLog } from 'src/notification/outbox';
-import { UpdateUserDTO } from 'src/dto/update-user.dto ';
+import { UpdateUserDTO } from 'src/dto/update-user.dto';
 import { ROLE } from 'src/enums/role.enum';
 import { REALM } from 'src/enums/realm.enum';
 import { PrismaService } from 'src/prisma/prisma.service';
