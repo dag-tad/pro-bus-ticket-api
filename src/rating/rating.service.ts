@@ -16,6 +16,13 @@ import {
   RespondToRatingDto,
   SubmitRatingDto,
 } from 'src/dto/rating.dto';
+import {
+  auditActor,
+  type ActorRef,
+  recordAudit,
+  type UserRef,
+  userIdOf,
+} from 'src/audit/audit-log';
 
 const CODE_NOT_FOUND = 'Rating code not found.';
 const REVIEW_NOT_FOUND = 'Review not found.';
@@ -299,24 +306,50 @@ export class RatingService {
   }
 
   /** The super admin hides an abusive review (or changes the reason). */
-  async hide(userId: string, id: string, dto: HideRatingDto) {
-    const updated = await this.prisma.companyRating.updateMany({
-      where: { id },
-      data: {
-        hiddenAt: new Date(),
-        hiddenById: userId,
-        hiddenReason: dto.reason,
-      },
+  async hide(actor: UserRef, id: string, dto: HideRatingDto) {
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const rows = await tx.companyRating.updateManyAndReturn({
+        where: { id },
+        data: {
+          hiddenAt: new Date(),
+          hiddenById: userIdOf(actor),
+          hiddenReason: dto.reason,
+        },
+        select: { companyId: true },
+      });
+      if (rows.length === 1) {
+        await recordAudit(tx, {
+          actor: auditActor(actor),
+          action: 'rating.hidden',
+          entityType: 'rating',
+          entityId: id,
+          companyId: rows[0].companyId,
+        });
+      }
+      return { count: rows.length };
     });
     if (updated.count !== 1) throw new NotFoundException(REVIEW_NOT_FOUND);
     return adminReview(await this.findReview(id));
   }
 
   /** Shows a hidden review again; nothing changes for a shown one. */
-  async unhide(id: string) {
-    const updated = await this.prisma.companyRating.updateMany({
-      where: { id },
-      data: { hiddenAt: null, hiddenById: null, hiddenReason: null },
+  async unhide(id: string, actor?: ActorRef) {
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const rows = await tx.companyRating.updateManyAndReturn({
+        where: { id },
+        data: { hiddenAt: null, hiddenById: null, hiddenReason: null },
+        select: { companyId: true },
+      });
+      if (rows.length === 1) {
+        await recordAudit(tx, {
+          actor: auditActor(actor),
+          action: 'rating.unhidden',
+          entityType: 'rating',
+          entityId: id,
+          companyId: rows[0].companyId,
+        });
+      }
+      return { count: rows.length };
     });
     if (updated.count !== 1) throw new NotFoundException(REVIEW_NOT_FOUND);
     return adminReview(await this.findReview(id));

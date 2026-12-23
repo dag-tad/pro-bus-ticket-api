@@ -2305,3 +2305,31 @@ describe('F57: a user without a password is refused, not a server error', () => 
     }
   });
 });
+
+describe('F51: the user changes in this file are in the audit log', () => {
+  it('records each action under the changed row and its company', async () => {
+    const rows = await prisma.$queryRaw<
+      { action: string; entries: number; matched: number; wrong: number }[]
+    >`
+      SELECT a.action, count(*)::int AS entries, count(e.id)::int AS matched,
+             count(*) FILTER (WHERE e.id IS NOT NULL
+                                AND a."companyId" IS DISTINCT FROM e."companyId")::int AS wrong
+      FROM audit_logs a
+      LEFT JOIN users e ON e.id = a."entityId"
+      GROUP BY a.action ORDER BY a.action`;
+    expect(rows.map((r) => r.action)).toEqual(
+      expect.arrayContaining([
+        'user.created',
+        'user.status_changed',
+        'user.updated',
+      ]),
+    );
+    for (const row of rows) {
+      expect({ action: row.action, wrong: row.wrong }).toEqual({
+        action: row.action,
+        wrong: 0,
+      });
+      expect(row.matched).toBeGreaterThan(0);
+    }
+  });
+});

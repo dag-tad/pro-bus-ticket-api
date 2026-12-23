@@ -15,7 +15,10 @@ import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AccessTokenJWTGuard } from 'src/auth/guard/access-token-jwt.guard';
 import { AccessGuard } from 'src/auth/guard/access.guard';
 import { RequireAccess } from 'src/decorators/access.decorator';
-import { CurrentUser } from 'src/decorators/current-user.decorator';
+import {
+  type AuthUser,
+  CurrentUser,
+} from 'src/decorators/current-user.decorator';
 import { REALM } from 'src/enums/realm.enum';
 import { ROLE } from 'src/enums/role.enum';
 import {
@@ -106,11 +109,11 @@ export class RatingController {
     summary: 'Hide an abusive review: not shown, not in the average',
   })
   async hide(
-    @CurrentUser('userId') userId: string,
+    @CurrentUser() user: AuthUser,
     @Param('id', ParseUUIDPipe) id: string,
     @Body() body: HideRatingDto,
   ) {
-    return { data: await this.ratings.hide(userId, id, body) };
+    return { data: await this.ratings.hide(user, id, body) };
   }
 
   @Post(':id/unhide')
@@ -119,7 +122,10 @@ export class RatingController {
   @UseGuards(AccessTokenJWTGuard, AccessGuard)
   @RequireAccess([REALM.SYSTEM], [ROLE.SUPER_ADMIN])
   @ApiOperation({ summary: 'Show a hidden review again' })
-  async unhide(@Param('id', ParseUUIDPipe) id: string) {
-    return { data: await this.ratings.unhide(id) };
+  async unhide(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return { data: await this.ratings.unhide(id, user) };
   }
 }

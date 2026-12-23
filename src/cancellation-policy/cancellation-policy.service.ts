@@ -21,6 +21,7 @@ import {
 } from 'src/prisma/selects';
 import { buildPaginatedResponse, toSkipTake } from 'src/common/pagination';
 import { resolveSort } from 'src/common/sorting';
+import { auditActor, type ActorRef, recordAudit } from 'src/audit/audit-log';
 
 const POLICY_SORT_FIELDS = [
   'id',
@@ -194,7 +195,10 @@ export class CancellationPolicyService {
    * enabled policy is disabled (bookings already made keep theirs).
    */
   async createCancellationPolicy(
-    data: CreateCancellationPolicyDTO & { companyId?: string | null },
+    data: CreateCancellationPolicyDTO & {
+      companyId?: string | null;
+      actor?: ActorRef;
+    },
   ): Promise<CancellationPolicyResponse> {
     const { companyId, description, tiers } = data;
     if (!companyId) {
@@ -208,12 +212,21 @@ export class CancellationPolicyService {
         where: { companyId, enabled: true },
         data: { enabled: false },
       });
-      return await this.createPolicy(
+      const policy = await this.createPolicy(
         tx,
         companyId,
         description || null,
         sorted,
       );
+      await recordAudit(tx, {
+        actor: auditActor(data.actor),
+        action: 'cancellation_policy.created',
+        entityType: 'cancellation_policy',
+        entityId: policy.id,
+        companyId,
+        details: { tiers: sorted.length },
+      });
+      return policy;
     });
   }
 
@@ -227,6 +240,7 @@ export class CancellationPolicyService {
     companyId?: string | null;
     description?: string;
     tiers: CancellationPolicyTierDTO[];
+    actor?: ActorRef;
   }): Promise<CancellationPolicyResponse> {
     const sorted = checkTiers(data.tiers);
 
@@ -257,7 +271,21 @@ export class CancellationPolicyService {
         data.description === undefined
           ? current.description
           : data.description || null;
-      return await this.createPolicy(tx, found.companyId, description, sorted);
+      const policy = await this.createPolicy(
+        tx,
+        found.companyId,
+        description,
+        sorted,
+      );
+      await recordAudit(tx, {
+        actor: auditActor(data.actor),
+        action: 'cancellation_policy.updated',
+        entityType: 'cancellation_policy',
+        entityId: policy.id,
+        companyId: found.companyId,
+        details: { replaces: data.id, tiers: sorted.length },
+      });
+      return policy;
     });
   }
 

@@ -18,7 +18,10 @@ import {
 } from '@nestjs/swagger';
 import { AccessTokenJWTGuard } from 'src/auth/guard/access-token-jwt.guard';
 import { AccessGuard } from 'src/auth/guard/access.guard';
-import { CurrentUser } from 'src/decorators/current-user.decorator';
+import {
+  type AuthUser,
+  CurrentUser,
+} from 'src/decorators/current-user.decorator';
 import { RequireAccess } from 'src/decorators/access.decorator';
 import {
   CreatePlatformFeeDTO,
@@ -59,10 +62,10 @@ export class PlatformFeeController {
   @ApiResponse({ status: 400, description: 'Invalid value.' })
   @ApiResponse({ status: 404, description: 'Company not found.' })
   async create(
-    @CurrentUser('userId') userId: string,
+    @CurrentUser() user: AuthUser,
     @Body() data: CreatePlatformFeeDTO,
   ): Promise<{ data: PlatformFeeResponse }> {
-    return { data: await this.service.create(data, userId) };
+    return { data: await this.service.create(data, user) };
   }
 
   @Patch('edit/:id')
@@ -71,10 +74,10 @@ export class PlatformFeeController {
   @ApiBody({ type: UpdatePlatformFeeDTO })
   @ApiResponse({ status: 404, description: 'Fee not found.' })
   async update(
-    @CurrentUser('userId') userId: string,
+    @CurrentUser() user: AuthUser,
     @Param('id', ParseUUIDPipe) id: string,
     @Body() data: UpdatePlatformFeeDTO,
   ): Promise<{ data: PlatformFeeResponse }> {
-    return { data: await this.service.update(id, data, userId) };
+    return { data: await this.service.update(id, data, user) };
   }
 }

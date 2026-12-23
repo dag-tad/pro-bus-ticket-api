@@ -124,7 +124,7 @@ function resolveRange(
 }
 
 /** An optional day filter of a list (no length limit). */
-function optionalRange(query: { from?: string; to?: string }) {
+export function optionalRange(query: { from?: string; to?: string }) {
   if (!query.from && !query.to) return undefined;
   const from = query.from ? ethiopianDayFrom(query.from) : null;
   const to = query.to ? ethiopianDayFrom(query.to) : null;

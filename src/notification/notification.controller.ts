@@ -12,7 +12,10 @@ import { ApiOperation } from '@nestjs/swagger';
 import { AccessTokenJWTGuard } from 'src/auth/guard/access-token-jwt.guard';
 import { AccessGuard } from 'src/auth/guard/access.guard';
 import { RequireAccess } from 'src/decorators/access.decorator';
-import { CurrentUser } from 'src/decorators/current-user.decorator';
+import {
+  type AuthUser,
+  CurrentUser,
+} from 'src/decorators/current-user.decorator';
 import {
   CreateBroadcastDto,
   NotificationQueryDto,
@@ -50,15 +53,18 @@ export class NotificationController {
       'Send an SMS to an audience (AD07); queued and sent by the scheduler within a minute',
   })
   async broadcast(
-    @CurrentUser('userId') userId: string,
+    @CurrentUser() user: AuthUser,
     @Body() body: CreateBroadcastDto,
   ) {
-    return { data: await this.service.broadcast(userId, body) };
+    return { data: await this.service.broadcast(user, body) };
   }
 
   @Post(':id/resend')
   @ApiOperation({ summary: 'Send a failed message again now' })
-  async resend(@Param('id', ParseUUIDPipe) id: string) {
-    return { data: await this.service.resend(id) };
+  async resend(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return { data: await this.service.resend(id, user) };
   }
 }

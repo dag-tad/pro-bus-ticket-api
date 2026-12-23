@@ -28,6 +28,7 @@ import {
 } from 'src/prisma/selects';
 import { buildPaginatedResponse, toSkipTake } from 'src/common/pagination';
 import { resolveSort } from 'src/common/sorting';
+import { recordAudit } from 'src/audit/audit-log';
 
 export type UserListItem = UserPublicRow & {
   createdBy: UserPublicRow | null;
@@ -292,23 +293,34 @@ export class UserService {
       parseInt(process.env.MAX_PASSWORD_HISTORY || '7'),
     );
 
-    const user = await this.prisma.user.create({
-      data: {
+    const user = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.user.create({
+        data: {
+          companyId,
+          firstName: data.firstName,
+          lastName: data.lastName,
+          phone: data.phone,
+          email: data.email,
+          role: data.role as string as Role,
+          realm: data.realm as string as Realm,
+          createdById,
+          createdAt: new Date(),
+          password: hashedPassword,
+          passwordHistory,
+          enabled: true,
+          gender: data.gender as string as Gender | undefined,
+        },
+        select: userPublicSelect,
+      });
+      await recordAudit(tx, {
+        actor,
+        action: 'user.created',
+        entityType: 'user',
+        entityId: created.id,
         companyId,
-        firstName: data.firstName,
-        lastName: data.lastName,
-        phone: data.phone,
-        email: data.email,
-        role: data.role as string as Role,
-        realm: data.realm as string as Realm,
-        createdById,
-        createdAt: new Date(),
-        password: hashedPassword,
-        passwordHistory,
-        enabled: true,
-        gender: data.gender as string as Gender | undefined,
-      },
-      select: userPublicSelect,
+        details: { role: data.role, realm: data.realm },
+      });
+      return created;
     });
 
     // F44: recorded without the password.
@@ -352,9 +364,26 @@ export class UserService {
       assertAdminCompanyRule(data.role, target.companyId);
     }
 
-    const { count } = await this.prisma.user.updateMany({
-      where: { id },
-      data: { ...userUpdateData(data), updatedAt: new Date() },
+    const changes = userUpdateData(data);
+    const count = await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.user.updateMany({
+        where: { id },
+        data: { ...changes, updatedAt: new Date() },
+      });
+      if (updated.count > 0) {
+        await recordAudit(tx, {
+          actor,
+          action: 'user.updated',
+          entityType: 'user',
+          entityId: id,
+          companyId: target.companyId,
+          details: {
+            fields: Object.keys(changes).sort(),
+            role: data.role ? data.role : undefined,
+          },
+        });
+      }
+      return updated.count;
     });
 
     return { generatedMaps: [], raw: [], affected: count };
@@ -381,9 +410,22 @@ export class UserService {
       );
     }
 
-    const { count } = await this.prisma.user.updateMany({
-      where: { id: userId },
-      data: { enabled: !user.enabled },
+    const count = await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.user.updateMany({
+        where: { id: userId },
+        data: { enabled: !user.enabled },
+      });
+      if (updated.count > 0) {
+        await recordAudit(tx, {
+          actor,
+          action: 'user.status_changed',
+          entityType: 'user',
+          entityId: userId,
+          companyId: user.companyId,
+          details: { enabled: !user.enabled },
+        });
+      }
+      return updated.count;
     });
 
     if (count > 0 && user.enabled) {

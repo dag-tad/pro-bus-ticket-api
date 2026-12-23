@@ -281,3 +281,40 @@ describe('findAll', () => {
     expect(await s.findAll(ids.company1)).toEqual([]);
   });
 });
+
+describe('F51: platform fee changes are in the audit log', () => {
+  it('records a create and an update with the actor, the fee and its company', async () => {
+    const admin = { userId: ids.admin, role: 'SUPER_ADMIN' };
+    const fee = await s.create(
+      {
+        type: CommissionType.FIXED,
+        value: 20,
+        companyId: ids.company1,
+        enabled: true,
+      },
+      admin,
+    );
+    await s.update(fee.id, { value: 25 }, admin);
+    expect(
+      await prisma.auditLog.findMany({
+        where: { entityId: fee.id },
+        orderBy: { createdAt: 'asc' },
+        select: {
+          action: true,
+          actorId: true,
+          actorRole: true,
+          entityType: true,
+          companyId: true,
+        },
+      }),
+    ).toEqual(
+      ['platform_fee.created', 'platform_fee.updated'].map((action) => ({
+        action,
+        actorId: ids.admin,
+        actorRole: 'SUPER_ADMIN',
+        entityType: 'platform_fee',
+        companyId: ids.company1,
+      })),
+    );
+  });
+});

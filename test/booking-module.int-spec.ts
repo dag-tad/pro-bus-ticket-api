@@ -338,6 +338,51 @@ async function seed(prisma: PrismaService): Promise<void> {
 let prisma: PrismaService;
 let s: BookingService;
 
+// F51: a trip's route, bus and driver must belong to the trip's company. The
+// base seed gives company 1 its fleet; any other company gets one route, bus
+// and driver the first time a test puts a trip on it. The driver's account
+// is disabled so it never counts as company staff (broadcasts, lists).
+type Fleet = { route: string; bus: string; driver: string };
+const fleets = new Map<string, Fleet>();
+async function fleetOf(companyId: string): Promise<Fleet> {
+  if (companyId === ids.company1) {
+    return { route: ids.route1, bus: ids.bus1, driver: ids.driver1 };
+  }
+  const known = fleets.get(companyId);
+  if (known) return known;
+  const fleet = { route: randomUUID(), bus: randomUUID(), driver: randomUUID() };
+  const user = randomUUID();
+  const tag = String(fleets.size + 1).padStart(4, '0');
+  await prisma.$executeRaw`
+    INSERT INTO users (id, "firstName", "lastName", email, phone, realm, role, "createdAt",
+                       "updatedAt", "companyId", enabled)
+    VALUES (${user}::uuid, 'Fleet', 'Driver', ${`fleet${tag}@x.test`}, ${`091999${tag}`},
+            'TRANSPORT_COMPANY'::users_realm_enum, 'DRIVER'::users_role_enum, ${day(1)},
+            ${day(1)}, ${companyId}::uuid, false)`;
+  await prisma.$executeRaw`
+    INSERT INTO buses (id, "companyId", "busModelId", "plateNumber", "busNumber", status,
+                       "seatLayout", "createdById", "createdAt", "updatedAt")
+    VALUES (${fleet.bus}::uuid, ${companyId}::uuid, ${ids.model1}::uuid, ${`FL-${tag}`},
+            ${`F${tag}`}, 'active', ${JSON.stringify(layout)}::json, ${ids.admin}::uuid,
+            ${day(1)}, ${day(1)})`;
+  await prisma.$executeRaw`
+    INSERT INTO drivers (id, "companyId", "userId", "licenseNumber", "licenseClass", status,
+                         "createdById", "drivingLicensIssuedOn", "drivingLicenseExpresOn",
+                         "createdAt", "updatedAt")
+    VALUES (${fleet.driver}::uuid, ${companyId}::uuid, ${user}::uuid, ${`L-FL-${tag}`}, 'C',
+            'ACTIVE', ${ids.admin}::uuid, ${day(20)}, ${day(21)}, ${day(3)}, ${day(3)})`;
+  await prisma.$executeRaw`
+    INSERT INTO routes (id, "companyId", "originCityId", "originTerminalId", "destinationCityId",
+                        "destinationTerminalId", description, distance, price, stops, "isActive",
+                        "estimatedDurationMinutes", "createdById", "createdAt", "updatedAt")
+    VALUES (${fleet.route}::uuid, ${companyId}::uuid, ${ids.cityAddis}::uuid,
+            ${ids.terminalAddis}::uuid, ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid,
+            'Express', 100, 350.5, '[]'::json, true, 360, ${ids.admin}::uuid, ${day(5)},
+            ${day(5)})`;
+  fleets.set(companyId, fleet);
+  return fleet;
+}
+
 beforeAll(async () => {
   if (new Date(2026, 0, 1).getTimezoneOffset() !== 0) {
     throw new Error(
@@ -2254,14 +2299,15 @@ describe('F29: cancellation by the booker; refunds collected at the company', ()
     ] as const) {
       const dep = new Date(now + offset * hour);
       const arr = new Date(now + (offset + 6) * hour);
+      const fleet = await fleetOf(companyId);
       await prisma.$executeRaw`
         INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
                            "originTerminalId", "destinationCityId", "destinationTerminalId",
                            "estimatedDuration", "baseFare", "currentFare", "totalSeats",
                            "availableSeats", "bookedSeats", status, "departureTime", "arrivalTime",
                            "createdAt", "updatedAt")
-        VALUES (${id}::uuid, ${companyId}::uuid, ${ids.route1}::uuid, ${ids.bus1}::uuid,
-                ${ids.driver1}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
+        VALUES (${id}::uuid, ${companyId}::uuid, ${fleet.route}::uuid, ${fleet.bus}::uuid,
+                ${fleet.driver}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
                 ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid, 360, 500, 500, 4, 4, 0,
                 'scheduled'::trips_status_enum, ${dep}::timestamp, ${arr}::timestamp,
                 ${day(5)}::timestamp, ${day(5)}::timestamp)`;
@@ -2926,14 +2972,15 @@ describe('F30: boarding by QR token or ticket number; crew access; trip completi
     ] as const) {
       const dep = new Date(now + offset * hour);
       const arr = new Date(now + (offset + 6) * hour);
+      const fleet = await fleetOf(companyId);
       await prisma.$executeRaw`
         INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
                            "originTerminalId", "destinationCityId", "destinationTerminalId",
                            "estimatedDuration", "baseFare", "currentFare", "totalSeats",
                            "availableSeats", "bookedSeats", status, "departureTime", "arrivalTime",
                            "createdAt", "updatedAt")
-        VALUES (${id}::uuid, ${companyId}::uuid, ${ids.route1}::uuid, ${ids.bus1}::uuid,
-                ${ids.driver1}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
+        VALUES (${id}::uuid, ${companyId}::uuid, ${fleet.route}::uuid, ${fleet.bus}::uuid,
+                ${fleet.driver}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
                 ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid, 360, 500, 500, 4, 4, 0,
                 'scheduled'::trips_status_enum, ${dep}::timestamp, ${arr}::timestamp,
                 ${day(5)}::timestamp, ${day(5)}::timestamp)`;
@@ -3463,14 +3510,15 @@ describe('F31: sales staff sell their company trips, by StarPay or cash', () => 
       const dep = new Date(now + offset * hour);
       if (id === trips.mine) tripDay = ethiopianDayOf(dep);
       const arr = new Date(now + (offset + 6) * hour);
+      const fleet = await fleetOf(companyId);
       await prisma.$executeRaw`
         INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
                            "originTerminalId", "destinationCityId", "destinationTerminalId",
                            "estimatedDuration", "baseFare", "currentFare", "totalSeats",
                            "availableSeats", "bookedSeats", status, "departureTime", "arrivalTime",
                            "createdAt", "updatedAt")
-        VALUES (${id}::uuid, ${companyId}::uuid, ${ids.route1}::uuid, ${ids.bus1}::uuid,
-                ${ids.driver1}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
+        VALUES (${id}::uuid, ${companyId}::uuid, ${fleet.route}::uuid, ${fleet.bus}::uuid,
+                ${fleet.driver}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
                 ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid, 360, 500, 500, 6, 6, 0,
                 'scheduled'::trips_status_enum, ${dep}::timestamp, ${arr}::timestamp,
                 ${day(5)}::timestamp, ${day(5)}::timestamp)`;
@@ -3932,14 +3980,15 @@ describe('F34: only open trips of ACTIVE companies, before departure, are found 
       const dep = new Date(now + offset * hour);
       if (id === trips.open) tripDay = ethiopianDayOf(dep);
       const arr = new Date(now + (offset + 6) * hour);
+      const fleet = await fleetOf(companyId);
       await prisma.$executeRaw`
         INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
                            "originTerminalId", "destinationCityId", "destinationTerminalId",
                            "estimatedDuration", "baseFare", "currentFare", "totalSeats",
                            "availableSeats", "bookedSeats", status, "departureTime", "arrivalTime",
                            "createdAt", "updatedAt")
-        VALUES (${id}::uuid, ${companyId}::uuid, ${ids.route1}::uuid, ${ids.bus1}::uuid,
-                ${ids.driver1}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
+        VALUES (${id}::uuid, ${companyId}::uuid, ${fleet.route}::uuid, ${fleet.bus}::uuid,
+                ${fleet.driver}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
                 ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid, 360, 500, 500, 2, 2, 0,
                 ${status}::trips_status_enum, ${dep}::timestamp, ${arr}::timestamp,
                 ${day(5)}::timestamp, ${day(5)}::timestamp)`;
@@ -5847,14 +5896,15 @@ describe('F44: SMS records, retries and broadcasts (CLAUDE.md §7.6, AD07)', () 
       const dep = new Date(
         Math.floor((Date.now() + offset * hour) / minute) * minute,
       );
+      const fleet = await fleetOf(company);
       await prisma.$executeRaw`
         INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
                            "originTerminalId", "destinationCityId", "destinationTerminalId",
                            "estimatedDuration", "baseFare", "currentFare", "totalSeats",
                            "availableSeats", "bookedSeats", status, "departureTime", "arrivalTime",
                            "createdAt", "updatedAt")
-        VALUES (${id}::uuid, ${company}::uuid, ${ids.route1}::uuid, ${ids.bus1}::uuid,
-                ${ids.driver1}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
+        VALUES (${id}::uuid, ${company}::uuid, ${fleet.route}::uuid, ${fleet.bus}::uuid,
+                ${fleet.driver}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
                 ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid, 360, 500, 500, 10, 10, 0,
                 'scheduled', ${dep}, ${new Date(dep.getTime() + 6 * hour)}, ${day(5)}, ${day(5)})`;
     }
@@ -6093,11 +6143,22 @@ describe('F44: SMS records, retries and broadcasts (CLAUDE.md §7.6, AD07)', () 
     ).toEqual([[id, 'booking', 'Your ticket', 5]]);
 
     mockedSendSMS.mockImplementation(() => Promise.resolve(true));
-    expect(await notifications.resend(id)).toMatchObject({
+    expect(
+      await notifications.resend(id, { userId: ids.admin, role: 'SUPER_ADMIN' }),
+    ).toMatchObject({
       id,
       status: 'sent',
       attempts: 1,
     });
+    // F51: the resend is in the audit log.
+    expect(
+      await prisma.auditLog.findMany({
+        where: { action: 'notification.resent', entityId: id },
+        select: { actorId: true, actorRole: true, entityType: true },
+      }),
+    ).toEqual([
+      { actorId: ids.admin, actorRole: 'SUPER_ADMIN', entityType: 'notification' },
+    ]);
     expect(await failure(() => notifications.resend(id))).toEqual({
       status: 409,
       message: 'Only a failed message can be resent.',
@@ -6674,10 +6735,23 @@ describe('F45: rating prompts on trip completion; ratings, replies and hiding (F
       ),
     ).toEqual({ status: 404, message: 'Review not found.' });
 
-    expect(await ratings.unhide(two.id)).toMatchObject({
+    expect(
+      await ratings.unhide(two.id, { userId: ids.admin, role: 'SUPER_ADMIN' }),
+    ).toMatchObject({
       hidden: false,
       hiddenReason: null,
     });
+    // F51: hiding and showing again are both in the audit log.
+    expect(
+      await prisma.auditLog.findMany({
+        where: { entityId: two.id },
+        orderBy: { createdAt: 'asc' },
+        select: { action: true, actorId: true, companyId: true },
+      }),
+    ).toEqual([
+      { action: 'rating.hidden', actorId: ids.admin, companyId: ids.company1 },
+      { action: 'rating.unhidden', actorId: ids.admin, companyId: ids.company1 },
+    ]);
     expect(
       (await ratings.listPublic(ids.company1, { page: 1, limit: 10 })).summary,
     ).toMatchObject({ average: 3.5, count: 2 });
@@ -6842,14 +6916,15 @@ describe('F47: company bookings, revenue reports, platform analytics and transac
       [tripB, company, ids.cityAdama, ids.cityAddis],
       [tripOther, other, ids.cityAddis, ids.cityAdama],
     ]) {
+      const fleet = await fleetOf(companyId);
       await prisma.$executeRaw`
         INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
                            "originTerminalId", "destinationCityId", "destinationTerminalId",
                            "estimatedDuration", "baseFare", "currentFare", "totalSeats",
                            "availableSeats", "bookedSeats", status, "departureTime", "arrivalTime",
                            "createdAt", "updatedAt")
-        VALUES (${id}::uuid, ${companyId}::uuid, ${ids.route1}::uuid, ${ids.bus1}::uuid,
-                ${ids.driver1}::uuid, ${from}::uuid, ${ids.terminalAddis}::uuid,
+        VALUES (${id}::uuid, ${companyId}::uuid, ${fleet.route}::uuid, ${fleet.bus}::uuid,
+                ${fleet.driver}::uuid, ${from}::uuid, ${ids.terminalAddis}::uuid,
                 ${to}::uuid, ${ids.terminalAdama}::uuid, 360, 500, 500, 40, 30, 10,
                 'scheduled', ${new Date('2026-12-20T08:00:00+03:00')},
                 ${new Date('2026-12-20T14:00:00+03:00')}, ${day(5)}, ${day(5)})`;
@@ -7293,7 +7368,8 @@ describe('F48: trip search filters, sort (incl. rating) and paging; the company 
   const lower = randomUUID(); // average 3 (a hidden 5 does not count)
   const none = randomUUID(); // no reviews
   const vipModel = randomUUID();
-  const vipBus = randomUUID();
+  const vipBus = randomUUID(); // rated
+  const vipBusLower = randomUUID();
   const t = {
     one: randomUUID(), // rated, 06:00-12:00, 600, standard
     two: randomUUID(), // lower, 08:30-13:00, 450, vip
@@ -7346,21 +7422,24 @@ describe('F48: trip search filters, sort (incl. rating) and paging; the company 
       INSERT INTO buses (id, "companyId", "busModelId", "plateNumber", "busNumber", status,
                          "seatLayout", "createdById", "createdAt", "updatedAt")
       VALUES (${vipBus}::uuid, ${rated}::uuid, ${vipModel}::uuid, 'F48-VIP', 'V48',
+              'active', ${JSON.stringify(layout)}::json, ${ids.admin}::uuid, ${atDay1}, ${atDay1}),
+             (${vipBusLower}::uuid, ${lower}::uuid, ${vipModel}::uuid, 'F48-VIP-2', 'V49',
               'active', ${JSON.stringify(layout)}::json, ${ids.admin}::uuid, ${atDay1}, ${atDay1})`;
     for (const [id, companyId, dep, arr, fare, bus] of [
-      [t.one, rated, '06:00', '12:00', 600, ids.bus1],
-      [t.two, lower, '08:30', '13:00', 450, vipBus],
-      [t.three, none, '05:00', '15:00', 500, ids.bus1],
+      [t.one, rated, '06:00', '12:00', 600, null],
+      [t.two, lower, '08:30', '13:00', 450, vipBusLower],
+      [t.three, none, '05:00', '15:00', 500, null],
       [t.four, rated, '21:00', '23:30', 700, vipBus],
     ] as const) {
+      const fleet = await fleetOf(companyId);
       await prisma.$executeRaw`
         INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
                            "originTerminalId", "destinationCityId", "destinationTerminalId",
                            "estimatedDuration", "baseFare", "currentFare", "totalSeats",
                            "availableSeats", "bookedSeats", status, "departureTime", "arrivalTime",
                            "createdAt", "updatedAt")
-        VALUES (${id}::uuid, ${companyId}::uuid, ${ids.route1}::uuid, ${bus}::uuid,
-                ${ids.driver1}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
+        VALUES (${id}::uuid, ${companyId}::uuid, ${fleet.route}::uuid, ${bus ?? fleet.bus}::uuid,
+                ${fleet.driver}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
                 ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid, 360, ${fare}, ${fare}, 4, 4, 0,
                 'scheduled', ${new Date(`${day}T${dep}:00+03:00`)},
                 ${new Date(`${day}T${arr}:00+03:00`)}, ${atDay1}, ${atDay1})`;
@@ -8026,5 +8105,70 @@ describe('F58: StarPay is called through a client that tests can replace', () =>
         select: { status: true, bookingId: true },
       }),
     ).toEqual({ status: 'AVAILABLE', bookingId: null });
+  });
+});
+
+describe('F51: the actions in this file left audit entries with the right company', () => {
+  it('records every audited booking, boarding, refund and trip action', async () => {
+    const actions = (
+      await prisma.auditLog.findMany({ distinct: ['action'], select: { action: true } })
+    )
+      .map((r) => r.action)
+      .sort();
+    expect(actions).toEqual(
+      expect.arrayContaining([
+        'booking.cancelled',
+        'booking.cash_sale',
+        'broadcast.sent',
+        'notification.resent',
+        'passenger.boarded',
+        'payment.confirmed',
+        'payment.failed',
+        'rating.hidden',
+        'rating.unhidden',
+        'refund.paid',
+        'trip.cancelled',
+        'trip.completed',
+        'trip.conductor_assigned',
+        'trip.deleted',
+        'trip.seats_blocked',
+        'trip.seats_unblocked',
+        'trip.updated',
+      ]),
+    );
+  });
+
+  it("files each entry under its booking's, refund's or trip's company", async () => {
+    const wrong = await prisma.$queryRaw<{ action: string; n: number }[]>`
+      SELECT a.action, count(*)::int AS n
+      FROM audit_logs a
+      LEFT JOIN bookings b ON a."entityType" = 'booking' AND b.id = a."entityId"
+      LEFT JOIN refunds r ON a."entityType" = 'refund' AND r.id = a."entityId"
+      LEFT JOIN bookings rb ON rb.id = r."bookingId"
+      LEFT JOIN trips t ON t.id = COALESCE(
+        CASE WHEN a."entityType" = 'trip' THEN a."entityId" END, b."tripId", rb."tripId")
+      WHERE a."entityType" IN ('booking', 'refund', 'trip')
+        AND a.action <> 'trip.deleted'
+        AND (t.id IS NULL OR a."companyId" IS DISTINCT FROM t."companyId")
+      GROUP BY a.action`;
+    expect(wrong).toEqual([]);
+  });
+
+  it('names the acting user for staff actions and none for gateway callbacks', async () => {
+    const rows = await prisma.$queryRaw<{ action: string; missing: number }[]>`
+      SELECT action, count(*)::int AS missing FROM audit_logs
+      WHERE "actorId" IS NULL
+      GROUP BY action ORDER BY action`;
+    // Gateway callbacks have no user; a cancellation by SMS code has none either.
+    for (const row of rows) {
+      expect(['payment.confirmed', 'payment.failed', 'booking.cancelled']).toContain(
+        row.action,
+      );
+    }
+    expect(
+      await prisma.auditLog.count({
+        where: { action: { in: ['payment.confirmed', 'payment.failed'] }, NOT: { actorId: null } },
+      }),
+    ).toBe(0);
   });
 });

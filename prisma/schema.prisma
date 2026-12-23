@@ -46,7 +46,8 @@ model BookingPassenger {
   updatedAt        DateTime        @default(now()) @updatedAt @db.Timestamptz(6)
   passenger        Passenger       @relation(fields: [passengerId], references: [id], onUpdate: NoAction, map: "FK_1ec6ea01f1fbc347e9064d573ec")
   tripSeat         TripSeat        @relation(fields: [tripSeatId], references: [id], onUpdate: NoAction, map: "FK_782612622c2bb96d299d7ec31ac")
-  booking          Booking         @relation(fields: [bookingId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "FK_89cc361c56db5ac3af384794cc9")
+  /// F51: a booking cannot be deleted while it has passengers (their history stays).
+  booking          Booking         @relation(fields: [bookingId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "FK_89cc361c56db5ac3af384794cc9")
   trip             Trip            @relation(fields: [tripId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_booking_passengers_tripId")
   refund           Refund?         @relation(fields: [refundId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_booking_passengers_refundId")
   boardedBy        User?           @relation("BookingPassengerBoardedBy", fields: [boardedById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_booking_passengers_boardedById")
@@ -176,6 +177,7 @@ model Bus {
   driverBuses DriverBus[]
   trips       Trip[]
 
+  @@unique([id, companyId], map: "UQ_buses_id_company")
   @@map("buses")
 }
 
@@ -357,6 +359,7 @@ model Driver {
   createdBy              User             @relation("DriverCreatedBy", fields: [createdById], references: [id], map: "FK_b6d45999d44bfe69a3bff80355d")
   trips                  Trip[]
 
+  @@unique([id, companyId], map: "UQ_drivers_id_company")
   @@map("drivers")
 }
 
@@ -549,6 +552,7 @@ model Route {
   @@index([destinationTerminalId], map: "IDX_98ff7ec0eb2a11892b256e6d83")
   @@index([destinationCityId], map: "IDX_bfc50e825a9f05056cedc38976")
   @@index([originCityId], map: "IDX_ce7884f211069a99a4384eee6f")
+  @@unique([id, companyId], map: "UQ_routes_id_company")
   @@map("routes")
 }
 
@@ -703,12 +707,13 @@ model Trip {
   destinationCity          City                     @relation("TripDestinationCity", fields: [destinationCityId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_2170f3d64d7e1c0750816b62464")
   destinationTerminal      Terminal                 @relation("TripDestinationTerminal", fields: [destinationTerminalId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_2f16a49b89f54ff9f3234a2524e")
   company                  TransportCompany         @relation(fields: [companyId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_3394c9a34dd5b2c8a35d5e140db")
-  route                    Route                    @relation(fields: [routeId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_3fcad6442389eeb7aea5f1f25a8")
-  bus                      Bus                      @relation(fields: [busId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_5cb200e0bc5828053dd3d60cfd8")
+  /// F51: the route, bus, driver and conductor belong to the trip's company (composite keys).
+  route                    Route                    @relation(fields: [routeId, companyId], references: [id, companyId], onDelete: NoAction, onUpdate: NoAction, map: "FK_trips_route_company")
+  bus                      Bus                      @relation(fields: [busId, companyId], references: [id, companyId], onDelete: NoAction, onUpdate: NoAction, map: "FK_trips_bus_company")
   originCity               City                     @relation("TripOriginCity", fields: [originCityId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_bb4d5563a6a7cba5640c10ee6ee")
   originTerminal           Terminal                 @relation("TripOriginTerminal", fields: [originTerminalId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_eaee6e71cfe37fde5f7f31a37e9")
-  driver                   Driver                   @relation(fields: [driverId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_fc5a8911f85074a660a4304baa1")
-  conductor                User?                    @relation("TripConductor", fields: [conductorId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_trips_conductorId")
+  driver                   Driver                   @relation(fields: [driverId, companyId], references: [id, companyId], onDelete: NoAction, onUpdate: NoAction, map: "FK_trips_driver_company")
+  conductor                User?                    @relation("TripConductor", fields: [conductorId, companyId], references: [id, companyId], onDelete: NoAction, onUpdate: NoAction, map: "FK_trips_conductor_company")
   completedBy              User?                    @relation("TripCompletedBy", fields: [completedById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_trips_completedById")
   cancelledBy              User?                    @relation("TripCancelledBy", fields: [cancelledById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_trips_cancelledById")
 
@@ -776,6 +781,7 @@ model User {
   cancelledTrips      Trip[]             @relation("TripCancelledBy")
   company             TransportCompany?  @relation("UserCompany", fields: [companyId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_6f9395c9037632a31107c8a9e58")
 
+  @@unique([id, companyId], map: "UQ_users_id_company")
   @@map("users")
 }
 
@@ -1089,4 +1095,27 @@ enum BroadcastSegment {
   company_staff
 
   @@map("broadcasts_segment_enum")
+}
+
+/// F51 (decisions 2026-12-23): an append-only record of admin, money, boarding and trip
+/// actions, written in the same transaction as the action. A trigger refuses UPDATE and
+/// DELETE. Ids only, no names or phone numbers; no foreign keys, so an entry neither blocks
+/// nor loses a row deleted by hand.
+model AuditLog {
+  id         String   @id(map: "PK_audit_logs") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  createdAt  DateTime @default(now()) @db.Timestamptz(6)
+  /// The signed-in user, or null for the system (payment gateway, scheduler).
+  actorId    String?  @db.Uuid
+  actorRole  String?  @db.VarChar(32)
+  action     String   @db.VarChar(64)
+  entityType String   @db.VarChar(32)
+  entityId   String   @db.Uuid
+  /// The company the entry concerns; a company admin reads their own company's entries.
+  companyId  String?  @db.Uuid
+  details    Json?
+
+  @@index([companyId, createdAt(sort: Desc)], map: "IDX_audit_logs_company_createdAt")
+  @@index([entityType, entityId], map: "IDX_audit_logs_entity")
+  @@index([createdAt(sort: Desc)], map: "IDX_audit_logs_createdAt")
+  @@map("audit_logs")
 }

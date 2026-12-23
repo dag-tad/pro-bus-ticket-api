@@ -75,6 +75,8 @@ import {
   assertNoPassengerOverlap,
   passengerIdentities,
 } from './passenger-overlap';
+import { recordAudit } from 'src/audit/audit-log';
+import { ROLE } from 'src/enums/role.enum';
 
 /**
  * Where StarPay sends the passenger after payment (F08): STARPAY_REDIRECT_URL,
@@ -991,6 +993,7 @@ export class BookingService {
               tripId: trip.id,
             },
             outbox,
+            sale,
           );
           if (outcome !== 'confirmed') {
             throw new ConflictException(
@@ -1358,6 +1361,8 @@ export class BookingService {
     tx: Tx,
     booking: LockedBooking,
     outbox: OutboxItem[],
+    // F51: a cash sale is confirmed by the sales person, not the gateway
+    cashSale?: SalesContext,
   ): Promise<PaymentCallbackOutcome> {
     const notifications: PendingNotification[] = [];
     // Idempotent: a repeated PAID callback changes nothing and sends nothing.
@@ -1385,6 +1390,7 @@ export class BookingService {
       select: {
         id: true,
         status: true,
+        companyId: true,
         company: { select: { commissionType: true, commissionValue: true } },
       },
     });
@@ -1457,6 +1463,28 @@ export class BookingService {
         value: trip.company.commissionValue,
       },
       bookingPassengers,
+    );
+
+    // F51: the gateway's PAID callback (no signed-in user), or a cash sale.
+    await recordAudit(
+      tx,
+      cashSale
+        ? {
+            actor: { userId: cashSale.salesUserId, role: ROLE.SALES },
+            action: 'booking.cash_sale',
+            entityType: 'booking',
+            entityId: booking.id,
+            companyId: trip.companyId,
+            details: { seats: bookingPassengers.length },
+          }
+        : {
+            actor: null,
+            action: 'payment.confirmed',
+            entityType: 'booking',
+            entityId: booking.id,
+            companyId: trip.companyId,
+            details: { gateway: 'starpay', seats: bookingPassengers.length },
+          },
     );
 
     const {
@@ -1574,6 +1602,18 @@ export class BookingService {
       'Payment failed',
       DbPaymentStatus.failed,
     );
+    const trip = await tx.trip.findUnique({
+      where: { id: booking.tripId },
+      select: { companyId: true },
+    });
+    await recordAudit(tx, {
+      actor: null,
+      action: 'payment.failed',
+      entityType: 'booking',
+      entityId: booking.id,
+      companyId: trip?.companyId,
+      details: { gateway: 'starpay' },
+    });
 
     return 'payment_failed';
   }

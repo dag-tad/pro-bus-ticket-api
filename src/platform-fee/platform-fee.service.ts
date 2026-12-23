@@ -12,6 +12,12 @@ import { Prisma } from 'src/generated/prisma/client';
 import { CommissionType } from 'src/generated/prisma/enums';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { formatDecimal } from 'src/prisma/decimal';
+import {
+  auditActor,
+  type UserRef,
+  userIdOf,
+  recordAudit,
+} from 'src/audit/audit-log';
 
 /**
  * Passenger service fees (audit F05, SRD AD02), managed by the platform admin.
@@ -79,8 +85,9 @@ export class PlatformFeeService {
 
   async create(
     data: CreatePlatformFeeDTO,
-    userId: string,
+    actor: UserRef,
   ): Promise<PlatformFeeResponse> {
+    const userId = userIdOf(actor);
     const type = data.type as string as CommissionType;
     const value = new Prisma.Decimal(String(data.value));
     assertValidValue(type, value);
@@ -116,6 +123,18 @@ export class PlatformFeeService {
           },
           select: feeSelect,
         });
+        await recordAudit(tx, {
+          actor: auditActor(actor),
+          action: 'platform_fee.created',
+          entityType: 'platform_fee',
+          entityId: fee.id,
+          companyId,
+          details: {
+            type,
+            value: formatDecimal(fee.value),
+            enabled: fee.enabled,
+          },
+        });
         return toResponse(fee);
       });
     } catch (error) {
@@ -131,8 +150,9 @@ export class PlatformFeeService {
   async update(
     id: string,
     data: UpdatePlatformFeeDTO,
-    userId: string,
+    actor: UserRef,
   ): Promise<PlatformFeeResponse> {
+    const userId = userIdOf(actor);
     const existing = await this.prisma.platformFee.findUnique({
       where: { id },
       select: { id: true, type: true, value: true, companyId: true },
@@ -171,6 +191,18 @@ export class PlatformFeeService {
             updatedById: userId,
           },
           select: feeSelect,
+        });
+        await recordAudit(tx, {
+          actor: auditActor(actor),
+          action: 'platform_fee.updated',
+          entityType: 'platform_fee',
+          entityId: id,
+          companyId: existing.companyId,
+          details: {
+            type: fee.type,
+            value: formatDecimal(fee.value),
+            enabled: fee.enabled,
+          },
         });
         return toResponse(fee);
       });

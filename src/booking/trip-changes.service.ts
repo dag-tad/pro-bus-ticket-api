@@ -22,6 +22,7 @@ import { seatNumbersOf } from 'src/trip/trip.service';
 import { OutboxItem, deliverQueued, queueSms } from 'src/notification/outbox';
 import { formatDateTime } from 'src/util/format-date';
 import { SeatInventoryService } from './seat-inventory.service';
+import { auditActor, recordAudit } from 'src/audit/audit-log';
 
 const TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 } as const;
 
@@ -89,7 +90,12 @@ export class TripChangesService {
       await tx.$queryRaw`SELECT id FROM trips WHERE id = ${tripId}::uuid FOR KEY SHARE`;
       const trip = await tx.trip.findFirst({
         where: { id: tripId, ...companyFilter(scope) },
-        select: { id: true, status: true, departureTime: true },
+        select: {
+          id: true,
+          status: true,
+          departureTime: true,
+          companyId: true,
+        },
       });
       if (!trip) throw new NotFoundException('Trip not found.');
       const status = trip.status as string as TripStatus;
@@ -116,6 +122,16 @@ export class TripChangesService {
         where: { id: tripId },
         select: { totalSeats: true, availableSeats: true, bookedSeats: true },
       });
+      if (changed.length > 0) {
+        await recordAudit(tx, {
+          actor: auditActor(actor),
+          action: blocked ? 'trip.seats_blocked' : 'trip.seats_unblocked',
+          entityType: 'trip',
+          entityId: tripId,
+          companyId: trip.companyId,
+          details: { seats: [...changed].sort() },
+        });
+      }
       return {
         tripId,
         [blocked ? 'blocked' : 'unblocked']: changed.sort((a, b) =>
@@ -182,7 +198,11 @@ export class TripChangesService {
     };
   }
 
-  async update(actor: ScopeActor, tripId: string, dto: UpdateTripDto) {
+  async update(
+    actor: ScopeActor & { userId?: string },
+    tripId: string,
+    dto: UpdateTripDto,
+  ) {
     const scope = companyScopeOf(actor);
     const sent = Object.entries(dto).filter(([, v]) => v !== undefined);
     if (sent.length === 0) {
@@ -323,6 +343,18 @@ export class TripChangesService {
       }
 
       const saved = await tx.trip.update({ where: { id: tripId }, data });
+      await recordAudit(tx, {
+        actor: auditActor(actor),
+        action: 'trip.updated',
+        entityType: 'trip',
+        entityId: tripId,
+        companyId: trip.companyId,
+        details: {
+          fields: sent.map(([key]) => key).sort(),
+          departureMoved,
+          activeBookings: active.length,
+        },
+      });
 
       if (departureMoved && active.length > 0) {
         const big =
@@ -389,7 +421,7 @@ export class TripChangesService {
 
   /** Deletes a trip that never had a booking (a mistake); 409 otherwise. */
   async remove(
-    actor: ScopeActor,
+    actor: ScopeActor & { userId?: string },
     tripId: string,
   ): Promise<{ id: string; deleted: true }> {
     const scope = companyScopeOf(actor);
@@ -397,7 +429,7 @@ export class TripChangesService {
       await tx.$queryRaw`SELECT id FROM trips WHERE id = ${tripId}::uuid FOR UPDATE`;
       const trip = await tx.trip.findFirst({
         where: { id: tripId, ...companyFilter(scope) },
-        select: { id: true },
+        select: { id: true, companyId: true },
       });
       if (!trip) {
         throw new NotFoundException('Trip not found.');
@@ -410,6 +442,13 @@ export class TripChangesService {
       }
       // Its seats, policies and rating requests go with it (ON DELETE CASCADE).
       await tx.trip.delete({ where: { id: tripId } });
+      await recordAudit(tx, {
+        actor: auditActor(actor),
+        action: 'trip.deleted',
+        entityType: 'trip',
+        entityId: tripId,
+        companyId: trip.companyId,
+      });
       return { id: tripId, deleted: true as const };
     }, TX_OPTIONS);
   }

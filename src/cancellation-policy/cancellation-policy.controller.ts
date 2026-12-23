@@ -105,6 +105,7 @@ export class CancellationPolicyController {
     const result = await this.service.createCancellationPolicy({
       ...data,
       companyId,
+      actor: user,
     });
 
     return result;
@@ -135,6 +136,7 @@ export class CancellationPolicyController {
         companyId: user.companyId ?? undefined,
         description: data.description,
         tiers: data.tiers,
+        actor: user,
       });
     }
 }

@@ -40,6 +40,8 @@ import { BookingService, LockedBooking } from './booking.service';
 import { SeatInventoryService } from './seat-inventory.service';
 import { BOOKING_REFERENCE_ALPHABET } from './booking-reference';
 import { SmsCodes } from './sms-codes';
+import { auditActor, type AuditActor, recordAudit } from 'src/audit/audit-log';
+import { ROLE } from 'src/enums/role.enum';
 
 const TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 } as const;
 
@@ -207,7 +209,9 @@ export class BookingCancellationService {
     if (!booking) {
       throw new NotFoundException('Booking not found.');
     }
-    return this.cancel(booking.id, seats, 'account');
+    return this.cancel(booking.id, seats, 'account', undefined, {
+      userId,
+    });
   }
 
   /**
@@ -297,7 +301,10 @@ export class BookingCancellationService {
     if (!(await this.salesCancelCodes.consume(ref, code))) {
       throw new UnauthorizedException(INVALID_CODE);
     }
-    return this.cancel(booking.id, seats, 'sales', seller.userId);
+    return this.cancel(booking.id, seats, 'sales', seller.userId, {
+      userId: seller.userId,
+      role: ROLE.SALES,
+    });
   }
 
   /**
@@ -439,12 +446,26 @@ export class BookingCancellationService {
         });
       }
 
-      return toRefundResponse(
-        await tx.refund.findUniqueOrThrow({
-          where: { id: refund.id },
-          select: refundSelect,
-        }),
-      );
+      const paidRefund = await tx.refund.findUniqueOrThrow({
+        where: { id: refund.id },
+        select: refundSelect,
+      });
+      const owner = await tx.booking.findUniqueOrThrow({
+        where: { id: refund.bookingId },
+        select: { trip: { select: { companyId: true } } },
+      });
+      await recordAudit(tx, {
+        actor: auditActor(actor),
+        action: 'refund.paid',
+        entityType: 'refund',
+        entityId: refund.id,
+        companyId: owner.trip.companyId,
+        details: {
+          bookingId: refund.bookingId,
+          refundAmount: formatDecimal(paidRefund.refundAmount),
+        },
+      });
+      return toRefundResponse(paidRefund);
     }, TX_OPTIONS);
   }
 
@@ -502,6 +523,8 @@ export class BookingCancellationService {
     seats: string[] | undefined,
     channel: 'account' | 'sms_code' | 'sales',
     cancelledById?: string,
+    // F51: who cancelled; null when the booker confirmed with an SMS code
+    actor: AuditActor | null = null,
   ): Promise<CancellationResult> {
     const notifications: Notification[] = [];
     let outbox: OutboxItem[] = [];
@@ -530,6 +553,7 @@ export class BookingCancellationService {
             select: {
               status: true,
               departureTime: true,
+              companyId: true,
               company: { select: { name: true } },
             },
           },
@@ -614,6 +638,14 @@ export class BookingCancellationService {
           CANCELLED_BY_BOOKER,
           DbPaymentStatus.cancelled,
         );
+        await recordAudit(tx, {
+          actor,
+          action: 'booking.cancelled',
+          entityType: 'booking',
+          entityId: locked.id,
+          companyId: booking.trip.companyId,
+          details: { channel, paid: false, seats: cancelledSeats.length },
+        });
         return {
           bookingReference: booking.bookingReference,
           bookingStatus: BookingStatus.CANCELLED as string,
@@ -759,6 +791,23 @@ export class BookingCancellationService {
         }
       }
 
+      await recordAudit(tx, {
+        actor,
+        action: 'booking.cancelled',
+        entityType: 'booking',
+        entityId: locked.id,
+        companyId: booking.trip.companyId,
+        details: {
+          channel,
+          paid: true,
+          seats: cancelledSeats.length,
+          wholeBooking: allCancelled,
+          refundId: refund.id,
+          refundAmount: formatDecimal(refundAmount),
+          refundPercentage: rule.refundPercentage.toString(),
+        },
+      });
+
       // SMS after commit: the booker (contact phone) gets the refund details;
       // passengers with a phone of their own learn their ticket is cancelled.
       const company = booking.trip.company.name;
@@ -848,6 +897,7 @@ export class BookingCancellationService {
           id: true,
           status: true,
           departureTime: true,
+          companyId: true,
           company: { select: { name: true } },
           originCity: { select: { cityName: true } },
           destinationCity: { select: { cityName: true } },
@@ -1060,6 +1110,18 @@ export class BookingCancellationService {
           cancelledAt: now,
           cancelledById: actor.userId!,
           cancellationReason: why,
+        },
+      });
+      await recordAudit(tx, {
+        actor: auditActor(actor),
+        action: 'trip.cancelled',
+        entityType: 'trip',
+        entityId: tripId,
+        companyId: trip.companyId,
+        details: {
+          unpaidBookingsCancelled: unpaid,
+          paidBookingsRefunded: refunds.length,
+          refundTotal: formatDecimal(refundTotal),
         },
       });
 

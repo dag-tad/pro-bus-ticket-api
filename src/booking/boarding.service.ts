@@ -21,6 +21,7 @@ import { ROLE } from 'src/enums/role.enum';
 import { buildPaginatedResponse, toSkipTake } from 'src/common/pagination';
 import { OutboxItem, deliverQueued } from 'src/notification/outbox';
 import { createRatingPrompts } from 'src/rating/rating-prompts';
+import { recordAudit } from 'src/audit/audit-log';
 
 /** A credential stops working two hours after the scheduled departure (BV). */
 export const CREDENTIAL_VALID_AFTER_DEPARTURE_MS = 2 * 3_600_000;
@@ -261,6 +262,18 @@ export class BoardingService {
       if (updated.count !== 1) {
         throw new ConflictException('This passenger has already boarded.');
       }
+      await recordAudit(tx, {
+        actor,
+        action: 'passenger.boarded',
+        entityType: 'booking',
+        entityId: found.bookingId,
+        companyId: trip.companyId,
+        details: {
+          bookingPassengerId: seat.id,
+          tripId: trip.id,
+          method: credential.qrToken ? 'qr' : 'ticket_number',
+        },
+      });
       return { ...seat, isBoarded: true, boardedAt: now };
     }, TX_OPTIONS);
 
@@ -316,6 +329,14 @@ export class BoardingService {
       ]);
       // F45: a rating prompt to each boarded passenger, sent after commit.
       outbox = await createRatingPrompts(tx, trip, now);
+      await recordAudit(tx, {
+        actor,
+        action: 'trip.completed',
+        entityType: 'trip',
+        entityId: tripId,
+        companyId: trip.companyId,
+        details: { bookingsCompleted: bookings.count, boarded, notBoarded },
+      });
       return {
         tripId,
         status: DbTripStatus.completed,
@@ -377,9 +398,19 @@ export class BoardingService {
       }
     }
 
-    await this.prisma.trip.update({
-      where: { id: tripId },
-      data: { conductorId: conductor?.id ?? null },
+    await this.prisma.$transaction(async (tx) => {
+      await tx.trip.update({
+        where: { id: tripId },
+        data: { conductorId: conductor?.id ?? null },
+      });
+      await recordAudit(tx, {
+        actor,
+        action: 'trip.conductor_assigned',
+        entityType: 'trip',
+        entityId: tripId,
+        companyId: actor.companyId,
+        details: { conductorId: conductor?.id ?? null },
+      });
     });
     return {
       tripId,

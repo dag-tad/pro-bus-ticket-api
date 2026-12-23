@@ -23,6 +23,7 @@ import { PlatformFeeModule } from './platform-fee/platform-fee.module';
 import { NotificationModule } from './notification/notification.module';
 import { RatingModule } from './rating/rating.module';
 import { ReportModule } from './report/report.module';
+import { AuditLogModule } from './audit/audit-log.module';
 import { PrismaExceptionFilter } from './common/prisma-exception.filter';
 
 @Module({
@@ -52,6 +53,7 @@ import { PrismaExceptionFilter } from './common/prisma-exception.filter';
     NotificationModule,
     RatingModule,
     ReportModule,
+    AuditLogModule,
   ],
   controllers: [AppController],
   providers: [

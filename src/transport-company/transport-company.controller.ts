@@ -150,10 +150,11 @@ export class TransportCompanyController {
   )
   async updateTransportCompany(
     @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() actor: UserActor,
     @UploadedFile() file: Express.Multer.File | undefined,
     @Body() data: UpdateTransportCompanyDTO,
   ): Promise<{ success: boolean; message: string }> {
-    return await this.service.updateTransportCompany(id, data, file);
+    return await this.service.updateTransportCompany(id, data, file, actor);
   }
 
   // Approving, rejecting and suspending companies is a platform decision (F14).
@@ -165,12 +166,7 @@ export class TransportCompanyController {
     @Body() statusDto: UpdateTransportCompanyStatusDTO,
   ): Promise<{ success: boolean; message: string }> {
     const { status, rejectionReason } = statusDto;
-    return await this.service.updateStatus(
-      id,
-      status,
-      actor.userId,
-      rejectionReason,
-    );
+    return await this.service.updateStatus(id, status, actor, rejectionReason);
   }
 
   // F43 (AD02): the company's commission is a platform decision.
@@ -186,7 +182,7 @@ export class TransportCompanyController {
     @Body() data: UpdateCompanyCommissionDTO,
   ) {
     return {
-      data: await this.service.updateCommission(id, data, actor.userId),
+      data: await this.service.updateCommission(id, data, actor),
     };
   }
 
@@ -232,7 +228,7 @@ export class TransportCompanyController {
     @Body() body: CreateTransportCompanyDTO,
   ) {
     // The JWT user has `userId`; `sub` did not exist, so nothing was recorded.
-    const result = await this.service.create(actor.userId, body, file);
+    const result = await this.service.create(actor, body, file);
 
     return result;
   }

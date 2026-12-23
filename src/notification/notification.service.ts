@@ -25,6 +25,13 @@ import {
   NotificationQueryDto,
 } from 'src/dto/notification.dto';
 import { SEND_LEASE_MS, deliver } from './outbox';
+import {
+  auditActor,
+  type ActorRef,
+  recordAudit,
+  type UserRef,
+  userIdOf,
+} from 'src/audit/audit-log';
 
 const NOTIFICATION_FIELDS = {
   id: true,
@@ -84,7 +91,7 @@ export class NotificationService {
    * A failed message is sent again now, with a new round of attempts. Codes
    * and passwords are never resent (their text is not stored).
    */
-  async resend(id: string) {
+  async resend(id: string, actor?: ActorRef) {
     const row = await this.prisma.notification.findUnique({
       where: { id },
       select: { status: true, message: true },
@@ -98,15 +105,26 @@ export class NotificationService {
     if (row.status !== NotificationStatus.failed) {
       throw new ConflictException('Only a failed message can be resent.');
     }
-    const [claimed] = await this.prisma.notification.updateManyAndReturn({
-      where: { id, status: NotificationStatus.failed },
-      data: {
-        status: NotificationStatus.pending,
-        attempts: 0,
-        lastError: null,
-        nextAttemptAt: new Date(Date.now() + SEND_LEASE_MS),
-      },
-      select: { id: true, phone: true, message: true, attempts: true },
+    const claimed = await this.prisma.$transaction(async (tx) => {
+      const [row] = await tx.notification.updateManyAndReturn({
+        where: { id, status: NotificationStatus.failed },
+        data: {
+          status: NotificationStatus.pending,
+          attempts: 0,
+          lastError: null,
+          nextAttemptAt: new Date(Date.now() + SEND_LEASE_MS),
+        },
+        select: { id: true, phone: true, message: true, attempts: true },
+      });
+      if (row) {
+        await recordAudit(tx, {
+          actor: auditActor(actor),
+          action: 'notification.resent',
+          entityType: 'notification',
+          entityId: id,
+        });
+      }
+      return row;
     });
     if (!claimed) {
       throw new ConflictException('Only a failed message can be resent.');
@@ -124,7 +142,8 @@ export class NotificationService {
    * Records the broadcast and one message per distinct mobile number of its
    * audience; the scheduler sends them (retrying like any other message).
    */
-  async broadcast(actorId: string, dto: CreateBroadcastDto) {
+  async broadcast(actor: UserRef, dto: CreateBroadcastDto) {
+    const actorId = userIdOf(actor);
     const message = dto.message?.trim();
     if (!message) throw new BadRequestException('message must not be empty.');
 
@@ -178,6 +197,18 @@ export class NotificationService {
           })),
         });
       }
+      await recordAudit(tx, {
+        actor: auditActor(actor),
+        action: 'broadcast.sent',
+        entityType: 'broadcast',
+        entityId: broadcast.id,
+        companyId: target.companyId,
+        details: {
+          segment: dto.segment,
+          recipients: phones.length,
+          tripId: target.tripId ?? undefined,
+        },
+      });
       return broadcast;
     });
   }

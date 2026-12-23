@@ -27,6 +27,13 @@ import {
   toTransportCompanyResponse,
   userPublicSelect,
 } from 'src/prisma/selects';
+import {
+  auditActor,
+  type ActorRef,
+  type UserRef,
+  userIdOf,
+  recordAudit,
+} from 'src/audit/audit-log';
 
 const COMPANY_SORT_FIELDS = [
   'id',
@@ -172,10 +179,11 @@ export class TransportCompanyService {
    * Kept as before: rejections are returned (sent with status 201), not thrown.
    */
   async create(
-    id: string,
+    actor: UserRef,
     data: CreateTransportCompanyDTO,
     file?: Express.Multer.File,
   ) {
+    const id = userIdOf(actor);
     try {
       const existingCompany = await this.prisma.transportCompany.findFirst({
         where: {
@@ -248,6 +256,15 @@ export class TransportCompanyService {
           select: userPublicSelect,
         });
 
+        await recordAudit(tx, {
+          actor: auditActor(actor),
+          action: 'company.created',
+          entityType: 'company',
+          entityId: company.id,
+          companyId: company.id,
+          details: { adminUserId: user.id },
+        });
+
         return {
           company: toTransportCompanyResponse(company),
           user,
@@ -287,6 +304,7 @@ export class TransportCompanyService {
     id: string,
     data: UpdateTransportCompanyDTO,
     file?: Express.Multer.File,
+    actor?: ActorRef,
   ): Promise<{ success: boolean; message: string }> {
     const uploadedImage = file
       ? await this.imageUploader.uploadImage(file.path)
@@ -296,12 +314,26 @@ export class TransportCompanyService {
       await fs.promises.unlink(file.path);
     }
 
-    const result = await this.prisma.transportCompany.updateMany({
-      where: { id },
-      data: {
-        ...companyUpdateData(data),
-        ...(uploadedImage ? { logoUrl: uploadedImage.url } : {}),
-      },
+    const changes = {
+      ...companyUpdateData(data),
+      ...(uploadedImage ? { logoUrl: uploadedImage.url } : {}),
+    };
+    const result = await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.transportCompany.updateMany({
+        where: { id },
+        data: changes,
+      });
+      if (updated.count > 0) {
+        await recordAudit(tx, {
+          actor: auditActor(actor),
+          action: 'company.updated',
+          entityType: 'company',
+          entityId: id,
+          companyId: id,
+          details: { fields: Object.keys(changes).sort() },
+        });
+      }
+      return updated;
     });
 
     if (result.count > 0) {
@@ -325,21 +357,35 @@ export class TransportCompanyService {
   async updateCommission(
     id: string,
     data: UpdateCompanyCommissionDTO,
-    actorId: string,
+    actor: UserRef,
   ) {
+    const actorId = userIdOf(actor);
     const value = new Prisma.Decimal(data.value);
     if (data.type === CommissionType.PERCENTAGE && value.greaterThan(100)) {
       throw new BadRequestException(
         'A percentage commission cannot be more than 100.',
       );
     }
-    const result = await this.prisma.transportCompany.updateMany({
-      where: { id },
-      data: {
-        commissionType: data.type,
-        commissionValue: value,
-        updatedById: actorId,
-      },
+    const result = await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.transportCompany.updateMany({
+        where: { id },
+        data: {
+          commissionType: data.type,
+          commissionValue: value,
+          updatedById: actorId,
+        },
+      });
+      if (updated.count > 0) {
+        await recordAudit(tx, {
+          actor: auditActor(actor),
+          action: 'company.commission_changed',
+          entityType: 'company',
+          entityId: id,
+          companyId: id,
+          details: { type: data.type, value: formatDecimal(value) },
+        });
+      }
+      return updated;
     });
     if (result.count === 0) {
       throw new NotFoundException('Transport company not found.');
@@ -358,9 +404,10 @@ export class TransportCompanyService {
   async updateStatus(
     id: string,
     status: CompanyStatus,
-    actorId: string,
+    actor: UserRef,
     rejectionReason?: string,
   ): Promise<{ success: boolean; message: string }> {
+    const actorId = userIdOf(actor);
     const reason = rejectionReason?.trim();
     if (reason && status !== CompanyStatus.REJECTED) {
       throw new BadRequestException(
@@ -379,13 +426,26 @@ export class TransportCompanyService {
           ? { rejectionReason: reason || null }
           : {};
 
-    const result = await this.prisma.transportCompany.updateMany({
-      where: { id },
-      data: {
-        status: status as string as DbCompanyStatus,
-        updatedById: actorId,
-        ...approval,
-      },
+    const result = await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.transportCompany.updateMany({
+        where: { id },
+        data: {
+          status: status as string as DbCompanyStatus,
+          updatedById: actorId,
+          ...approval,
+        },
+      });
+      if (updated.count > 0) {
+        await recordAudit(tx, {
+          actor: auditActor(actor),
+          action: 'company.status_changed',
+          entityType: 'company',
+          entityId: id,
+          companyId: id,
+          details: { status, rejected: status === CompanyStatus.REJECTED },
+        });
+      }
+      return updated;
     });
 
     if (result.count > 0) {

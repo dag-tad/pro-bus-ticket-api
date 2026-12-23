@@ -1242,3 +1242,32 @@ describe('F43: the super admin sets a company commission (AD02)', () => {
     }
   });
 });
+
+describe('F51: the company changes in this file are in the audit log', () => {
+  it('records each action under the changed row and its company', async () => {
+    const rows = await prisma.$queryRaw<
+      { action: string; entries: number; matched: number; wrong: number }[]
+    >`
+      SELECT a.action, count(*)::int AS entries, count(e.id)::int AS matched,
+             count(*) FILTER (WHERE e.id IS NOT NULL
+                                AND a."companyId" IS DISTINCT FROM e.id)::int AS wrong
+      FROM audit_logs a
+      LEFT JOIN transport_companies e ON e.id = a."entityId"
+      GROUP BY a.action ORDER BY a.action`;
+    expect(rows.map((r) => r.action)).toEqual(
+      expect.arrayContaining([
+        'company.commission_changed',
+        'company.created',
+        'company.status_changed',
+        'company.updated',
+      ]),
+    );
+    for (const row of rows) {
+      expect({ action: row.action, wrong: row.wrong }).toEqual({
+        action: row.action,
+        wrong: 0,
+      });
+      expect(row.matched).toBeGreaterThan(0);
+    }
+  });
+});
