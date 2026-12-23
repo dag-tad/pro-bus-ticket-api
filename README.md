@@ -59,8 +59,9 @@ $ docker compose up -d --build
 # unit tests
 $ npm run test
 
-# e2e tests
-$ npm run test:e2e
+# integration tests: a disposable local PostgreSQL (never a shared database)
+$ npm run test:db:up
+$ TEST_DB_URL=postgres://bticket_test:bticket_test@127.0.0.1:55442/bticket_test npm run test:integration
 
 # test coverage
 $ npm run test:cov

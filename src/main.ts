@@ -1,34 +1,12 @@
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
-import { Logger, ValidationPipe } from '@nestjs/common';
+import { Logger } from '@nestjs/common';
 import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
-import cookieParser from "cookie-parser"
+import { configureApp } from './app.setup';
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
 
-  app.use(cookieParser())
-  app.enableCors({
-    origin: [
-      'http://localhost:3001',  // Your Next.js app
-      // 'http://localhost:3000',  // For testing
-      'https://pro-bus-ticket-ei1wws7vq-dag-tads-projects.vercel.app/', 
-      'https://pro-bus-ticket.vercel.app/'
-    ],
-    methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-    credentials: true,
-    allowedHeaders: ['Content-Type', 'Authorization'],
-  });
-
-  app.useGlobalPipes(
-    new ValidationPipe({
-      transform: true,
-      whitelist: true,      
-    transformOptions: { 
-      enableImplicitConversion: true 
-    },
-      forbidNonWhitelisted: false,
-    }),
-  );
+  configureApp(app);
 
   // F53 (user decision): the API documentation is not served in production.
   if (process.env.NODE_ENV !== 'production') {
