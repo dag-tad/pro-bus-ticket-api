@@ -6,7 +6,7 @@ import {
   Inject,
   Injectable,
   Logger,
-  NotFoundException,
+  NotFoundException
 } from '@nestjs/common';
 import Redis from 'ioredis';
 import { Prisma } from 'src/generated/prisma/client';

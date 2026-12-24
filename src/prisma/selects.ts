@@ -2,7 +2,7 @@ import { Prisma } from '../generated/prisma/client';
 import { formatDecimal } from './decimal';
 import { regionFromPrisma } from './region';
 import { REGION } from '../enums/region.enum';
-import { Gender, Realm, Role } from '../generated/prisma/enums';
+import { DriverStatus, Gender, Realm, Role } from '../generated/prisma/enums';
 
 /**
  * Field selections that reproduce what the TypeORM entities returned. TypeORM only
@@ -76,6 +76,66 @@ export interface UserCompanyDetail {
   companyPhone?: string;
   companyRegion?: string;
   companyCity?: string;
+}
+
+/** A bus as the profile shows it: number, plate and model. */
+export const profileBusSelect = {
+  busNumber: true,
+  plateNumber: true,
+  model: { select: { manufacturer: true, model: true, totalSeats: true } },
+} satisfies Prisma.BusSelect;
+
+type ProfileBusRow = Prisma.BusGetPayload<{ select: typeof profileBusSelect }>;
+
+export interface ProfileBus {
+  busNumber: string;
+  plateNumber: string;
+  manufacturer: string;
+  model: string;
+  totalSeats: number;
+}
+
+export function toProfileBus(bus: ProfileBusRow): ProfileBus {
+  return {
+    busNumber: bus.busNumber,
+    plateNumber: bus.plateNumber,
+    manufacturer: bus.model.manufacturer,
+    model: bus.model.model,
+    totalSeats: bus.model.totalSeats,
+  };
+}
+
+/**
+ * The signed-in user's own profile (/auth/me): their account, plus what the
+ * profile page shows for their role. The Fayda number (fanNumber) is kept out
+ * of every other response (D7); only its owner gets it, here.
+ */
+export interface MeDetail extends UserCompanyDetail {
+  lastLogin: Date | null;
+  fanNumber: string | null;
+  /** Drivers only: the license on their driver record. */
+  driverLicense: {
+    licenseNumber: string | null;
+    licenseClass: string | null;
+    issuedOn: Date;
+    expiresOn: Date;
+    status: DriverStatus;
+  } | null;
+  /**
+   * Drivers: the bus of their active driver_bus assignment. Conductors: the
+   * bus of their next or current trip (not cancelled or completed, not yet
+   * arrived), with that trip. Null for everyone else, or when there is none.
+   */
+  assignedBus:
+    | (ProfileBus & {
+        trip: {
+          departureTime: Date;
+          arrivalTime: Date;
+          origin: string;
+          destination: string;
+        } | null;
+      })
+    | null;
 }
 
 export const userCompanySelect = {

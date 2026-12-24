@@ -4,7 +4,7 @@ import { IsString } from 'class-validator';
 export class RequestResetPasswordDto {
   @ApiProperty({
       description: 'User\'s phone number',
-      example: '0911687411',
+      example: '+251911687411',
       required: true
     })
   @IsString()

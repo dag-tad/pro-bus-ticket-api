@@ -2333,3 +2333,240 @@ describe('F51: the user changes in this file are in the audit log', () => {
     }
   });
 });
+
+describe('AuthService login: phone spellings', () => {
+  it('a number stored as +2519… signs in as 09… and the reverse; both spellings share one failure count', async () => {
+    const plusId = randomUUID();
+    const localId = randomUUID();
+    // staff accounts keep the number as it was typed when they were created
+    await seedUser(prisma, {
+      id: plusId,
+      first: 'Plus',
+      email: 'plus@selam.test',
+      phone: '+251922000777',
+      companyId: ids.company1,
+      n: 40,
+    });
+    await seedUser(prisma, {
+      id: localId,
+      first: 'Local',
+      email: 'local@selam.test',
+      phone: '0922000778',
+      companyId: ids.company1,
+      n: 41,
+    });
+    const failures = 'auth:login-failures:phone:0922000777';
+    try {
+      for (const phone of ['0922000777', '+251922000777', ' 0922000777 ']) {
+        redis.store.delete(`auth:refreshToken:user:${plusId}`);
+        const result = (await s.auth.login({
+          phone,
+          password: PASSWORDS.current,
+        })) as { refreshToken: string };
+        expect(redis.store.get(`auth:refreshToken:user:${plusId}`)).toBe(
+          result.refreshToken,
+        );
+      }
+
+      const result = (await s.auth.login({
+        phone: '+251922000778',
+        password: PASSWORDS.current,
+      })) as { refreshToken: string };
+      expect(redis.store.get(`auth:refreshToken:user:${localId}`)).toBe(
+        result.refreshToken,
+      );
+
+      // a wrong password under either spelling counts against the same number
+      for (const phone of ['+251922000777', '0922000777']) {
+        expect(
+          await settle(() => s.auth.login({ phone, password: 'wrong' })),
+        ).toMatchObject({ thrown: { status: 401 } });
+      }
+      expect(redis.store.get(failures)).toBe('2');
+      expect(redis.store.has('auth:login-failures:phone:+251922000777')).toBe(
+        false,
+      );
+    } finally {
+      redis.store.delete(failures);
+      redis.store.delete(`auth:refreshToken:user:${plusId}`);
+      redis.store.delete(`auth:refreshToken:user:${localId}`);
+      redis.store.delete(`auth:accessToken:user:${plusId}`);
+      redis.store.delete(`auth:accessToken:user:${localId}`);
+      await prisma.user.deleteMany({
+        where: { id: { in: [plusId, localId] } },
+      });
+    }
+  });
+});
+
+describe('AuthService getMe: the profile page extras', () => {
+  const p = {
+    driver: randomUUID(),
+    conductor: randomUUID(),
+    idle: randomUUID(),
+    driverRow: randomUUID(),
+    cityA: randomUUID(),
+    cityB: randomUUID(),
+    termA: randomUUID(),
+    termB: randomUUID(),
+    model: randomUUID(),
+    busOld: randomUUID(),
+    busNow: randomUUID(),
+    busTrip: randomUUID(),
+    busLater: randomUUID(),
+    route: randomUUID(),
+  };
+  const hours = (h: number) => new Date(Date.now() + h * 3600_000);
+
+  beforeAll(async () => {
+    for (const [id, first, phone, role, n] of [
+      [p.driver, 'Drive', '0922000801', 'DRIVER', 42],
+      [p.conductor, 'Conduct', '0922000802', 'CONDUCTOR', 43],
+      [p.idle, 'Idle', '0922000803', 'CONDUCTOR', 44],
+    ] as const) {
+      await seedUser(prisma, {
+        id,
+        first,
+        email: `${first.toLowerCase()}@selam.test`,
+        phone,
+        companyId: ids.company1,
+        n,
+        role,
+      });
+    }
+    await prisma.$executeRaw`
+      INSERT INTO cities (id, region, "cityName", "createdAt", "updatedAt") VALUES
+        (${p.cityA}::uuid, 'Addis Ababa', 'Addis Ababa', ${day(1)}, ${day(1)}),
+        (${p.cityB}::uuid, 'Oromia', 'Adama', ${day(1)}, ${day(1)})`;
+    await prisma.$executeRaw`
+      INSERT INTO terminals (id, name, "isActive", "cityId", "createdAt", "updatedAt") VALUES
+        (${p.termA}::uuid, 'Lamberet', true, ${p.cityA}::uuid, ${day(1)}, ${day(1)}),
+        (${p.termB}::uuid, 'Adama Main', true, ${p.cityB}::uuid, ${day(1)}, ${day(1)})`;
+    await prisma.$executeRaw`
+      INSERT INTO bus_models (id, model, manufacturer, "yearOfManufacture", "totalSeats",
+                              enabled, "createdById", "createdAt", "updatedAt")
+      VALUES (${p.model}::uuid, 'ZK6122', 'Yutong', 2022, 49, true, ${ids.admin}::uuid,
+              ${day(1)}, ${day(1)})`;
+    for (const [id, plate, num] of [
+      [p.busOld, 'PF-OLD', 'B-1'],
+      [p.busNow, 'PF-NOW', 'B-2'],
+      [p.busTrip, 'PF-TRIP', 'B-3'],
+      [p.busLater, 'PF-LATER', 'B-4'],
+    ] as const) {
+      await prisma.$executeRaw`
+        INSERT INTO buses (id, "companyId", "busModelId", "plateNumber", "busNumber",
+                           "createdById", "createdAt", "updatedAt")
+        VALUES (${id}::uuid, ${ids.company1}::uuid, ${p.model}::uuid, ${plate}, ${num},
+                ${ids.admin}::uuid, ${day(1)}, ${day(1)})`;
+    }
+    await prisma.$executeRaw`
+      INSERT INTO drivers (id, "companyId", "userId", "licenseNumber", "licenseClass",
+                           "createdById", "drivingLicensIssuedOn", "drivingLicenseExpresOn",
+                           "createdAt", "updatedAt")
+      VALUES (${p.driverRow}::uuid, ${ids.company1}::uuid, ${p.driver}::uuid, 'DL-801',
+              'Grade 5', ${ids.admin}::uuid, ${day(2)}, ${day(3)}, ${day(1)}, ${day(1)})`;
+    // an ended assignment and the current one
+    await prisma.$executeRaw`
+      INSERT INTO driver_bus ("driverId", "busId", "isActive", "assignedAt", "unassignedAt",
+                              "createdAt", "updatedAt") VALUES
+        (${p.driverRow}::uuid, ${p.busOld}::uuid, false, ${day(1)}, ${day(2)}, ${day(1)}, ${day(2)}),
+        (${p.driverRow}::uuid, ${p.busNow}::uuid, true, ${day(2)}, NULL, ${day(2)}, ${day(2)})`;
+    await prisma.$executeRaw`
+      INSERT INTO routes (id, "companyId", "originCityId", "originTerminalId",
+                          "destinationCityId", "destinationTerminalId", distance, price,
+                          "isActive", "estimatedDurationMinutes", "createdById",
+                          "createdAt", "updatedAt")
+      VALUES (${p.route}::uuid, ${ids.company1}::uuid, ${p.cityA}::uuid, ${p.termA}::uuid,
+              ${p.cityB}::uuid, ${p.termB}::uuid, 100, 350, true, 120, ${ids.admin}::uuid,
+              ${day(1)}, ${day(1)})`;
+    // the conductor's trips: done, cancelled, under way (the one shown), later
+    for (const [bus, status, from, to] of [
+      [p.busOld, 'completed', -30, -28],
+      [p.busOld, 'cancelled', 1, 3],
+      [p.busTrip, 'on_time', -1, 1],
+      [p.busLater, 'scheduled', 5, 7],
+    ] as const) {
+      await prisma.$executeRaw`
+        INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
+                           "originTerminalId", "destinationCityId", "destinationTerminalId",
+                           "baseFare", "currentFare", status, "departureTime", "arrivalTime",
+                           "conductorId", "createdAt", "updatedAt")
+        VALUES (${randomUUID()}::uuid, ${ids.company1}::uuid, ${p.route}::uuid, ${bus}::uuid,
+                ${p.driverRow}::uuid, ${p.cityA}::uuid, ${p.termA}::uuid, ${p.cityB}::uuid,
+                ${p.termB}::uuid, 350, 350, ${status}::trips_status_enum, ${hours(from)},
+                ${hours(to)}, ${p.conductor}::uuid, ${day(1)}, ${day(1)})`;
+    }
+  });
+
+  afterAll(async () => {
+    await prisma.trip.deleteMany({ where: { routeId: p.route } });
+    await prisma.route.deleteMany({ where: { id: p.route } });
+    await prisma.driverBus.deleteMany({ where: { driverId: p.driverRow } });
+    await prisma.driver.deleteMany({ where: { id: p.driverRow } });
+    await prisma.bus.deleteMany({ where: { busModelId: p.model } });
+    await prisma.busModel.deleteMany({ where: { id: p.model } });
+    await prisma.terminal.deleteMany({
+      where: { id: { in: [p.termA, p.termB] } },
+    });
+    await prisma.city.deleteMany({ where: { id: { in: [p.cityA, p.cityB] } } });
+    for (const id of [p.driver, p.conductor, p.idle]) {
+      redis.store.delete(`auth:refreshToken:user:${id}`);
+    }
+    await prisma.user.deleteMany({
+      where: { id: { in: [p.driver, p.conductor, p.idle] } },
+    });
+  });
+
+  it('a driver gets their license and the bus of their active assignment', async () => {
+    const me = await s.auth.getMe(p.driver);
+    expect(me.fanNumber).toBe('FAN');
+    expect(me.driverLicense).toEqual({
+      licenseNumber: 'DL-801',
+      licenseClass: 'Grade 5',
+      issuedOn: day(2),
+      expiresOn: day(3),
+      status: 'ACTIVE',
+    });
+    expect(me.assignedBus).toEqual({
+      busNumber: 'B-2',
+      plateNumber: 'PF-NOW',
+      manufacturer: 'Yutong',
+      model: 'ZK6122',
+      totalSeats: 49,
+      trip: null,
+    });
+  });
+
+  it('a conductor gets the bus of the trip under way, not a finished, cancelled or later one', async () => {
+    const me = await s.auth.getMe(p.conductor);
+    expect(me.driverLicense).toBeNull();
+    expect(me.assignedBus).toMatchObject({
+      busNumber: 'B-3',
+      plateNumber: 'PF-TRIP',
+      trip: { origin: 'Addis Ababa', destination: 'Adama' },
+    });
+  });
+
+  it('a conductor with no coming trip, and other roles, get no bus', async () => {
+    expect((await s.auth.getMe(p.idle)).assignedBus).toBeNull();
+    const admin = await s.auth.getMe(ids.companyAdmin);
+    expect(admin.assignedBus).toBeNull();
+    expect(admin.driverLicense).toBeNull();
+  });
+
+  it('a finished sign-in records lastLogin; a wrong password does not', async () => {
+    const before = (await s.auth.getMe(p.idle)).lastLogin;
+    expect(
+      await settle(() =>
+        s.auth.login({ phone: '0922000803', password: 'wrong' }),
+      ),
+    ).toMatchObject({ thrown: { status: 401 } });
+    expect((await s.auth.getMe(p.idle)).lastLogin).toEqual(before);
+    redis.store.delete('auth:login-failures:phone:0922000803');
+
+    const start = Date.now();
+    await s.auth.login({ phone: '0922000803', password: PASSWORDS.current });
+    const after = (await s.auth.getMe(p.idle)).lastLogin;
+    expect(after?.getTime()).toBeGreaterThanOrEqual(start - 1000);
+  });
+});

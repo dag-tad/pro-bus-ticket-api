@@ -18,14 +18,16 @@ import Redis from 'ioredis';
 import { PrismaService } from '../prisma/prisma.service';
 import { sendAndLog } from 'src/notification/outbox';
 import { Prisma, type User } from '../generated/prisma/client';
-import { Realm, Role } from '../generated/prisma/enums';
+import { Realm, Role, TripStatus } from '../generated/prisma/enums';
 import {
   normalizeEthiopianPhone,
   phoneSpellings,
 } from '../common/ethiopian-phone';
 import {
-  UserCompanyDetail,
+  MeDetail,
   UserPublicRow,
+  profileBusSelect,
+  toProfileBus,
   toUserCompanyDetail,
   userCompanySelect,
   userPublicSelect,
@@ -158,17 +160,96 @@ export class AuthService {
     private readonly redis: Redis,
   ) {}
 
-  async getMe(id: string): Promise<UserCompanyDetail> {
-    const user = await this.prisma.user.findUnique({
+  async getMe(id: string): Promise<MeDetail> {
+    const found = await this.prisma.user.findUnique({
       where: { id },
-      select: userCompanySelect,
+      select: { ...userCompanySelect, fanNumber: true },
     });
 
-    if (!user) {
+    if (!found) {
       throw new NotFoundException(`User with id = ${id} not found.`);
     }
 
-    return toUserCompanyDetail(user, true);
+    const { fanNumber, ...user } = found;
+    const me: MeDetail = {
+      ...toUserCompanyDetail(user, true),
+      lastLogin: user.lastLogin,
+      fanNumber,
+      driverLicense: null,
+      assignedBus: null,
+    };
+
+    if (user.role === Role.DRIVER) {
+      const driver = await this.prisma.driver.findUnique({
+        where: { userId: user.id },
+        select: {
+          licenseNumber: true,
+          licenseClass: true,
+          status: true,
+          drivingLicensIssuedOn: true,
+          drivingLicenseExpresOn: true,
+          driverBuses: {
+            where: { isActive: true },
+            orderBy: [{ assignedAt: 'desc' }, { id: 'asc' }],
+            take: 1,
+            select: { bus: { select: profileBusSelect } },
+          },
+        },
+      });
+      if (driver) {
+        me.driverLicense = {
+          licenseNumber: driver.licenseNumber,
+          licenseClass: driver.licenseClass,
+          issuedOn: driver.drivingLicensIssuedOn,
+          expiresOn: driver.drivingLicenseExpresOn,
+          status: driver.status,
+        };
+        const assignment = driver.driverBuses[0];
+        if (assignment) {
+          me.assignedBus = { ...toProfileBus(assignment.bus), trip: null };
+        }
+      }
+    } else if (user.role === Role.CONDUCTOR) {
+      // A conductor has no fixed bus (user decision): the bus of the next or
+      // current trip they are assigned to.
+      const trip = await this.prisma.trip.findFirst({
+        where: {
+          conductorId: user.id,
+          status: { notIn: [TripStatus.cancelled, TripStatus.completed] },
+          arrivalTime: { gt: new Date() },
+        },
+        orderBy: [{ departureTime: 'asc' }, { id: 'asc' }],
+        select: {
+          departureTime: true,
+          arrivalTime: true,
+          originCity: { select: { cityName: true } },
+          destinationCity: { select: { cityName: true } },
+          bus: { select: profileBusSelect },
+        },
+      });
+      if (trip) {
+        me.assignedBus = {
+          ...toProfileBus(trip.bus),
+          trip: {
+            departureTime: trip.departureTime,
+            arrivalTime: trip.arrivalTime,
+            origin: trip.originCity.cityName,
+            destination: trip.destinationCity.cityName,
+          },
+        };
+      }
+    }
+
+    return me;
+  }
+
+  /** A sign-in finished (password, or password and code): record when. */
+  private async recordSignIn(userId: string): Promise<void> {
+    await this.prisma.user.update({
+      where: { id: userId },
+      data: { lastLogin: new Date() },
+      select: { id: true },
+    });
   }
 
   async login(
@@ -177,7 +258,9 @@ export class AuthService {
     | { accessToken: string; refreshToken: string; success: boolean }
     | { otpToken: string; success: boolean }
   > {
-    const phone = String(loginDTO.phone ?? '').trim();
+    // One spelling per number (09… / +2519…), so the failure count and the
+    // lock cannot be dodged by typing the same number another way.
+    const phone = normalizeEthiopianPhone(String(loginDTO.phone ?? ''));
 
     // A locked number is refused before the password is checked, even the
     // right one; the lock ends by itself.
@@ -185,18 +268,30 @@ export class AuthService {
       throw new HttpException(LOGIN_LOCKED, HttpStatus.TOO_MANY_REQUESTS);
     }
 
-    const user = await this.prisma.user.findUnique({
-      where: { phone: loginDTO.phone },
+    // Staff accounts keep the number as it was typed when they were created,
+    // so match every spelling of it. Two rows can hold the same number in
+    // different spellings: the one whose password matches signs in.
+    const candidates = await this.prisma.user.findMany({
+      where: { phone: { in: phoneSpellings(phone) } },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     });
 
     // A user without a password is refused like a wrong password, after the
     // same comparison time (F57: bcrypt throws on a null hash, which was a 500).
-    let passwordMatched = false;
-    if (user?.password) {
-      passwordMatched = await bcrypt.compare(loginDTO.password, user.password);
-    } else {
+    let user: (typeof candidates)[number] | null = null;
+    for (const candidate of candidates) {
+      if (
+        candidate.password &&
+        (await bcrypt.compare(loginDTO.password, candidate.password))
+      ) {
+        user = candidate;
+        break;
+      }
+    }
+    if (!candidates.some((candidate) => candidate.password)) {
       await bcrypt.compare(loginDTO.password, UNKNOWN_USER_HASH);
     }
+    const passwordMatched = user !== null;
 
     // Unknown number and wrong password get the same reply (F20).
     if (!user || !passwordMatched) {
@@ -252,6 +347,7 @@ export class AuthService {
       };
     }
 
+    await this.recordSignIn(user.id);
     return { ...(await this.startSession(user)), success: true };
   }
 
@@ -293,6 +389,7 @@ export class AuthService {
       throw new UnauthorizedException(LOGIN_INVALID_CODE);
     }
 
+    await this.recordSignIn(user.id);
     return this.startSession(user);
   }
 

@@ -4,7 +4,7 @@ import { IsNotEmpty, IsString } from 'class-validator';
 export class LoginDTO {
   @ApiProperty({
     description: 'User\'s phone number',
-    example: '09xxxxxxxx',
+    example: '+2519xxxxxxxx',
     required: true
   })
   @IsString()
