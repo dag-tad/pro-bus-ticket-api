@@ -65,6 +65,9 @@ export class ReportSummaryQueryDto extends DayRangeFields {
   companyId?: string;
 }
 
+/** AD04: every company's figures over Ethiopian days. */
+export class CompanyMetricsQueryDto extends DayRangeFields {}
+
 /** F47 (TC03): the company's bookings, newest first. */
 export class CompanyBookingsQueryDto extends PaginationDto {
   @ApiPropertyOptional({

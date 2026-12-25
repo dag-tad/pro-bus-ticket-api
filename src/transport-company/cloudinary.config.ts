@@ -11,9 +11,11 @@ export class ImageUploader {
     });
   }
 
-  async uploadImage(filePath: string) {
+  /** Uploads a logo (default) or a document; `auto` also accepts PDFs. */
+  async uploadImage(filePath: string, folder = 'company-logos') {
     const result = await cloudinary.uploader.upload(filePath, {
-      folder: 'company-logos',
+      folder,
+      resource_type: 'auto',
     });
 
     return {

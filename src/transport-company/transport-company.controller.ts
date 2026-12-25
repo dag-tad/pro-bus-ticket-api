@@ -10,10 +10,15 @@ import {
   Post,
   Query,
   UploadedFile,
+  UploadedFiles,
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
-import { FileInterceptor } from '@nestjs/platform-express';
+import {
+  FileFieldsInterceptor,
+  FileInterceptor,
+} from '@nestjs/platform-express';
+import { MAX_COMPANY_DOCUMENTS } from 'src/common/company-registration';
 import {
   ApiBearerAuth,
   ApiBody,
@@ -27,7 +32,10 @@ import { diskStorage } from 'multer';
 import { extname } from 'path';
 import { CreateTransportCompanyDTO } from 'src/dto/create-transport-company.dto';
 
-import { TransportCompanyService } from './transport-company.service';
+import {
+  type CompanyStatusResult,
+  TransportCompanyService,
+} from './transport-company.service';
 import { AccessTokenJWTGuard } from 'src/auth/guard/access-token-jwt.guard';
 import { AccessGuard } from 'src/auth/guard/access.guard';
 import { RequireAccess } from 'src/decorators/access.decorator';
@@ -87,8 +95,13 @@ export class TransportCompanyController {
     return { data: result };
   }
 
+  // A company admin (TRANSPORT_COMPANY realm) changes only their own company,
+  // e.g. to add its bank details; the service checks the company (decisions 2026-12-24).
   @Patch('update/:id')
-  @RequireAccess([REALM.SYSTEM], [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN])
+  @RequireAccess(
+    [REALM.SYSTEM, REALM.TRANSPORT_COMPANY],
+    [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
+  )
   @ApiOperation({ summary: 'Update company status' })
   @ApiBody({
     type: UpdateTransportCompanyStatusDTO,
@@ -164,9 +177,30 @@ export class TransportCompanyController {
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentUser() actor: UserActor,
     @Body() statusDto: UpdateTransportCompanyStatusDTO,
-  ): Promise<{ success: boolean; message: string }> {
-    const { status, rejectionReason } = statusDto;
-    return await this.service.updateStatus(id, status, actor, rejectionReason);
+  ): Promise<CompanyStatusResult> {
+    const { status, reason, rejectionReason, notifyAdmin } = statusDto;
+    if (reason && rejectionReason && reason !== rejectionReason) {
+      throw new BadRequestException(
+        'Send the reason as reason or rejectionReason, not two different ones.',
+      );
+    }
+    return await this.service.updateStatus(id, status, actor, {
+      reason: reason ?? rejectionReason,
+      notifyAdmin: notifyAdmin ?? false,
+    });
+  }
+
+  // The Manage Company page's status history: creation and every status change.
+  @Get(':id/status-history')
+  @RequireAccess([REALM.SYSTEM], [ROLE.SUPER_ADMIN])
+  @ApiOperation({
+    summary:
+      "A company's status history, newest first: its creation and each status change, with the reason and who made it",
+  })
+  @ApiParam({ name: 'id', description: 'Company ID', type: String })
+  @ApiResponse({ status: 404, description: 'Company not found.' })
+  async statusHistory(@Param('id', ParseUUIDPipe) id: string) {
+    return { data: await this.service.statusHistory(id) };
   }
 
   // F43 (AD02): the company's commission is a platform decision.
@@ -198,37 +232,58 @@ export class TransportCompanyController {
   @ApiResponse({ status: 201, description: 'Company created successfully' })
   @ApiResponse({ status: 400, description: 'Bad request' })
   @UseInterceptors(
-    FileInterceptor('logo', {
-      storage: diskStorage({
-        destination: './uploads/logos',
-        filename: (req, file, callback) => {
-          const uniqueSuffix =
-            Date.now() + '-' + Math.round(Math.random() * 1e9);
-          const ext = extname(file.originalname);
-          callback(null, `${uniqueSuffix}${ext}`);
+    // The logo (an image) and up to 10 verification documents (images or PDF).
+    FileFieldsInterceptor(
+      [
+        { name: 'logo', maxCount: 1 },
+        { name: 'documents', maxCount: MAX_COMPANY_DOCUMENTS },
+      ],
+      {
+        storage: diskStorage({
+          destination: './uploads/logos',
+          filename: (req, file, callback) => {
+            const uniqueSuffix =
+              Date.now() + '-' + Math.round(Math.random() * 1e9);
+            const ext = extname(file.originalname);
+            callback(null, `${uniqueSuffix}${ext}`);
+          },
+        }),
+        fileFilter: (req, file, callback) => {
+          const allowed =
+            file.fieldname === 'documents'
+              ? /\.(jpg|jpeg|png|gif|webp|pdf)$/i
+              : /\.(jpg|jpeg|png|gif|webp)$/i;
+          if (!allowed.test(file.originalname)) {
+            return callback(
+              new BadRequestException(
+                file.fieldname === 'documents'
+                  ? 'Documents must be images or PDF files.'
+                  : 'Only image files are allowed!',
+              ),
+              false,
+            );
+          }
+          callback(null, true);
         },
-      }),
-      fileFilter: (req, file, callback) => {
-        if (!file.originalname.match(/\.(jpg|jpeg|png|gif|webp)$/)) {
-          return callback(
-            new BadRequestException('Only image files are allowed!'),
-            false,
-          );
-        }
-        callback(null, true);
+        limits: {
+          fileSize: 5 * 1024 * 1024,
+        },
       },
-      limits: {
-        fileSize: 5 * 1024 * 1024,
-      },
-    }),
+    ),
   )
   async create(
     @CurrentUser() actor: UserActor,
-    @UploadedFile() file: Express.Multer.File | undefined,
+    @UploadedFiles()
+    files: { logo?: Express.Multer.File[]; documents?: Express.Multer.File[] },
     @Body() body: CreateTransportCompanyDTO,
   ) {
     // The JWT user has `userId`; `sub` did not exist, so nothing was recorded.
-    const result = await this.service.create(actor, body, file);
+    const result = await this.service.create(
+      actor,
+      body,
+      files?.logo?.[0],
+      files?.documents ?? [],
+    );
 
     return result;
   }

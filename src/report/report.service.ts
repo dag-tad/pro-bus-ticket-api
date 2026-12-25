@@ -1,4 +1,8 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { isUUID } from 'class-validator';
 import { Prisma } from 'src/generated/prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
@@ -14,6 +18,7 @@ import { phoneSpellings } from 'src/common/ethiopian-phone';
 import { maskTicketNumber } from 'src/booking/boarding.service';
 import {
   CompanyBookingsQueryDto,
+  CompanyMetricsQueryDto,
   ReportPeriod,
   ReportSummaryQueryDto,
   RevenueReportQueryDto,
@@ -100,6 +105,13 @@ function companySql(companyId: string | null): Prisma.Sql {
 
 const money = (value: string | number | Prisma.Decimal | null | undefined) =>
   new Prisma.Decimal(value ?? 0);
+
+type CompanyFigures = {
+  bookings: number;
+  tickets: number;
+  netFare: Prisma.Decimal;
+  commission: Prisma.Decimal;
+};
 
 /** Range checks shared by the reports: real days, in order, not too long. */
 function resolveRange(
@@ -488,6 +500,277 @@ export class ReportService {
       bookingsByStatus: Object.fromEntries(
         statuses.map((s) => [s.status, s.count]),
       ),
+    };
+  }
+
+  // ------------------------------------------------------------ companies
+
+  /**
+   * AD04: every company with its fleet and its figures for the range, by the
+   * revenue rules above (tickets and fare by the day paid, refunds by the day
+   * refunded). `buses` counts the buses not retired. Companies with no
+   * bookings are listed with zeros. Ordered by name.
+   */
+  async companies(query: CompanyMetricsQueryDto) {
+    const range = resolveRange(query, LONG_RANGE_MAX);
+
+    type CompanyRow = {
+      id: string;
+      name: string;
+      tradeName: string | null;
+      licenseNumber: string;
+      logoUrl: string | null;
+      region: string;
+      city: string;
+      status: string;
+      createdAt: Date;
+      buses: number;
+    };
+    type SeatRow = {
+      company_id: string;
+      bookings: number;
+      tickets: number;
+      fare: string;
+    };
+    type CommissionRow = { company_id: string; commission: string };
+    type RefundRow = { company_id: string; fare_refunded: string };
+
+    const [companies, seats, commissions, refunds] = await Promise.all([
+      this.prisma.$queryRaw<CompanyRow[]>`
+        SELECT c.id::text AS id, c.name, c."tradeName", c."licenseNumber", c."logoUrl",
+               c.region, c.city, c.status::text AS status, c."createdAt",
+               (SELECT count(*)::int FROM buses bu
+                 WHERE bu."companyId" = c.id AND bu.status <> 'retired') AS buses
+        FROM transport_companies c
+        ORDER BY c.name`,
+      this.prisma.$queryRaw<SeatRow[]>`
+        SELECT t."companyId"::text AS company_id,
+               count(DISTINCT b.id)::int AS bookings,
+               count(bp.id)::int AS tickets,
+               coalesce(sum(bp."totalAmount" - bp."platformFee"), 0)::text AS fare
+        FROM bookings b
+        JOIN trips t ON t.id = b."tripId"
+        JOIN booking_passengers bp ON bp."bookingId" = b.id
+        WHERE b."paymentTime" BETWEEN ${range.start} AND ${range.end}
+        GROUP BY 1`,
+      this.prisma.$queryRaw<CommissionRow[]>`
+        SELECT t."companyId"::text AS company_id,
+               coalesce(sum(b."commissionAmount"), 0)::text AS commission
+        FROM bookings b
+        JOIN trips t ON t.id = b."tripId"
+        WHERE b."paymentTime" BETWEEN ${range.start} AND ${range.end}
+        GROUP BY 1`,
+      this.prisma.$queryRaw<RefundRow[]>`
+        SELECT t."companyId"::text AS company_id,
+               coalesce(sum(r."refundAmount" - r."platformFeeRefunded"), 0)::text AS fare_refunded
+        FROM refunds r
+        JOIN bookings b ON b.id = r."bookingId"
+        JOIN trips t ON t.id = b."tripId"
+        WHERE r."createdAt" BETWEEN ${range.start} AND ${range.end}
+          AND r.status NOT IN ('rejected', 'failed')
+        GROUP BY 1`,
+    ]);
+
+    const seatsOf = new Map(seats.map((r) => [r.company_id, r]));
+    const commissionOf = new Map(
+      commissions.map((r) => [r.company_id, money(r.commission)]),
+    );
+    const refundedOf = new Map(
+      refunds.map((r) => [r.company_id, money(r.fare_refunded)]),
+    );
+
+    const totals = {
+      buses: 0,
+      bookings: 0,
+      tickets: 0,
+      netFare: ZERO,
+      commission: ZERO,
+    };
+    const data = companies.map((c) => {
+      const s = seatsOf.get(c.id);
+      const netFare = money(s?.fare).minus(refundedOf.get(c.id) ?? ZERO);
+      const commission = commissionOf.get(c.id) ?? ZERO;
+      totals.buses += c.buses;
+      totals.bookings += s?.bookings ?? 0;
+      totals.tickets += s?.tickets ?? 0;
+      totals.netFare = totals.netFare.plus(netFare);
+      totals.commission = totals.commission.plus(commission);
+      return {
+        ...c,
+        bookings: s?.bookings ?? 0,
+        tickets: s?.tickets ?? 0,
+        netFare: formatDecimal(netFare),
+        commission: formatDecimal(commission),
+      };
+    });
+
+    return {
+      from: range.from,
+      to: range.to,
+      totals: {
+        companies: data.length,
+        buses: totals.buses,
+        bookings: totals.bookings,
+        tickets: totals.tickets,
+        netFare: formatDecimal(totals.netFare),
+        commission: formatDecimal(totals.commission),
+      },
+      data,
+    };
+  }
+
+  /**
+   * AD04, the company detail page: one company's figures for the range and
+   * for the same number of days just before it (by the revenue rules above),
+   * the platform's net fare for its share, its buses by status, and its fleet
+   * by bus model. A model's corridor is the route its buses ran most trips on
+   * (departing in the range, not cancelled); null when none.
+   */
+  async companyDetail(companyId: string, query: CompanyMetricsQueryDto) {
+    const range = resolveRange(query, LONG_RANGE_MAX);
+    const days = daysBetween(range.from, range.to);
+    const previous = resolveRange(
+      { from: addDays(range.from, -days), to: addDays(range.from, -1) },
+      null,
+    );
+    const exists = await this.prisma.transportCompany.findUnique({
+      where: { id: companyId },
+      select: { id: true },
+    });
+    if (!exists) throw new NotFoundException('Transport company not found.');
+
+    type BusRow = { status: string; count: number };
+    type FleetRow = {
+      model_id: string;
+      model: string;
+      manufacturer: string;
+      seats: number;
+      units: number;
+    };
+    type CorridorRow = {
+      model_id: string;
+      origin: string;
+      destination: string;
+      trips: number;
+    };
+
+    const [current, before, platform, buses, fleet, corridors] =
+      await Promise.all([
+        this.companyFigures(companyId, range.start, range.end),
+        this.companyFigures(companyId, previous.start, previous.end),
+        this.companyFigures(null, range.start, range.end),
+        this.prisma.$queryRaw<BusRow[]>`
+          SELECT status::text AS status, count(*)::int AS count
+          FROM buses WHERE "companyId" = ${companyId}::uuid
+          GROUP BY 1`,
+        this.prisma.$queryRaw<FleetRow[]>`
+          SELECT m.id::text AS model_id, m.model, m.manufacturer,
+                 m."totalSeats" AS seats, count(bu.id)::int AS units
+          FROM buses bu
+          JOIN bus_models m ON m.id = bu."busModelId"
+          WHERE bu."companyId" = ${companyId}::uuid AND bu.status <> 'retired'
+          GROUP BY m.id, m.model, m.manufacturer, m."totalSeats"
+          ORDER BY units DESC, m.manufacturer, m.model`,
+        this.prisma.$queryRaw<CorridorRow[]>`
+          SELECT DISTINCT ON (bu."busModelId")
+                 bu."busModelId"::text AS model_id,
+                 oc."cityName" AS origin, dc."cityName" AS destination,
+                 count(*)::int AS trips
+          FROM trips t
+          JOIN buses bu ON bu.id = t."busId"
+          JOIN cities oc ON oc.id = t."originCityId"
+          JOIN cities dc ON dc.id = t."destinationCityId"
+          WHERE t."companyId" = ${companyId}::uuid
+            AND t.status <> 'cancelled'
+            AND t."departureTime" BETWEEN ${range.start} AND ${range.end}
+          GROUP BY bu."busModelId", oc."cityName", dc."cityName"
+          ORDER BY bu."busModelId", count(*) DESC, oc."cityName", dc."cityName"`,
+      ]);
+
+    const byStatus = { active: 0, maintenance: 0, inactive: 0, retired: 0 };
+    for (const row of buses) {
+      if (row.status in byStatus) {
+        byStatus[row.status as keyof typeof byStatus] = row.count;
+      }
+    }
+    const corridorOf = new Map(corridors.map((c) => [c.model_id, c]));
+    const present = (f: CompanyFigures) => ({
+      bookings: f.bookings,
+      tickets: f.tickets,
+      netFare: formatDecimal(f.netFare),
+      commission: formatDecimal(f.commission),
+    });
+
+    return {
+      companyId,
+      from: range.from,
+      to: range.to,
+      current: present(current),
+      previous: { from: previous.from, to: previous.to, ...present(before) },
+      platformNetFare: formatDecimal(platform.netFare),
+      buses: {
+        // retired buses are not counted, as on the companies list
+        total: byStatus.active + byStatus.maintenance + byStatus.inactive,
+        active: byStatus.active,
+        maintenance: byStatus.maintenance,
+        inactive: byStatus.inactive,
+      },
+      fleet: fleet.map((m) => {
+        const corridor = corridorOf.get(m.model_id);
+        return {
+          modelId: m.model_id,
+          model: m.model,
+          manufacturer: m.manufacturer,
+          seats: m.seats,
+          units: m.units,
+          corridor: corridor
+            ? {
+                origin: corridor.origin,
+                destination: corridor.destination,
+                trips: corridor.trips,
+              }
+            : null,
+        };
+      }),
+    };
+  }
+
+  /** Bookings, tickets, net fare and commission of a company (or all) paid in a window. */
+  private async companyFigures(
+    companyId: string | null,
+    start: Date,
+    end: Date,
+  ): Promise<CompanyFigures> {
+    const company = companySql(companyId);
+    const [[seats], [commission], [refunds]] = await Promise.all([
+      this.prisma.$queryRaw<
+        { bookings: number; tickets: number; fare: string }[]
+      >`
+        SELECT count(DISTINCT b.id)::int AS bookings,
+               count(bp.id)::int AS tickets,
+               coalesce(sum(bp."totalAmount" - bp."platformFee"), 0)::text AS fare
+        FROM bookings b
+        JOIN trips t ON t.id = b."tripId"
+        JOIN booking_passengers bp ON bp."bookingId" = b.id
+        WHERE b."paymentTime" BETWEEN ${start} AND ${end} ${company}`,
+      this.prisma.$queryRaw<{ commission: string }[]>`
+        SELECT coalesce(sum(b."commissionAmount"), 0)::text AS commission
+        FROM bookings b
+        JOIN trips t ON t.id = b."tripId"
+        WHERE b."paymentTime" BETWEEN ${start} AND ${end} ${company}`,
+      this.prisma.$queryRaw<{ fare_refunded: string }[]>`
+        SELECT coalesce(sum(r."refundAmount" - r."platformFeeRefunded"), 0)::text AS fare_refunded
+        FROM refunds r
+        JOIN bookings b ON b.id = r."bookingId"
+        JOIN trips t ON t.id = b."tripId"
+        WHERE r."createdAt" BETWEEN ${start} AND ${end}
+          AND r.status NOT IN ('rejected', 'failed') ${company}`,
+    ]);
+    return {
+      bookings: seats?.bookings ?? 0,
+      tickets: seats?.tickets ?? 0,
+      netFare: money(seats?.fare).minus(money(refunds?.fare_refunded)),
+      commission: money(commission?.commission),
     };
   }
 

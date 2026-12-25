@@ -1,10 +1,12 @@
 import { Logger } from '@nestjs/common';
 import { Prisma } from 'src/generated/prisma/client';
 import {
+  NotificationChannel,
   NotificationKind,
   NotificationStatus,
 } from 'src/generated/prisma/enums';
 import { normalizeEthiopianPhone } from 'src/common/ethiopian-phone';
+import { emailConfigured, sendEmail } from 'src/util/send-email';
 import { sendSMS } from 'src/util/send-message';
 
 /**
@@ -43,7 +45,8 @@ export type QueuedKind =
   | typeof NotificationKind.cancellation
   | typeof NotificationKind.schedule_change
   | typeof NotificationKind.broadcast
-  | typeof NotificationKind.rating;
+  | typeof NotificationKind.rating
+  | typeof NotificationKind.company_status;
 
 export interface QueuedSms {
   kind: QueuedKind;
@@ -169,7 +172,7 @@ export async function deliverDue(
     UPDATE notifications SET "nextAttemptAt" = ${lease}
     WHERE id IN (
       SELECT id FROM notifications
-      WHERE status = 'pending' AND "nextAttemptAt" <= ${now}
+      WHERE status = 'pending' AND channel = 'sms' AND "nextAttemptAt" <= ${now}
       ORDER BY "nextAttemptAt", id
       LIMIT ${limit}
       FOR UPDATE SKIP LOCKED)
@@ -206,6 +209,47 @@ export async function sendAndLog(
   } catch (error) {
     logger.error(
       `Could not record a ${kind} SMS: ${(error as Error)?.message}`,
+    );
+  }
+  return sent;
+}
+
+/**
+ * An email: sent now, recorded with its text, address and the recipient's
+ * phone (who it was for), never retried. Returns whether the SMTP server
+ * accepted it; without SMTP settings it is recorded as failed.
+ */
+export async function sendEmailAndLog(
+  db: Db,
+  kind: QueuedKind,
+  to: { email: string; phone: string },
+  subject: string,
+  text: string,
+): Promise<boolean> {
+  const sent = await sendEmail(to.email, subject, text);
+  const now = new Date();
+  try {
+    await db.notification.create({
+      data: {
+        kind,
+        channel: NotificationChannel.email,
+        email: to.email,
+        phone: normalizeEthiopianPhone(to.phone),
+        message: text,
+        status: sent ? NotificationStatus.sent : NotificationStatus.failed,
+        attempts: 1,
+        sentAt: sent ? now : null,
+        nextAttemptAt: null,
+        lastError: sent
+          ? null
+          : emailConfigured()
+            ? 'The mail server did not accept the message.'
+            : 'Email is not configured (SMTP settings are missing).',
+      },
+    });
+  } catch (error) {
+    logger.error(
+      `Could not record a ${kind} email: ${(error as Error)?.message}`,
     );
   }
   return sent;

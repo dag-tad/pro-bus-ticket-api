@@ -2,6 +2,8 @@ import {
   Controller,
   ForbiddenException,
   Get,
+  Param,
+  ParseUUIDPipe,
   Query,
   UseGuards,
 } from '@nestjs/common';
@@ -14,6 +16,7 @@ import { REALM } from 'src/enums/realm.enum';
 import { ROLE } from 'src/enums/role.enum';
 import {
   CompanyBookingsQueryDto,
+  CompanyMetricsQueryDto,
   ReportSummaryQueryDto,
   RevenueReportQueryDto,
   TransactionsQueryDto,
@@ -91,6 +94,29 @@ export class ReportController {
   })
   async platformSummary(@Query() query: ReportSummaryQueryDto) {
     return await this.reports.summary(query.companyId ?? null, query, true);
+  }
+
+  @Get('platform/companies')
+  @RequireAccess([REALM.SYSTEM], [ROLE.SUPER_ADMIN])
+  @ApiOperation({
+    summary:
+      'Every company with its buses, bookings, net fare and commission for the range (AD04)',
+  })
+  async platformCompanies(@Query() query: CompanyMetricsQueryDto) {
+    return await this.reports.companies(query);
+  }
+
+  @Get('platform/companies/:id')
+  @RequireAccess([REALM.SYSTEM], [ROLE.SUPER_ADMIN])
+  @ApiOperation({
+    summary:
+      "One company's figures for the range and the one before it, its buses and its fleet by model (AD04)",
+  })
+  async platformCompany(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Query() query: CompanyMetricsQueryDto,
+  ) {
+    return await this.reports.companyDetail(id, query);
   }
 
   @Get('platform/transactions')

@@ -1,141 +1,239 @@
-import { IsEmail, IsNotEmpty, IsOptional, IsString, ValidateNested } from 'class-validator';
-import { AddressDTO } from './shared.dto';
-import { Type } from 'class-transformer';
+import {
+  ArrayMaxSize,
+  IsEnum,
+  IsIn,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+  Matches,
+  MaxLength,
+} from 'class-validator';
+import { Transform } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { CompanyStatus } from 'src/enums/transport-company.enum';
+import {
+  BANK_ACCOUNT_NUMBER,
+  COMPANY_DOCUMENT_TYPES,
+  ETHIOPIAN_BANKS,
+  MAX_COMPANY_DOCUMENTS,
+} from 'src/common/company-registration';
 
-export class CreateTransportCompanyDTO {
-  @ApiProperty({
-    description: 'Company\'s business license number',
-    example: '1234567890',
-    required: true
+/** Multipart fields arrive as strings: trimmed, and an empty one counts as not sent. */
+export const optionalText = ({ value }: { value: unknown }) => {
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  return trimmed === '' ? undefined : trimmed;
+};
+
+/** A repeated multipart field is an array; sent once it is a plain string. */
+const asList = ({ value }: { value: unknown }) =>
+  value === undefined || value === null || value === ''
+    ? undefined
+    : (Array.isArray(value) ? (value as unknown[]) : [value]).map((v) =>
+        typeof v === 'string' ? v.trim() : v,
+      );
+
+/** Bank details (decisions 2026-12-24): optional, all three or none. */
+export class CompanyBankFields {
+  @ApiPropertyOptional({
+    description: 'Bank the company is paid into',
+    enum: ETHIOPIAN_BANKS,
   })
+  @Transform(optionalText)
+  @IsOptional()
+  @IsIn(ETHIOPIAN_BANKS)
+  bankName?: string;
+
+  @ApiPropertyOptional({
+    description: 'Account number, digits only',
+    example: '1000123456789',
+  })
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string'
+      ? optionalText({ value: value.replace(/[\s-]/g, '') })
+      : value,
+  )
+  @IsOptional()
+  @Matches(BANK_ACCOUNT_NUMBER, {
+    message: 'bankAccountNumber must be 8 to 20 digits',
+  })
+  bankAccountNumber?: string;
+
+  @ApiPropertyOptional({
+    description: 'Name on the account',
+    example: 'Selam Bus Line S.C.',
+  })
+  @Transform(optionalText)
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  bankAccountHolder?: string;
+}
+
+export class CreateTransportCompanyDTO extends CompanyBankFields {
+  @ApiProperty({
+    description: "Company's business license (FTA) number",
+    example: 'FTA-41002',
+  })
+  @Transform(optionalText)
   @IsString()
   @IsNotEmpty()
   licenseNumber: string;
 
-  @ApiProperty({
-    description: 'Company\'s name',
-    example: 'Selam Bus S.C.',
-    required: true
-  })
+  @ApiProperty({ description: "Company's name", example: 'Selam Bus S.C.' })
+  @Transform(optionalText)
   @IsString()
   @IsNotEmpty()
   name: string;
 
-  @ApiProperty({
-    description: 'Company\'s trade name',
-    example: 'Selam Bus',
-    required: true
-  })
+  @ApiProperty({ description: "Company's trade name", example: 'Selam Bus' })
+  @Transform(optionalText)
   @IsString()
   @IsNotEmpty()
   tradeName: string;
 
-  @ApiProperty({
-    description: 'Description text to be displayed on the company\'s detail page',
-    example: 'Selam Bus Line Share Company (Selam Bus Line S.C.) is one of the largest long distance bus companies in Ethiopia. It was founded in 1996 by the Tigray Development Association to address the nationwide need for public transportation.',
-    required: false
+  @ApiPropertyOptional({
+    description:
+      "Description text to be displayed on the company's detail page",
+    example:
+      'Selam Bus Line Share Company is one of the largest long distance bus companies in Ethiopia.',
   })
+  @Transform(optionalText)
+  @IsOptional()
   @IsString()
-  @IsNotEmpty()
-  description: string;
+  description?: string;
 
-  @ApiProperty({
-    description: 'Company\'s website it has',
+  @ApiPropertyOptional({
+    description: "Company's website",
     example: 'https://selambus.com',
-    required: false
   })
+  @Transform(optionalText)
+  @IsOptional()
   @IsString()
-  @IsNotEmpty()
-  website: string;
+  website?: string;
 
   @ApiProperty({
-    description: 'Company\'s email',
+    description: "Company's official email",
     example: 'email@selambus.com',
-    required: false
   })
+  @Transform(optionalText)
   @IsString()
   @IsNotEmpty()
   email: string;
 
   @ApiProperty({
-    description: 'Company\'s phone number',
-    example: '09xxxxxxxx or 07xxxxxxxx',
-    required: false
+    description: "Company's phone number",
+    example: '+251115548800',
   })
+  @Transform(optionalText)
   @IsString()
   @IsNotEmpty()
   phoneNumber: string;
 
-  @ApiProperty({
-    description: 'Company\'s alternative phone number if it has any',
-    example: '09xxxxxxxx or 07xxxxxxxx',
-    required: true
+  @ApiPropertyOptional({
+    description: "Company's alternative phone number",
+    example: '+251911204500',
   })
+  @Transform(optionalText)
+  @IsOptional()
   @IsString()
-  @IsNotEmpty()
-  alternativePhone: string;
+  alternativePhone?: string;
 
-  @ApiProperty({
-    description: 'Company\'s region',
-    example: 'Addis Ababa',
-    required: true
-  })
+  @ApiProperty({ description: "Company's region", example: 'Addis Ababa' })
+  @Transform(optionalText)
   @IsNotEmpty()
   @IsString()
   region: string;
 
-  @ApiProperty({
-    description: 'Company\'s city',
-    example: 'Addis Ababa',
-    required: true
-  })
+  @ApiProperty({ description: "Company's city", example: 'Addis Ababa' })
+  @Transform(optionalText)
   @IsNotEmpty()
   @IsString()
   city: string;
 
-  @ApiProperty({
-    description: 'Subcity',
-    example: 'Arada',
-  })
-  @IsNotEmpty()
+  @ApiPropertyOptional({ description: 'Subcity', example: 'Arada' })
+  @Transform(optionalText)
+  @IsOptional()
   @IsString()
-  subcity: string;
+  subcity?: string;
 
-  @ApiProperty({
-    description: 'Woreda',
-    example: '01',
-    required: false
-  })
+  @ApiPropertyOptional({ description: 'Woreda', example: '01' })
+  @Transform(optionalText)
+  @IsOptional()
   @IsString()
-  @IsNotEmpty()
-  woreda: string;
+  woreda?: string;
 
   @ApiPropertyOptional({
-  type: 'string',
-  format: 'binary',
-  description: 'Company logo (optional)',
-})
+    description:
+      'Status to register the company with (default PENDING); ACTIVE records the super admin as its approver',
+    enum: CompanyStatus,
+  })
+  @Transform(optionalText)
+  @IsOptional()
+  @IsEnum(CompanyStatus)
+  status?: CompanyStatus;
+
+  @ApiPropertyOptional({
+    type: 'string',
+    format: 'binary',
+    description: 'Company logo (optional)',
+  })
   @IsOptional()
   logo?: string;
 
+  @ApiPropertyOptional({
+    type: 'array',
+    items: { type: 'string', format: 'binary' },
+    description:
+      'Verification documents (images or PDF), in the order of documentTypes',
+  })
+  @IsOptional()
+  documents?: string[];
+
+  @ApiPropertyOptional({
+    type: [String],
+    enum: COMPANY_DOCUMENT_TYPES,
+    description: 'The type of each uploaded document, in order',
+  })
+  @Transform(asList)
+  @IsOptional()
+  @ArrayMaxSize(MAX_COMPANY_DOCUMENTS)
+  @IsIn(COMPANY_DOCUMENT_TYPES, { each: true })
+  documentTypes?: string[];
+
+  @ApiPropertyOptional({
+    type: [String],
+    description:
+      'A description of each uploaded document, in order ("" for none)',
+  })
+  @Transform(asList)
+  @IsOptional()
+  @ArrayMaxSize(MAX_COMPANY_DOCUMENTS)
+  @IsString({ each: true })
+  @MaxLength(500, { each: true })
+  documentDescriptions?: string[];
+
   // company's admin information
-  @ApiProperty({ type: 'string', description: "Admin first name", example: "Abebe", required: true})
+  @ApiProperty({ description: 'Admin first name', example: 'Abebe' })
+  @Transform(optionalText)
   @IsString()
   @IsNotEmpty()
-  firstName: string
+  firstName: string;
 
-  @ApiProperty({ type: 'string', description: "Admin last name", example: "Kebede", required: true})
+  @ApiProperty({ description: 'Admin last name', example: 'Kebede' })
+  @Transform(optionalText)
   @IsString()
   @IsNotEmpty()
-  lastName: string
+  lastName: string;
 
-  @ApiProperty({ type: 'string', description: "Admin phone number", example: "0911223344", required: true})
+  @ApiProperty({ description: 'Admin phone number', example: '+251911223344' })
+  @Transform(optionalText)
   @IsString()
   @IsNotEmpty()
-  phone: string
+  phone: string;
 
-  @ApiProperty({ type: 'string', description: "Admin email", example: "admin@company.com", required: true})
+  @ApiProperty({ description: 'Admin email', example: 'admin@company.com' })
+  @Transform(optionalText)
   @IsString()
-  adminEmail: string
+  adminEmail: string;
 }

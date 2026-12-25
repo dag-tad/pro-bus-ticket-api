@@ -2,8 +2,10 @@ import { IsEmail, IsNotEmpty, IsOptional, IsString, ValidateNested } from 'class
 import { AddressDTO } from './shared.dto';
 import { Type } from 'class-transformer';
 import { ApiProperty } from '@nestjs/swagger';
+import { CompanyBankFields } from './create-transport-company.dto';
 
-export class UpdateTransportCompanyDTO {
+/** Bank details may be set by the super admin or the company's own admin (all three or none). */
+export class UpdateTransportCompanyDTO extends CompanyBankFields {
   @ApiProperty({
     description: 'Company\'s business license number',
     example: '1234567890',
