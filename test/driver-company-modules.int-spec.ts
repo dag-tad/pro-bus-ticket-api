@@ -32,6 +32,7 @@ import { CompanyStatus } from 'src/enums/transport-company.enum';
 import { Prisma } from 'src/generated/prisma/client';
 import { prismaErrorToHttp } from 'src/common/prisma-exception.filter';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { toTransportCompanyResponse } from 'src/prisma/selects';
 import { Reflector } from '@nestjs/core';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
@@ -40,6 +41,7 @@ import { TransportCompanyController } from 'src/transport-company/transport-comp
 import { UpdateTransportCompanyStatusDTO } from 'src/dto/update-transport-company-status.dto';
 import { UpdateCompanyCommissionDTO } from 'src/dto/update-company-commission.dto';
 import { CommissionType } from 'src/enums/commission-type.enum';
+import { deliverDue } from 'src/notification/outbox';
 import {
   resetSchemaFromMigrations,
   testDatabaseUrl,
@@ -53,6 +55,17 @@ const mockedSendSMS = jest.fn((...args: unknown[]) => {
 });
 jest.mock('src/util/send-message', () => ({
   sendSMS: (...args: unknown[]) => mockedSendSMS(...args),
+}));
+
+// No real email is ever sent: sendEmail resolves to whether it was accepted.
+const mockedSendEmail = jest.fn((...args: unknown[]) => {
+  void args;
+  return Promise.resolve(true);
+});
+const mockedEmailConfigured = jest.fn(() => true);
+jest.mock('src/util/send-email', () => ({
+  sendEmail: (...args: unknown[]) => mockedSendEmail(...args),
+  emailConfigured: () => mockedEmailConfigured(),
 }));
 
 const uploadImage = jest.fn((filePath: string) => {
@@ -359,6 +372,7 @@ afterAll(async () => {
 
 beforeEach(() => {
   mockedSendSMS.mockClear();
+  mockedSendEmail.mockClear();
   uploadImage.mockClear();
 });
 
@@ -929,7 +943,7 @@ describe('F14: only a super admin creates companies and changes their status', (
 
   it('the routes require the SYSTEM realm and the SUPER_ADMIN role', () => {
     const reflector = new Reflector();
-    for (const name of ['updateStatus', 'create']) {
+    for (const name of ['updateStatus', 'statusHistory', 'create']) {
       const handler = Object.getOwnPropertyDescriptor(
         TransportCompanyController.prototype,
         name,
@@ -948,7 +962,7 @@ describe('F14: only a super admin creates companies and changes their status', (
         ids.company2,
         CompanyStatus.REJECTED,
         ids.admin,
-        '  Licence could not be verified.  ',
+        { reason: '  Licence could not be verified.  ' },
       ),
     ).toMatchObject({ success: true });
     expect(await companyRow(ids.company2)).toMatchObject({
@@ -973,47 +987,57 @@ describe('F14: only a super admin creates companies and changes their status', (
       before - 1000,
     );
 
-    // Suspending keeps the approval record.
+    // Suspending keeps the approval record; its reason is not a rejection reason.
     await s.companies.updateStatus(
       ids.company2,
       CompanyStatus.SUSPENDED,
       ids.admin,
+      { reason: 'Unpaid fees.' },
     );
     expect(await companyRow(ids.company2)).toMatchObject({
       status: 'SUSPENDED',
       approvedById: ids.admin,
       approvedAt: approved.approvedAt,
-    });
-
-    // Rejecting without a reason is allowed.
-    await s.companies.updateStatus(
-      ids.company2,
-      CompanyStatus.REJECTED,
-      ids.admin,
-    );
-    expect(await companyRow(ids.company2)).toMatchObject({
-      status: 'REJECTED',
       rejectionReason: null,
     });
   });
 
-  it('a rejection reason with another status is 400 and changes nothing', async () => {
+  it('SUSPENDED and REJECTED need a reason (decisions 2026-12-25): 400, nothing changed', async () => {
     const before = await companyRow(ids.company2);
-    expect(
-      await errorOf(() =>
-        s.companies.updateStatus(
-          ids.company2,
-          CompanyStatus.ACTIVE,
-          ids.admin,
-          'not a rejection',
-        ),
-      ),
-    ).toMatchObject({
-      error: 'BadRequestException',
-      status: 400,
-      message: 'A rejection reason is only accepted with the REJECTED status.',
-    });
+    for (const status of [CompanyStatus.SUSPENDED, CompanyStatus.REJECTED]) {
+      for (const reason of [undefined, '', '   ']) {
+        expect(
+          await errorOf(() =>
+            s.companies.updateStatus(ids.company2, status, ids.admin, {
+              reason,
+            }),
+          ),
+        ).toEqual({
+          error: 'BadRequestException',
+          status: 400,
+          message: `A reason is required to set the status to ${status}.`,
+        });
+      }
+    }
     expect(await companyRow(ids.company2)).toEqual(before);
+  });
+
+  it('a reason is accepted with the other statuses too; only REJECTED stores it on the company', async () => {
+    for (const status of [
+      CompanyStatus.INACTIVE,
+      CompanyStatus.PENDING,
+      CompanyStatus.ACTIVE,
+    ]) {
+      expect(
+        await s.companies.updateStatus(ids.company2, status, ids.admin, {
+          reason: `Note for ${status}`,
+        }),
+      ).toMatchObject({ success: true });
+      expect(await companyRow(ids.company2)).toMatchObject({
+        status,
+        rejectionReason: null,
+      });
+    }
   });
 
   it('the status must be a known company status', async () => {
@@ -1028,6 +1052,23 @@ describe('F14: only a super admin creates companies and changes their status', (
     expect(
       await errorsOf({ status: 'REJECTED', rejectionReason: 'Fake licence' }),
     ).toEqual([]);
+    expect(
+      await errorsOf({
+        status: 'SUSPENDED',
+        reason: '  ',
+        notifyAdmin: 'yes',
+      }),
+    ).toEqual(['notifyAdmin', 'reason']);
+    expect(
+      await errorsOf({ status: 'SUSPENDED', reason: 'x'.repeat(501) }),
+    ).toEqual(['reason']);
+    const dto = plainToInstance(UpdateTransportCompanyStatusDTO, {
+      status: 'SUSPENDED',
+      reason: '  Unpaid fees.  ',
+      notifyAdmin: true,
+    });
+    expect(await validate(dto)).toEqual([]);
+    expect(dto.reason).toBe('Unpaid fees.');
   });
 
   it('create records the super admin on the company and its first admin', async () => {
@@ -1240,6 +1281,815 @@ describe('F43: the super admin sets a company commission (AD02)', () => {
         ),
       ).toContain('CHK_transport_companies_commission');
     }
+  });
+});
+
+describe('Company registration: status, bank details and documents (decisions 2026-12-24)', () => {
+  const superAdmin = {
+    userId: ids.admin,
+    role: 'SUPER_ADMIN',
+    realm: 'SYSTEM',
+  };
+  const companyAdminOf = (companyId: string) => ({
+    userId: ids.companyAdmin,
+    role: 'COMPANY_ADMIN',
+    realm: 'TRANSPORT_COMPANY',
+    companyId,
+  });
+  const bank = {
+    bankName: 'Awash Bank',
+    bankAccountNumber: '01320123456700',
+    bankAccountHolder: 'Registration Bus S.C.',
+  };
+  const upload = (name: string) => {
+    const file = path.join(os.tmpdir(), `${randomUUID()}-${name}`);
+    fs.writeFileSync(file, 'x');
+    return { path: file, originalname: name } as Express.Multer.File;
+  };
+  const failure = async (fn: () => Promise<unknown>) => {
+    const e = (await errorOf(fn)) as { status?: number; message?: string };
+    return { status: e.status, message: e.message };
+  };
+  const bankOf = (id: string) =>
+    prisma.transportCompany.findUniqueOrThrow({
+      where: { id },
+      select: {
+        bankName: true,
+        bankAccountNumber: true,
+        bankAccountHolder: true,
+      },
+    });
+
+  it('registers an ACTIVE company with bank details and documents', async () => {
+    const logo = upload('logo.png');
+    const license = upload('license.pdf');
+    const tin = upload('tin.jpg');
+    const result = (await s.companies.create(
+      superAdmin,
+      newCompany({
+        licenseNumber: 'LIC-REG-1',
+        name: 'Registration Bus',
+        email: 'info@registration.test',
+        phoneNumber: '0933200001',
+        phone: '0933100001',
+        adminEmail: 'admin@registration.test',
+        description: undefined,
+        website: undefined,
+        alternativePhone: undefined,
+        subcity: undefined,
+        woreda: undefined,
+        status: CompanyStatus.ACTIVE,
+        ...bank,
+        documentTypes: ['Business License', 'TIN Certificate'],
+        documentDescriptions: ['Renewed 2026', ''],
+      }),
+      logo,
+      [license, tin],
+    )) as unknown as { company: Row & { id: string } };
+
+    expect(result.company).toMatchObject({
+      status: 'ACTIVE',
+      bank: {
+        bankName: 'Awash Bank',
+        accountNumber: '01320123456700',
+        accountHolder: 'Registration Bus S.C.',
+      },
+      documents: 2,
+    });
+    // the bank columns are only under `bank`
+    expect(result.company).not.toHaveProperty('bankAccountNumber');
+
+    const stored = await prisma.transportCompany.findUniqueOrThrow({
+      where: { id: result.company.id },
+      select: {
+        status: true,
+        approvedById: true,
+        approvedAt: true,
+        description: true,
+        subcity: true,
+      },
+    });
+    expect(stored).toMatchObject({
+      status: 'ACTIVE',
+      approvedById: ids.admin,
+      description: null,
+      subcity: null,
+    });
+    expect(stored.approvedAt).toBeInstanceOf(Date);
+
+    const documents = await prisma.companyDocument.findMany({
+      where: { companyId: result.company.id },
+      orderBy: { type: 'asc' },
+      select: {
+        type: true,
+        name: true,
+        description: true,
+        fileUrl: true,
+        uploadedById: true,
+      },
+    });
+    expect(documents).toEqual([
+      {
+        type: 'Business License',
+        name: 'license.pdf',
+        description: 'Renewed 2026',
+        fileUrl: 'https://cdn.test/logo.png',
+        uploadedById: ids.admin,
+      },
+      {
+        type: 'TIN Certificate',
+        name: 'tin.jpg',
+        description: null,
+        fileUrl: 'https://cdn.test/logo.png',
+        uploadedById: ids.admin,
+      },
+    ]);
+    expect(uploadImage).toHaveBeenCalledWith(license.path, 'company-documents');
+    for (const f of [logo, license, tin]) {
+      expect(fs.existsSync(f.path)).toBe(false);
+    }
+
+    // the detail (super admin) has the bank details and documents
+    const detail = await s.companies.getCompanyById(result.company.id);
+    expect(detail?.bank?.accountNumber).toBe('01320123456700');
+    // and its company admin, with contact details only (no password)
+    expect(detail?.admins).toEqual([
+      expect.objectContaining({
+        firstName: 'Jemal',
+        lastName: 'Ali',
+        email: 'admin@registration.test',
+        phone: '0933100001',
+        enabled: false, // as created by the registration
+      }),
+    ]);
+    expect(Object.keys(detail!.admins[0]).sort()).toEqual([
+      'email',
+      'enabled',
+      'firstName',
+      'id',
+      'lastLogin',
+      'lastName',
+      'phone',
+    ]);
+    expect(detail?.documents.map((d) => d.type).sort()).toEqual([
+      'Business License',
+      'TIN Certificate',
+    ]);
+    const listed = (await s.companies.findAll(page(), result.company.id)).data;
+    expect(listed[0].bank?.bankName).toBe('Awash Bank');
+  });
+
+  it('a new company is PENDING by default, without bank details or documents', async () => {
+    const result = (await s.companies.create(
+      superAdmin,
+      newCompany({
+        licenseNumber: 'LIC-REG-2',
+        name: 'Plain Registration Bus',
+        email: 'info@plain.test',
+        phoneNumber: '0933200002',
+        phone: '0933100002',
+        adminEmail: 'admin@plain.test',
+      }),
+    )) as unknown as { company: Row & { id: string } };
+    expect(result.company).toMatchObject({
+      status: 'PENDING',
+      bank: null,
+      documents: 0,
+    });
+    expect(
+      (
+        await prisma.transportCompany.findUniqueOrThrow({
+          where: { id: result.company.id },
+          select: { approvedById: true },
+        })
+      ).approvedById,
+    ).toBeNull();
+  });
+
+  it('refuses part of the bank details or documents without types; nothing is kept', async () => {
+    const before = await prisma.transportCompany.count();
+    const doc = upload('permit.pdf');
+    expect(
+      await failure(() =>
+        s.companies.create(
+          superAdmin,
+          newCompany({
+            licenseNumber: 'LIC-REG-3',
+            name: 'Half Bank Bus',
+            phone: '0933100003',
+            bankName: 'Awash Bank',
+          }),
+          undefined,
+          [doc],
+        ),
+      ),
+    ).toEqual({
+      status: 400,
+      message:
+        'Give the bank name, the account number and the account holder name together.',
+    });
+    expect(fs.existsSync(doc.path)).toBe(false);
+
+    const doc2 = upload('permit.pdf');
+    expect(
+      await failure(() =>
+        s.companies.create(
+          superAdmin,
+          newCompany({
+            licenseNumber: 'LIC-REG-3',
+            name: 'Typeless Bus',
+            phone: '0933100003',
+          }),
+          undefined,
+          [doc2],
+        ),
+      ),
+    ).toEqual({
+      status: 400,
+      message: 'Give one document type for each uploaded document.',
+    });
+    expect(fs.existsSync(doc2.path)).toBe(false);
+    expect(await prisma.transportCompany.count()).toBe(before);
+  });
+
+  it('the company admin sets their own bank details, never another company’s', async () => {
+    expect(
+      await failure(() =>
+        s.companies.updateTransportCompany(
+          ids.company1,
+          { bankName: 'Dashen Bank' },
+          undefined,
+          companyAdminOf(ids.company1),
+        ),
+      ),
+    ).toEqual({
+      status: 400,
+      message:
+        'Give the bank name, the account number and the account holder name together.',
+    });
+    expect(
+      await s.companies.updateTransportCompany(
+        ids.company1,
+        { ...bank, bankName: 'Dashen Bank' },
+        undefined,
+        companyAdminOf(ids.company1),
+      ),
+    ).toMatchObject({ success: true });
+    // one field at a time once all three are set
+    await s.companies.updateTransportCompany(
+      ids.company1,
+      { bankAccountNumber: '5555666677' },
+      undefined,
+      companyAdminOf(ids.company1),
+    );
+    expect(await bankOf(ids.company1)).toEqual({
+      bankName: 'Dashen Bank',
+      bankAccountNumber: '5555666677',
+      bankAccountHolder: 'Registration Bus S.C.',
+    });
+
+    const logo = upload('logo.png');
+    expect(
+      await failure(() =>
+        s.companies.updateTransportCompany(
+          ids.company2,
+          { ...bank },
+          logo,
+          companyAdminOf(ids.company1),
+        ),
+      ),
+    ).toEqual({
+      status: 403,
+      message: 'You can only change your own company.',
+    });
+    expect(fs.existsSync(logo.path)).toBe(false);
+    expect((await bankOf(ids.company2)).bankName).toBeNull();
+
+    // the super admin changes any company
+    await s.companies.updateTransportCompany(
+      ids.company2,
+      { ...bank },
+      undefined,
+      superAdmin,
+    );
+    expect((await bankOf(ids.company2)).bankName).toBe('Awash Bank');
+  });
+
+  it('the update route is open to the company admin realm; the service keeps them to their company', () => {
+    const handler = Object.getOwnPropertyDescriptor(
+      TransportCompanyController.prototype,
+      'updateTransportCompany',
+    )?.value as (...args: never[]) => unknown;
+    expect(new Reflector().get(ACCESS_KEY, handler)).toEqual({
+      realms: ['SYSTEM', 'TRANSPORT_COMPANY'],
+      roles: ['SUPER_ADMIN', 'COMPANY_ADMIN'],
+      mode: 'AND',
+    });
+  });
+
+  it('bank details never reach the shared company shape; the database keeps them whole', async () => {
+    const row = await prisma.transportCompany.findUniqueOrThrow({
+      where: { id: ids.company2 },
+    });
+    expect(row.bankAccountNumber).toBe('01320123456700');
+    const shared = toTransportCompanyResponse(row);
+    expect(shared).not.toHaveProperty('bankName');
+    expect(shared).not.toHaveProperty('bankAccountNumber');
+    expect(shared).not.toHaveProperty('bankAccountHolder');
+
+    const e = await errorOf(
+      () =>
+        prisma.$executeRaw`UPDATE transport_companies SET "bankAccountHolder" = NULL WHERE id = ${ids.company2}::uuid`,
+    );
+    expect(JSON.stringify(e)).toContain(
+      'CHK_transport_companies_bank_complete',
+    );
+  });
+
+  it('the form fields: known banks, digit account numbers, empty fields as not sent', async () => {
+    const errorsOf = async (plain: Record<string, unknown>) =>
+      (await validate(plainToInstance(CreateTransportCompanyDTO, plain))).map(
+        (e) => e.property,
+      );
+    const base = { ...newCompany() } as Record<string, unknown>;
+
+    expect(await errorsOf({ ...base, bankName: 'Moon Bank' })).toEqual([
+      'bankName',
+    ]);
+    expect(await errorsOf({ ...base, bankAccountNumber: '12AB' })).toEqual([
+      'bankAccountNumber',
+    ]);
+    expect(await errorsOf({ ...base, status: 'GONE' })).toEqual(['status']);
+    expect(await errorsOf({ ...base, documentTypes: 'Passport' })).toEqual([
+      'documentTypes',
+    ]);
+    expect(
+      await errorsOf({
+        ...base,
+        description: '',
+        website: '  ',
+        subcity: '',
+        woreda: '',
+        alternativePhone: '',
+      }),
+    ).toEqual([]);
+
+    const dto = plainToInstance(CreateTransportCompanyDTO, {
+      ...base,
+      bankAccountNumber: '0132 0123-456700',
+      documentTypes: 'Business License',
+      documentDescriptions: '',
+      website: '',
+    });
+    expect(dto.bankAccountNumber).toBe('01320123456700');
+    expect(dto.documentTypes).toEqual(['Business License']);
+    expect(dto.documentDescriptions).toBeUndefined();
+    expect(dto.website).toBeUndefined();
+  });
+});
+
+describe('Manage company status: reason, admin notifications and history (decisions 2026-12-25)', () => {
+  const companyId = randomUUID();
+  const adminA = randomUUID();
+  const adminB = randomUUID();
+  const sales = randomUUID();
+
+  beforeAll(async () => {
+    await prisma.$executeRaw`
+      INSERT INTO transport_companies (id, "licenseNumber", name, "tradeName", "phoneNumber", region,
+                                       city, status, "commissionValue", "createdAt", "updatedAt")
+      VALUES (${companyId}::uuid, 'LIC-MANAGE', 'Abay Bus S.C.', 'Abay', '0911111111',
+              'Amhara', 'Bahir Dar', 'PENDING'::transport_companies_status_enum, 7.5,
+              ${day(1)}, ${day(1)})`;
+    await seedUser(
+      prisma,
+      adminA,
+      'Abebe',
+      'abebe@abay.test',
+      '0977000001',
+      companyId,
+      false,
+      1,
+      'COMPANY_ADMIN',
+    );
+    // An admin without an email address gets the SMS only.
+    await seedUser(
+      prisma,
+      adminB,
+      'Bethel',
+      '',
+      '0977000002',
+      companyId,
+      true,
+      2,
+      'COMPANY_ADMIN',
+    );
+    await prisma.user.update({ where: { id: adminB }, data: { email: null } });
+    // Other staff are not told.
+    await seedUser(
+      prisma,
+      sales,
+      'Sami',
+      'sami@abay.test',
+      '0977000003',
+      companyId,
+      true,
+      3,
+    );
+  });
+
+  beforeEach(() => {
+    mockedEmailConfigured.mockReturnValue(true);
+    mockedSendEmail.mockImplementation(() => Promise.resolve(true));
+  });
+
+  const notificationsOf = () =>
+    prisma.notification.findMany({
+      where: { kind: 'company_status', phone: { startsWith: '09770' } },
+      orderBy: [{ channel: 'asc' }, { phone: 'asc' }, { createdAt: 'asc' }],
+      select: {
+        channel: true,
+        phone: true,
+        email: true,
+        message: true,
+        status: true,
+        lastError: true,
+      },
+    });
+
+  it('without notifyAdmin nobody is told', async () => {
+    const result = await s.companies.updateStatus(
+      companyId,
+      CompanyStatus.ACTIVE,
+      ids.admin,
+      { reason: 'Documents verified.' },
+    );
+    expect(result).toEqual({
+      success: true,
+      message: "'Company status updated successfully",
+    });
+    expect(mockedSendSMS).not.toHaveBeenCalled();
+    expect(mockedSendEmail).not.toHaveBeenCalled();
+    expect(await notificationsOf()).toEqual([]);
+  });
+
+  it('notifyAdmin sends each company admin an SMS and, with an address, an email; both are recorded', async () => {
+    const result = await s.companies.updateStatus(
+      companyId,
+      CompanyStatus.SUSPENDED,
+      ids.admin,
+      { reason: 'Unpaid platform fees.', notifyAdmin: true },
+    );
+    expect(result).toEqual({
+      success: true,
+      message: "'Company status updated successfully",
+      notifications: {
+        admins: 2,
+        smsSent: 2,
+        emailsAttempted: 1,
+        emailsSent: 1,
+      },
+    });
+    const smsA =
+      'Dear Abebe Tester. The status of Abay Bus S.C. on Pro-Bus is now Suspended. Reason: Unpaid platform fees.';
+    const smsB =
+      'Dear Bethel Tester. The status of Abay Bus S.C. on Pro-Bus is now Suspended. Reason: Unpaid platform fees.';
+    expect(
+      sortBy(mockedSendSMS.mock.calls as unknown as string[][], (c) => c[0]),
+    ).toEqual([
+      ['0977000001', smsA],
+      ['0977000002', smsB],
+    ]);
+    const emailText = [
+      'Dear Abebe Tester,',
+      '',
+      'The status of Abay Bus S.C. on Pro-Bus is now Suspended. Its trips cannot be found or booked while it is suspended.',
+      '',
+      'Reason: Unpaid platform fees.',
+      '',
+      'Bookings already made are not changed.',
+      '',
+      'Pro-Bus',
+    ].join('\n');
+    expect(mockedSendEmail.mock.calls).toEqual([
+      [
+        'abebe@abay.test',
+        'Abay Bus S.C.: company status changed to Suspended',
+        emailText,
+      ],
+    ]);
+    expect(await notificationsOf()).toEqual([
+      {
+        channel: 'sms',
+        phone: '0977000001',
+        email: null,
+        message: smsA,
+        status: 'sent',
+        lastError: null,
+      },
+      {
+        channel: 'sms',
+        phone: '0977000002',
+        email: null,
+        message: smsB,
+        status: 'sent',
+        lastError: null,
+      },
+      {
+        channel: 'email',
+        phone: '0977000001',
+        email: 'abebe@abay.test',
+        message: emailText,
+        status: 'sent',
+        lastError: null,
+      },
+    ]);
+  });
+
+  it('without SMTP settings the email is recorded as failed and the SMS still goes; a failed SMS is retried', async () => {
+    await prisma.notification.deleteMany({ where: { kind: 'company_status' } });
+    mockedEmailConfigured.mockReturnValue(false);
+    mockedSendEmail.mockImplementation(() => Promise.resolve(false));
+    mockedSendSMS.mockImplementationOnce(() => Promise.resolve(false));
+
+    const result = await s.companies.updateStatus(
+      companyId,
+      CompanyStatus.ACTIVE,
+      ids.admin,
+      { notifyAdmin: true },
+    );
+    expect(result.notifications).toEqual({
+      admins: 2,
+      smsSent: 1,
+      emailsAttempted: 1,
+      emailsSent: 0,
+    });
+    const rows = await prisma.notification.findMany({
+      where: { kind: 'company_status' },
+      select: {
+        channel: true,
+        status: true,
+        nextAttemptAt: true,
+        lastError: true,
+        message: true,
+      },
+    });
+    expect(
+      sortBy(
+        rows.map((r) => ({
+          channel: r.channel,
+          status: r.status,
+          retry: r.nextAttemptAt !== null,
+          lastError: r.lastError,
+        })),
+        (r) => `${r.channel}${r.status}`,
+      ),
+    ).toEqual([
+      {
+        channel: 'email',
+        status: 'failed',
+        retry: false,
+        lastError: 'Email is not configured (SMTP settings are missing).',
+      },
+      {
+        channel: 'sms',
+        status: 'pending',
+        retry: true,
+        lastError: 'The SMS provider did not accept the message.',
+      },
+      { channel: 'sms', status: 'sent', retry: false, lastError: null },
+    ]);
+    // No reason given: the message has none.
+    for (const row of rows) {
+      expect(row.message).not.toContain('Reason');
+    }
+  });
+
+  it('the scheduler retries only SMS: a pending email row is never claimed', async () => {
+    const [email] = await prisma.$queryRaw<{ id: string }[]>`
+      INSERT INTO notifications (kind, channel, phone, email, message, status, "nextAttemptAt")
+      VALUES ('company_status', 'email', '0977000001', 'abebe@abay.test', 'x',
+              'pending', now() - interval '1 hour')
+      RETURNING id`;
+    await prisma.notification.updateMany({
+      where: { kind: 'company_status', channel: 'sms', status: 'pending' },
+      data: { nextAttemptAt: new Date(Date.now() - 60_000) },
+    });
+    const { claimed } = await deliverDue(prisma, 50);
+    expect(claimed).toBe(1);
+    expect(mockedSendSMS).toHaveBeenCalledTimes(1);
+    expect(mockedSendEmail).not.toHaveBeenCalled();
+    expect(
+      (
+        await prisma.notification.findUniqueOrThrow({
+          where: { id: email.id },
+        })
+      ).status,
+    ).toBe('pending');
+    await prisma.notification.delete({ where: { id: email.id } });
+  });
+
+  it('a company without admins: nothing is sent', async () => {
+    const result = await s.companies.updateStatus(
+      ids.company1,
+      CompanyStatus.ACTIVE,
+      ids.admin,
+      { notifyAdmin: true },
+    );
+    // company1's admin (Cora) is told; a company with no admin gets zero.
+    expect(result.notifications?.admins).toBe(1);
+    const lonely = randomUUID();
+    await prisma.$executeRaw`
+      INSERT INTO transport_companies (id, "licenseNumber", name, "tradeName", "phoneNumber", region,
+                                       city, status, "commissionValue", "createdAt", "updatedAt")
+      VALUES (${lonely}::uuid, 'LIC-LONELY', 'Lonely Bus', 'Lonely', '0911111111',
+              'Amhara', 'Gondar', 'PENDING'::transport_companies_status_enum, 7.5,
+              ${day(1)}, ${day(1)})`;
+    mockedSendSMS.mockClear();
+    expect(
+      (
+        await s.companies.updateStatus(
+          lonely,
+          CompanyStatus.ACTIVE,
+          ids.admin,
+          {
+            notifyAdmin: true,
+          },
+        )
+      ).notifications,
+    ).toEqual({ admins: 0, smsSent: 0, emailsAttempted: 0, emailsSent: 0 });
+    expect(mockedSendSMS).not.toHaveBeenCalled();
+  });
+
+  it('an unknown company changes nothing and tells nobody', async () => {
+    expect(
+      await s.companies.updateStatus(
+        randomUUID(),
+        CompanyStatus.SUSPENDED,
+        ids.admin,
+        { reason: 'x', notifyAdmin: true },
+      ),
+    ).toEqual({ success: false, message: 'Company status update failed' });
+    expect(mockedSendSMS).not.toHaveBeenCalled();
+  });
+
+  it('the controller takes reason or the older rejectionReason, not two different ones', async () => {
+    const controller = new TransportCompanyController(s.companies);
+    const actor = { userId: ids.admin, role: 'SUPER_ADMIN' } as never;
+    const body = (b: object) =>
+      plainToInstance(UpdateTransportCompanyStatusDTO, b);
+    expect(
+      await errorOf(() =>
+        controller.updateStatus(
+          companyId,
+          actor,
+          body({
+            status: 'REJECTED',
+            reason: 'One reason',
+            rejectionReason: 'Another reason',
+          }),
+        ),
+      ),
+    ).toEqual({
+      error: 'BadRequestException',
+      status: 400,
+      message:
+        'Send the reason as reason or rejectionReason, not two different ones.',
+    });
+    await controller.updateStatus(
+      companyId,
+      actor,
+      body({ status: 'REJECTED', rejectionReason: 'Fake licence' }),
+    );
+    expect(
+      await prisma.transportCompany.findUniqueOrThrow({
+        where: { id: companyId },
+        select: { status: true, rejectionReason: true },
+      }),
+    ).toEqual({ status: 'REJECTED', rejectionReason: 'Fake licence' });
+    expect(mockedSendSMS).not.toHaveBeenCalled();
+  });
+
+  it('the audit entry has the previous status, the reason and whether the admins were told', async () => {
+    const [entry] = await prisma.auditLog.findMany({
+      where: { entityId: companyId, action: 'company.status_changed' },
+      orderBy: { createdAt: 'desc' },
+      take: 1,
+    });
+    expect(entry.details).toEqual({
+      status: 'REJECTED',
+      previousStatus: 'ACTIVE',
+      rejected: true,
+      reason: 'Fake licence',
+      notifyAdmin: false,
+    });
+  });
+
+  it('status history: newest first, with the reason and who made the change', async () => {
+    await prisma.auditLog.create({
+      data: {
+        actorId: ids.admin,
+        actorRole: 'SUPER_ADMIN',
+        action: 'company.created',
+        entityType: 'company',
+        entityId: companyId,
+        companyId,
+        createdAt: day(1),
+        details: { adminUserId: adminA, status: 'PENDING', documents: 0 },
+      },
+    });
+    // An entry from before 2026-12-25: no reason, and the system as actor.
+    await prisma.auditLog.create({
+      data: {
+        actorId: null,
+        action: 'company.status_changed',
+        entityType: 'company',
+        entityId: companyId,
+        companyId,
+        createdAt: day(2),
+        details: { status: 'INACTIVE', rejected: false },
+      },
+    });
+    // Other actions are not part of it.
+    await prisma.auditLog.create({
+      data: {
+        actorId: ids.admin,
+        action: 'company.updated',
+        entityType: 'company',
+        entityId: companyId,
+        companyId,
+        createdAt: day(3),
+      },
+    });
+
+    const history = await s.companies.statusHistory(companyId);
+    const ada = {
+      id: ids.admin,
+      firstName: 'Ada',
+      lastName: 'Tester',
+      role: 'SUPER_ADMIN',
+    };
+    expect(
+      history.map(({ action, status, previousStatus, reason, actor }) => ({
+        action,
+        status,
+        previousStatus,
+        reason,
+        actor,
+      })),
+    ).toEqual([
+      {
+        action: 'company.status_changed',
+        status: 'REJECTED',
+        previousStatus: 'ACTIVE',
+        reason: 'Fake licence',
+        actor: ada,
+      },
+      {
+        action: 'company.status_changed',
+        status: 'ACTIVE',
+        previousStatus: 'SUSPENDED',
+        reason: null,
+        actor: ada,
+      },
+      {
+        action: 'company.status_changed',
+        status: 'SUSPENDED',
+        previousStatus: 'ACTIVE',
+        reason: 'Unpaid platform fees.',
+        actor: ada,
+      },
+      {
+        action: 'company.status_changed',
+        status: 'ACTIVE',
+        previousStatus: 'PENDING',
+        reason: 'Documents verified.',
+        actor: ada,
+      },
+      {
+        action: 'company.status_changed',
+        status: 'INACTIVE',
+        previousStatus: null,
+        reason: null,
+        actor: null,
+      },
+      {
+        action: 'company.created',
+        status: 'PENDING',
+        previousStatus: null,
+        reason: null,
+        actor: ada,
+      },
+    ]);
+    expect(history[0].at).toBeInstanceOf(Date);
+
+    expect(
+      await errorOf(() => s.companies.statusHistory(randomUUID())),
+    ).toEqual({
+      error: 'NotFoundException',
+      status: 404,
+      message: 'Transport company not found.',
+    });
   });
 });
 

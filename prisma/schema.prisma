@@ -243,6 +243,7 @@ model CompanyDocument {
   type         String           @db.VarChar
   name         String           @db.VarChar
   fileUrl      String           @db.VarChar
+  description  String?
   companyId    String           @db.Uuid
   uploadedById String           @db.Uuid
   createdAt    DateTime         @default(now()) @db.Timestamptz(6)
@@ -607,6 +608,11 @@ model TransportCompany {
   subscriptionEndDate     DateTime?            @db.Timestamptz(6)
   updatedAt               DateTime             @default(now()) @updatedAt @db.Timestamptz(6)
   lastActiveAt            DateTime?            @db.Timestamptz(6)
+  /// Where the company is paid. All three or none (CHK_transport_companies_bank_complete).
+  /// Never in responses other users see: see companyBankDetails in src/prisma/selects.ts.
+  bankName                String?              @db.VarChar(64)
+  bankAccountNumber       String?              @db.VarChar(32)
+  bankAccountHolder       String?              @db.VarChar(128)
   busModelLinks           BusModelCompany[]
   buses                   Bus[]
   cancellationPolicies    CancellationPolicy[]
@@ -1020,8 +1026,12 @@ enum Role {
 model Notification {
   id            String             @id(map: "PK_notifications") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
   kind          NotificationKind
+  /// SMS (to `phone`) or email (to `email`; `phone` is then the recipient's own number).
+  channel       NotificationChannel @default(sms)
   /// Stored as 09… / 07… where it is an Ethiopian mobile number.
   phone         String             @db.VarChar
+  /// The address of an email notification; null for SMS.
+  email         String?            @db.VarChar(254)
   /// Null for one-time codes and passwords: their text is never stored.
   message       String?
   status        NotificationStatus @default(pending)
@@ -1076,8 +1086,17 @@ enum NotificationKind {
   broadcast
   code
   password
+  /// A company admin told that the super admin changed the company's status.
+  company_status
 
   @@map("notifications_kind_enum")
+}
+
+enum NotificationChannel {
+  sms
+  email
+
+  @@map("notifications_channel_enum")
 }
 
 enum NotificationStatus {

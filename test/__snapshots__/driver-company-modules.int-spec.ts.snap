@@ -624,10 +624,12 @@ exports[`TransportCompany reads findAll: search name or trade name; name ASC 4`]
 
 exports[`TransportCompany reads getCompanyById: found and not found 1`] = `
 {
+  "admins": [],
   "city": "Addis Ababa",
   "commissionType": "percentage",
   "commissionValue": "7.50",
   "createdAt": "2026-01-02T08:30:00.000Z",
+  "documents": [],
   "id": "<company2>",
   "licenseNumber": "LIC-2",
   "name": "Sky Bus",
@@ -649,6 +651,7 @@ exports[`TransportCompany writes create: company and its admin user; SMS with th
     "createdAt": "<date>",
     "createdById": "<admin>",
     "description": "Lake routes",
+    "documents": 0,
     "email": "info@abay.test",
     "id": "<uuid>",
     "licenseNumber": "LIC-3",
@@ -716,10 +719,12 @@ exports[`TransportCompany writes updateTransportCompany: partial update; unknown
 
 exports[`TransportCompany writes updateTransportCompany: partial update; unknown id; with a logo 2`] = `
 {
+  "admins": [],
   "city": "Addis Ababa",
   "commissionType": "percentage",
   "commissionValue": "7.50",
   "createdAt": "2026-01-02T08:30:00.000Z",
+  "documents": [],
   "id": "<company2>",
   "licenseNumber": "LIC-2",
   "name": "Sky Bus",

@@ -235,16 +235,46 @@ export const busPublicSelect = {
 
 /** TransportCompany: the entity declares every column. */
 export type TransportCompanyRow = Prisma.TransportCompanyGetPayload<object>;
+/** Where the company is paid: only for the super admin and the company's own admin. */
+type BankColumns = 'bankName' | 'bankAccountNumber' | 'bankAccountHolder';
+
 export type TransportCompanyResponse = Omit<
   TransportCompanyRow,
-  'commissionValue'
+  'commissionValue' | BankColumns
 > & { commissionValue: string };
 
+/**
+ * A company as trips, buses, drivers and company lists show it. The bank
+ * details are left out: add `companyBankDetails` where the caller may see them.
+ */
 export function toTransportCompanyResponse(
   company: TransportCompanyRow,
 ): TransportCompanyResponse {
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  const { bankName, bankAccountNumber, bankAccountHolder, ...rest } = company;
   return {
-    ...company,
+    ...rest,
     commissionValue: formatDecimal(company.commissionValue),
   };
+}
+
+export type CompanyBankDetails = {
+  bankName: string;
+  accountNumber: string;
+  accountHolder: string;
+} | null;
+
+/** The company's bank details, or null when none are set. */
+export function companyBankDetails(
+  company: Pick<TransportCompanyRow, BankColumns>,
+): CompanyBankDetails {
+  return company.bankName &&
+    company.bankAccountNumber &&
+    company.bankAccountHolder
+    ? {
+        bankName: company.bankName,
+        accountNumber: company.bankAccountNumber,
+        accountHolder: company.bankAccountHolder,
+      }
+    : null;
 }

@@ -7208,6 +7208,182 @@ describe('F47: company bookings, revenue reports, platform analytics and transac
     });
   });
 
+  it('companies: every company with its buses and the figures of the range', async () => {
+    const empty = randomUUID();
+    await prisma.$executeRaw`
+      INSERT INTO transport_companies (id, "licenseNumber", name, "tradeName", "phoneNumber", region,
+                                       city, status, "commissionValue", "createdAt", "updatedAt")
+      VALUES (${empty}::uuid, 'LIC-F47C', 'F47 Empty', 'Empty Lines', '0911114748', 'Oromia',
+              'Adama', 'PENDING', 5, ${day(1)}, ${day(1)})`;
+    // a retired bus is not counted; one in maintenance is
+    for (const [plate, status] of [
+      ['F47-RET', 'retired'],
+      ['F47-MNT', 'maintenance'],
+    ]) {
+      await prisma.$executeRaw`
+        INSERT INTO buses (id, "companyId", "busModelId", "plateNumber", "busNumber", status,
+                           "createdById", "createdAt", "updatedAt")
+        VALUES (${randomUUID()}::uuid, ${other}::uuid, ${ids.model1}::uuid, ${plate}, ${plate},
+                ${status}::buses_status_enum, ${ids.admin}::uuid, ${day(1)}, ${day(1)})`;
+    }
+
+    const report = await reports.companies({
+      from: '2026-12-01',
+      to: '2026-12-09',
+    });
+    expect(report).toMatchObject({ from: '2026-12-01', to: '2026-12-09' });
+    const row = (id: string) => report.data.find((c) => c.id === id);
+    expect(row(company)).toMatchObject({
+      name: 'F47 Bus',
+      licenseNumber: 'LIC-F47',
+      region: 'Addis Ababa',
+      city: 'Addis Ababa',
+      status: 'ACTIVE',
+      buses: 1,
+      bookings: 4,
+      tickets: 8,
+      netFare: '3200.00', // 4000 paid, 800 fare refunded on 9 Dec
+      commission: '262.50',
+    });
+    expect(row(other)).toMatchObject({
+      buses: 2,
+      bookings: 1,
+      tickets: 1,
+      netFare: '500.00',
+      commission: '37.50',
+    });
+    expect(row(empty)).toMatchObject({
+      name: 'F47 Empty',
+      tradeName: 'Empty Lines',
+      status: 'PENDING',
+      buses: 0,
+      bookings: 0,
+      tickets: 0,
+      netFare: '0.00',
+      commission: '0.00',
+    });
+    // totals add every company up
+    expect(report.totals.companies).toBe(report.data.length);
+    expect(report.totals.tickets).toBe(
+      report.data.reduce((n, c) => n + c.tickets, 0),
+    );
+    expect(report.totals.buses).toBe(
+      report.data.reduce((n, c) => n + c.buses, 0),
+    );
+    // ordered by name
+    const names = report.data.map((c) => c.name);
+    expect(names).toEqual(
+      [...names].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
+    );
+
+    // the refund on 9 Dec alone: negative net fare, no bookings
+    const ninth = await reports.companies({
+      from: '2026-12-09',
+      to: '2026-12-09',
+    });
+    expect(ninth.data.find((c) => c.id === company)).toMatchObject({
+      bookings: 0,
+      netFare: '-800.00',
+      commission: '0.00',
+    });
+    expect(
+      await failure(() =>
+        reports.companies({ from: '2026-12-09', to: '2026-12-01' }),
+      ),
+    ).toEqual({ status: 400, message: 'from must not be after to.' });
+  });
+
+  it("company detail: one company's figures, the range before it, its buses and fleet", async () => {
+    // the paid bookings are on 1-9 Dec, the trips depart on 20 Dec
+    const range = { from: '2026-12-01', to: '2026-12-20' };
+    const detail = await reports.companyDetail(company, range);
+    const list = await reports.companies(range);
+    const row = list.data.find((c) => c.id === company)!;
+    expect(detail).toMatchObject({
+      companyId: company,
+      from: '2026-12-01',
+      to: '2026-12-20',
+      // the same figures as the companies list
+      current: {
+        bookings: row.bookings,
+        tickets: row.tickets,
+        netFare: row.netFare,
+        commission: row.commission,
+      },
+      // the 20 days before
+      previous: {
+        from: '2026-11-11',
+        to: '2026-11-30',
+        bookings: 0,
+        tickets: 0,
+        netFare: '0.00',
+        commission: '0.00',
+      },
+      platformNetFare: list.totals.netFare,
+      buses: { total: 1, active: 1, maintenance: 0, inactive: 0 },
+    });
+    // two trips on one bus, one each way: the tie goes to the first city by name
+    expect(detail.fleet).toEqual([
+      {
+        modelId: ids.model1,
+        model: 'Coaster',
+        manufacturer: 'Toyota',
+        seats: 4,
+        units: 1,
+        corridor: { origin: 'Adama', destination: 'Addis Ababa', trips: 1 },
+      },
+    ]);
+
+    // the range before it is the same length, just before
+    const later = await reports.companyDetail(company, {
+      from: '2026-12-10',
+      to: '2026-12-18',
+    });
+    expect(later.current).toEqual({
+      bookings: 0,
+      tickets: 0,
+      netFare: '0.00',
+      commission: '0.00',
+    });
+    expect(later.previous).toEqual({
+      from: '2026-12-01',
+      to: '2026-12-09',
+      bookings: 4,
+      tickets: 8,
+      netFare: '3200.00',
+      commission: '262.50',
+    });
+    // no trips departing in the range: no corridor
+    expect(later.fleet[0].corridor).toBeNull();
+
+    // the other company: a bus in maintenance counts, a retired one does not
+    const second = await reports.companyDetail(other, range);
+    expect(second.buses).toEqual({
+      total: 2,
+      active: 1,
+      maintenance: 1,
+      inactive: 0,
+    });
+    expect(second.fleet).toEqual([
+      expect.objectContaining({
+        units: 2,
+        corridor: { origin: 'Addis Ababa', destination: 'Adama', trips: 1 },
+      }),
+    ]);
+
+    expect(
+      await failure(() => reports.companyDetail(randomUUID(), range)),
+    ).toEqual({ status: 404, message: 'Transport company not found.' });
+    expect(
+      await failure(() =>
+        reports.companyDetail(company, {
+          from: '2026-12-09',
+          to: '2026-12-01',
+        }),
+      ),
+    ).toEqual({ status: 400, message: 'from must not be after to.' });
+  });
+
   it("the company's bookings: its own only, with names, seats and the contact phone", async () => {
     const page = await reports.companyBookings(company, { page: 1, limit: 10 });
     expect(page.meta.totalItems).toBe(5);
@@ -7350,6 +7526,8 @@ describe('F47: company bookings, revenue reports, platform analytics and transac
     for (const m of [
       'platformRevenue',
       'platformSummary',
+      'platformCompanies',
+      'platformCompany',
       'transactions',
     ] as const) {
       expect(access(m)).toEqual({
