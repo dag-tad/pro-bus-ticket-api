@@ -38,6 +38,7 @@ export const AUDIT_ACTIONS = [
   'trip.cancelled',
   'trip.completed',
   'trip.deleted',
+  'bus_model.status_changed',
 ] as const;
 export type AuditAction = (typeof AUDIT_ACTIONS)[number];
 
@@ -52,6 +53,7 @@ export const AUDIT_ENTITY_TYPES = [
   'booking',
   'refund',
   'trip',
+  'bus_model',
 ] as const;
 export type AuditEntityType = (typeof AUDIT_ENTITY_TYPES)[number];
 

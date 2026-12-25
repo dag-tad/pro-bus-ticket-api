@@ -870,7 +870,7 @@ exports[`BusService writes createBusModel: returns the saved model with its crea
       },
     ],
   ],
-  "totalSeats": 51,
+  "totalSeats": 2,
   "updatedAt": "<date>",
   "yearOfManufacture": 2024,
 }

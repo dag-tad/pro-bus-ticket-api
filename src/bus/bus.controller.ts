@@ -13,6 +13,9 @@ import {
 import {
   BusDetailResponse,
   BusModelRow,
+  BusModelStats,
+  BusModelStatusHistoryEntry,
+  BusModelUsage,
   BusRow,
   BusService,
 } from './bus.service';
@@ -36,10 +39,13 @@ import {
   CurrentUser,
 } from 'src/decorators/current-user.decorator';
 import { PaginationDto } from 'src/dto/pagination.dto';
+import { BusModelListQueryDto } from 'src/dto/bus-model-list-query.dto';
 import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
 import { DuplicateBusDTO } from 'src/dto/duplicate-bus.dto';
 import { UpdateBusDTO } from 'src/dto/update-bus.dto';
 import { UpdateBusStatusDto } from 'src/dto/update-bus-status.dto';
+import { UpdateBusModelStatusDto } from 'src/dto/update-bus-model-status.dto';
+import type { UserActor } from 'src/user/user.service';
 import { companyScopeOf } from 'src/common/company-scope';
 import type { ScopeActor } from 'src/common/company-scope';
 
@@ -92,14 +98,60 @@ export class BusController {
     return this.busService.createBusModel(model, id);
   }
 
-  @ApiOperation({ summary: 'Toggle bus model' })
+  @ApiOperation({
+    summary:
+      'Toggle bus model Active / Inactive (recorded in its status history)',
+  })
   @RequireAccess([REALM.SYSTEM], [ROLE.SUPER_ADMIN])
   @Patch('model/toggle-status/:id')
   async toggleBusModelStatus(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser('userId') userId: string,
+    @CurrentUser() actor: UserActor,
   ): Promise<any> {
-    return await this.busService.toggleBusModelStatus(id, userId);
+    return await this.busService.toggleBusModelStatus(id, actor);
+  }
+
+  // The Manage Model page (decisions 2026-12-25): Active or Inactive, with a note.
+  @ApiOperation({
+    summary:
+      'Set a bus model Active or Inactive, with an optional reason / audit note (super admin). An inactive model takes no new buses.',
+  })
+  @ApiParam({ name: 'id', description: 'Model id', type: String })
+  @ApiBody({ type: UpdateBusModelStatusDto })
+  @ApiResponse({ status: 404, description: 'Bus model not found.' })
+  @ApiResponse({
+    status: 409,
+    description: 'The model already has this status and no note was sent.',
+  })
+  @RequireAccess([REALM.SYSTEM], [ROLE.SUPER_ADMIN])
+  @Patch('model/:id/status')
+  async setBusModelStatus(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() actor: UserActor,
+    @Body() body: UpdateBusModelStatusDto,
+  ): Promise<{ data: BusModelRow | null }> {
+    return {
+      data: await this.busService.setBusModelStatus(
+        id,
+        body.enabled,
+        actor,
+        body.note,
+      ),
+    };
+  }
+
+  @ApiOperation({
+    summary:
+      "A bus model's status history, newest first: status changes and notes, then its registration (super admin)",
+  })
+  @ApiParam({ name: 'id', description: 'Model id', type: String })
+  @ApiResponse({ status: 404, description: 'Bus model not found.' })
+  @RequireAccess([REALM.SYSTEM], [ROLE.SUPER_ADMIN])
+  @Get('model/:id/status-history')
+  async busModelStatusHistory(
+    @Param('id', ParseUUIDPipe) id: string,
+  ): Promise<{ data: BusModelStatusHistoryEntry[] }> {
+    return { data: await this.busService.busModelStatusHistory(id) };
   }
 
   @ApiOperation({ summary: 'Update bus model' })
@@ -122,8 +174,14 @@ export class BusController {
     [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
   )
   @Get('paginate')
-  async findAllBusses(@CurrentUser() user: AuthUser, @Query(new NormalizeQueryPipe()) options: PaginationDto) {
-    return await this.busService.findAllBusses(options, user.companyId ?? undefined);
+  async findAllBusses(
+    @CurrentUser() user: AuthUser,
+    @Query(new NormalizeQueryPipe()) options: PaginationDto,
+  ) {
+    return await this.busService.findAllBusses(
+      options,
+      user.companyId ?? undefined,
+    );
   }
 
   @ApiOperation({ summary: 'fetch bus models' })
@@ -132,8 +190,36 @@ export class BusController {
     [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
   )
   @Get('model/paginate')
-  async findAll(@Query(new NormalizeQueryPipe()) options: PaginationDto) {
+  async findAll(
+    @Query(new NormalizeQueryPipe()) options: BusModelListQueryDto,
+  ) {
     return await this.busService.findAllModels(options);
+  }
+
+  // Declared before model/:id, which would otherwise take "stats" as an id.
+  @ApiOperation({ summary: 'Bus model catalogue summary (super admin)' })
+  @RequireAccess([REALM.SYSTEM], [ROLE.SUPER_ADMIN])
+  @Get('model/stats')
+  async busModelStats(): Promise<{ data: BusModelStats }> {
+    return { data: await this.busService.busModelStats() };
+  }
+
+  // Other companies' fleets: a super admin only.
+  @ApiOperation({
+    summary: 'Companies and buses using a bus model (super admin)',
+  })
+  @ApiParam({ name: 'id', description: 'Model id', type: String })
+  @ApiResponse({ status: 404, description: 'Bus model not found.' })
+  @RequireAccess([REALM.SYSTEM], [ROLE.SUPER_ADMIN])
+  @Get('model/:id/usage')
+  async busModelUsage(
+    @Param('id', ParseUUIDPipe) id: string,
+  ): Promise<{ data: BusModelUsage }> {
+    const result = await this.busService.busModelUsage(id);
+    if (!result) {
+      throw new NotFoundException(`Bus model with id = ${id} not found.`);
+    }
+    return { data: result };
   }
 
   @RequireAccess(
@@ -175,13 +261,10 @@ export class BusController {
   })
   @ApiResponse({ status: 201, description: 'Bus created successfully' })
   @ApiResponse({ status: 400, description: 'Bad request' })
-  async createBus(
-    @CurrentUser() user: AuthUser,
-    @Body() data: CreateBusDTO,
-  ) {
+  async createBus(@CurrentUser() user: AuthUser, @Body() data: CreateBusDTO) {
     const _user = user as unknown as any;
     const companyId = user.companyId ? user.companyId : data.companyId;
-    
+
     return await this.busService.create({
       userId: _user.userId,
       bus: data,
@@ -242,7 +325,7 @@ export class BusController {
       companyId: companyId!,
     });
   }
-  
+
   @RequireAccess(
     [REALM.SYSTEM, REALM.TRANSPORT_COMPANY],
     [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],

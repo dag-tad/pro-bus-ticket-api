@@ -11,7 +11,7 @@ import { CommissionType } from 'src/enums/commission-type.enum';
 import { CreateTransportCompanyDTO } from 'src/dto/create-transport-company.dto';
 import * as fs from 'fs';
 import { ImageUploader } from './cloudinary.config';
-import { PaginationDto } from 'src/dto/pagination.dto';
+import { CompanyListQueryDto } from 'src/dto/company-list-query.dto';
 import { PaginatedResponse } from 'src/interfaces/paginatedResponse.interface';
 import { CompanyStatus } from 'src/enums/transport-company.enum';
 import { generateOtp } from 'src/auth/auth.service';
@@ -199,10 +199,10 @@ export class TransportCompanyService {
    * company); a company admin's list holds only their own company.
    */
   async findAll(
-    options: PaginationDto,
+    options: CompanyListQueryDto,
     companyId: string | null = null,
   ): Promise<PaginatedResponse<TransportCompanyWithUsers>> {
-    const { page = 1, limit = 10, search, sortBy, sortOrder } = options;
+    const { page = 1, limit = 10, search, sortBy, sortOrder, status } = options;
     const orderBy = resolveSort(
       sortBy,
       sortOrder,
@@ -210,17 +210,18 @@ export class TransportCompanyService {
       'createdAt',
     );
 
-    const where: Prisma.TransportCompanyWhereInput = search
-      ? {
-          ...(companyId ? { id: companyId } : {}),
-          OR: [
-            { name: { contains: search, mode: 'insensitive' } },
-            { tradeName: { contains: search, mode: 'insensitive' } },
-          ],
-        }
-      : companyId
-        ? { id: companyId }
-        : {};
+    const where: Prisma.TransportCompanyWhereInput = {
+      ...(companyId ? { id: companyId } : {}),
+      ...(status ? { status: status as string as DbCompanyStatus } : {}),
+      ...(search
+        ? {
+            OR: [
+              { name: { contains: search, mode: 'insensitive' } },
+              { tradeName: { contains: search, mode: 'insensitive' } },
+            ],
+          }
+        : {}),
+    };
 
     const [rows, totalItems] = await this.prisma.$transaction([
       this.prisma.transportCompany.findMany({

@@ -25,6 +25,7 @@ import { DriverController } from 'src/driver/driver.controller';
 import { TransportCompanyService } from 'src/transport-company/transport-company.service';
 import { ImageUploader } from 'src/transport-company/cloudinary.config';
 import { PaginationDto } from 'src/dto/pagination.dto';
+import { CompanyListQueryDto } from 'src/dto/company-list-query.dto';
 import { CreateDriverDTO } from 'src/dto/create-driver.dto';
 import { CreateTransportCompanyDTO } from 'src/dto/create-transport-company.dto';
 import { DriverStatus } from 'src/enums/driver-status.enum';
@@ -1166,6 +1167,47 @@ describe('F16e: a company admin lists only their own company', () => {
     expect(searched.data).toEqual([]);
     const all = normPage(await s.companies.findAll(page(), null));
     expect(all.meta.totalItems).toBeGreaterThan(1);
+  });
+});
+
+describe('Dashboard onboarding: the company list filters by status', () => {
+  it('status filter: only that status, combined with scope and search; the DTO checks the value', async () => {
+    const rows = await prisma.transportCompany.findMany({
+      select: { id: true, status: true },
+    });
+    for (const status of Object.values(CompanyStatus)) {
+      const listed = await s.companies.findAll({
+        ...page({ limit: 100 }),
+        status,
+      });
+      const expected = rows.filter((r) => r.status === (status as string));
+      expect(listed.meta.totalItems).toBe(expected.length);
+      expect(listed.data.map((c) => c.id).sort()).toEqual(
+        expected.map((r) => r.id).sort(),
+      );
+    }
+
+    const own = rows.find((r) => r.id === ids.company1)!;
+    const other = Object.values(CompanyStatus).find(
+      (st) => (st as string) !== own.status,
+    )!;
+    expect(
+      (await s.companies.findAll({ ...page(), status: other }, ids.company1))
+        .data,
+    ).toEqual([]);
+    expect(
+      (
+        await s.companies.findAll(
+          { ...page(), status: own.status as string as CompanyStatus },
+          ids.company1,
+        )
+      ).data.map((c) => c.id),
+    ).toEqual([ids.company1]);
+
+    const ok = plainToInstance(CompanyListQueryDto, { status: 'PENDING' });
+    expect(await validate(ok)).toHaveLength(0);
+    const bad = plainToInstance(CompanyListQueryDto, { status: 'pending' });
+    expect((await validate(bad)).map((e) => e.property)).toEqual(['status']);
   });
 });
 

@@ -41,7 +41,7 @@ import { AccessGuard } from 'src/auth/guard/access.guard';
 import { RequireAccess } from 'src/decorators/access.decorator';
 import { REALM } from 'src/enums/realm.enum';
 import { ROLE } from 'src/enums/role.enum';
-import { PaginationDto } from 'src/dto/pagination.dto';
+import { CompanyListQueryDto } from 'src/dto/company-list-query.dto';
 import { UpdateTransportCompanyStatusDTO } from 'src/dto/update-transport-company-status.dto';
 import { CurrentUser } from 'src/decorators/current-user.decorator';
 import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
@@ -64,7 +64,7 @@ export class TransportCompanyController {
   )
   @Get()
   async findAll(
-    @Query(new NormalizeQueryPipe()) options: PaginationDto,
+    @Query(new NormalizeQueryPipe()) options: CompanyListQueryDto,
     @CurrentUser() actor: UserActor,
   ) {
     // A company admin lists only their own company (F16).

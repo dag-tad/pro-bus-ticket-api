@@ -13,11 +13,16 @@
  */
 // Time zone: test/support/global-setup.ts sets TZ=UTC (production runs in UTC).
 import { randomUUID } from 'crypto';
+import { ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { BusService } from 'src/bus/bus.service';
+import { BusService, seatLayoutProblem } from 'src/bus/bus.service';
 import { RouteService } from 'src/route/route.service';
 import { PaginationDto } from 'src/dto/pagination.dto';
+import { BusModelListQueryDto } from 'src/dto/bus-model-list-query.dto';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
 import { CreateBusModelDTO } from 'src/dto/bus-model.dto';
+import { UpdateBusModelStatusDto } from 'src/dto/update-bus-model-status.dto';
 import { CreateRouteDto, RouteStopDto } from 'src/dto/create-route.dto';
 import { SeatCellDTO } from 'src/dto/seat-cell.dto';
 import { BusStatus } from 'src/enums/bus-status.enum';
@@ -490,7 +495,7 @@ describe('BusService writes', () => {
       manufacturer: 'Yutong',
       model: 'ZK6122',
       yearOfManufacture: 2024,
-      totalSeats: 51,
+      totalSeats: 2, // layoutB's seats: the count must match the layout
       amenities,
       class: BusClass.LEXURY,
       fuelType: FuelType.DIESEL,
@@ -543,6 +548,11 @@ describe('BusService writes', () => {
     expect(
       await errorOf(() => s.bus.toggleBusModelStatus(ids.model1, randomUUID())),
     ).toMatchSnapshot();
+    // Back to enabled: an inactive model takes no new buses (decisions
+    // 2026-12-25), and later tests register buses on it.
+    expect(
+      (await s.bus.toggleBusModelStatus(ids.model1, ids.admin))?.enabled,
+    ).toBe(true);
   });
 
   it('toggleBusStatus: sets the status; errors', async () => {
@@ -1116,5 +1126,729 @@ describe('F16d: a company admin reaches only their own company routes', () => {
     })) as { id: string; companyId: string };
     expect(created.companyId).toBe(ids.company2);
     await prisma.route.delete({ where: { id: created.id } });
+  });
+});
+
+// ---------------------------------------------------------------- bus models page
+
+describe('Bus models page: class and fuel filters, year search, catalogue summary', () => {
+  // Their own manufacturer, so the other tests' models do not change the filtered lists.
+  const maker = 'Filtermaker';
+  const made: string[] = [];
+
+  beforeAll(async () => {
+    for (const [model, manufacturer, year, seats, cls, fuel, enabled] of [
+      ['FM-1', maker, 2011, 20, 'vip', 'electric', true],
+      ['FM-2', ` ${maker.toUpperCase()} `, 2012, 60, 'vip', 'diesel', false],
+      ['FM-3', maker, 2012, 41, 'sleeper', null, true],
+    ] as const) {
+      const row = await prisma.busModel.create({
+        data: {
+          model,
+          manufacturer,
+          yearOfManufacture: year,
+          totalSeats: seats,
+          class: cls,
+          fuelType: fuel,
+          enabled,
+          createdById: ids.admin,
+        },
+      });
+      made.push(row.id);
+    }
+  });
+
+  afterAll(async () => {
+    await prisma.busModel.deleteMany({ where: { id: { in: made } } });
+  });
+
+  const models = async (over: Partial<BusModelListQueryDto>) =>
+    (
+      await s.bus.findAllModels(
+        Object.assign(new BusModelListQueryDto(), { limit: 50 }, over),
+      )
+    ).data
+      .map((m) => m.model)
+      .sort();
+
+  it('class and fuel type filter the list, alone and with a search', async () => {
+    expect(await models({ search: maker, class: BusClass.VIP })).toEqual([
+      'FM-1',
+      'FM-2',
+    ]);
+    expect(
+      await models({
+        search: maker,
+        class: BusClass.VIP,
+        fuelType: FuelType.DIESEL,
+      }),
+    ).toEqual(['FM-2']);
+    expect(await models({ fuelType: FuelType.ELECTRIC })).toEqual(
+      expect.arrayContaining(['FM-1']),
+    );
+    expect(await models({ class: BusClass.SLEEPER })).toContain('FM-3');
+    expect(await models({ class: BusClass.SLEEPER })).not.toContain('FM-1');
+  });
+
+  it('a whole number up to four digits also matches the year of manufacture', async () => {
+    expect(await models({ search: '2012' })).toEqual(['FM-2', 'FM-3']);
+    // Not a year: still searched as text only.
+    expect(await models({ search: '20123' })).toEqual([]);
+  });
+
+  it('the summary counts every model, matching the table', async () => {
+    const rows = await prisma.busModel.findMany();
+    const seats = rows.map((r) => r.totalSeats);
+    const countBy = <K extends string>(
+      key: (r: (typeof rows)[number]) => K | null,
+    ) =>
+      rows.reduce<Record<string, number>>((acc, r) => {
+        const k = key(r) ?? 'unspecified';
+        acc[k] = (acc[k] ?? 0) + 1;
+        return acc;
+      }, {});
+
+    const stats = await s.bus.busModelStats();
+    expect(stats).toEqual({
+      totalModels: rows.length,
+      enabledModels: rows.filter((r) => r.enabled).length,
+      manufacturers: new Set(
+        rows.map((r) => r.manufacturer.trim().toLowerCase()),
+      ).size,
+      seats: {
+        average: Math.round(seats.reduce((a, b) => a + b, 0) / seats.length),
+        min: Math.min(...seats),
+        max: Math.max(...seats),
+      },
+      byClass: {
+        standard: 0,
+        vip: 0,
+        lexury: 0,
+        sleeper: 0,
+        unspecified: 0,
+        ...countBy((r) => r.class),
+      },
+      byFuel: {
+        diesel: 0,
+        petrol: 0,
+        electric: 0,
+        hybrid: 0,
+        unspecified: 0,
+        ...countBy((r) => r.fuelType),
+      },
+    });
+    // " FILTERMAKER " and "Filtermaker" are one manufacturer.
+    expect(
+      rows.filter((r) => r.manufacturer.trim().toLowerCase() === 'filtermaker'),
+    ).toHaveLength(3);
+  });
+
+  it('the query accepts only the known class and fuel values', async () => {
+    const errors = async (query: object) =>
+      (
+        await validate(plainToInstance(BusModelListQueryDto, query), {
+          whitelist: true,
+        })
+      ).map((e) => e.property);
+    expect(await errors({ class: 'lexury', fuelType: 'hybrid' })).toEqual([]);
+    expect(await errors({ class: 'luxury', fuelType: 'gas' })).toEqual([
+      'class',
+      'fuelType',
+    ]);
+  });
+
+  it('the global validation pipe keeps the class and fuel filters on the list query', async () => {
+    // The settings configureApp gives every instance: whitelist drops any query
+    // field the DTO does not declare, which is how an older build ignored them.
+    const pipe = new ValidationPipe({
+      transform: true,
+      whitelist: true,
+      transformOptions: { enableImplicitConversion: true },
+      forbidNonWhitelisted: false,
+    });
+    const query = (await pipe.transform(
+      { page: '1', limit: '20', class: 'vip', fuelType: 'diesel', other: 'x' },
+      { type: 'query', metatype: BusModelListQueryDto },
+    )) as BusModelListQueryDto & { other?: string };
+    expect(query).toMatchObject({
+      class: 'vip',
+      fuelType: 'diesel',
+      page: 1,
+      limit: 20,
+    });
+    expect(query.other).toBeUndefined();
+  });
+
+  it('the summary is for a super admin and is routed before model/:id', () => {
+    const rule = new Reflector().get<unknown>(
+      ACCESS_KEY,
+      Object.getOwnPropertyDescriptor(BusController.prototype, 'busModelStats')
+        ?.value as (...args: never[]) => unknown,
+    );
+    expect(rule).toEqual({
+      realms: ['SYSTEM'],
+      roles: ['SUPER_ADMIN'],
+      mode: 'AND',
+    });
+    const order = Object.getOwnPropertyNames(BusController.prototype);
+    expect(order.indexOf('busModelStats')).toBeLessThan(
+      order.indexOf('getBusModelById'),
+    );
+  });
+});
+
+describe('Bus model detail page: which companies run a model', () => {
+  let modelId: string;
+  const busIds: string[] = [];
+
+  beforeAll(async () => {
+    const model = await prisma.busModel.create({
+      data: {
+        model: 'UsageModel',
+        manufacturer: 'Usagemaker',
+        yearOfManufacture: 2024,
+        totalSeats: 2,
+        createdById: ids.admin,
+      },
+    });
+    modelId = model.id;
+    for (const [companyId, status, plate] of [
+      [ids.company2, 'active', 'US-1'],
+      [ids.company2, 'active', 'US-2'],
+      [ids.company2, 'retired', 'US-3'],
+      [ids.company1, 'active', 'US-4'],
+      [ids.company1, 'maintenance', 'US-5'],
+    ] as const) {
+      const bus = await prisma.bus.create({
+        data: {
+          companyId,
+          busModelId: modelId,
+          plateNumber: plate,
+          busNumber: plate,
+          status,
+          createdById: ids.admin,
+        },
+      });
+      busIds.push(bus.id);
+    }
+  });
+
+  afterAll(async () => {
+    await prisma.bus.deleteMany({ where: { id: { in: busIds } } });
+    await prisma.busModel.delete({ where: { id: modelId } });
+  });
+
+  it('counts active and all buses per company, most active first', async () => {
+    expect(norm(await s.bus.busModelUsage(modelId))).toEqual({
+      activeBuses: 3,
+      totalBuses: 5,
+      operators: [
+        {
+          companyId: '<company2>',
+          name: 'Sky Bus',
+          city: 'Addis Ababa',
+          region: 'Addis Ababa',
+          companyStatus: 'ACTIVE',
+          activeBuses: 2,
+          totalBuses: 3,
+        },
+        {
+          companyId: '<company1>',
+          name: 'Selam Bus',
+          city: 'Addis Ababa',
+          region: 'Addis Ababa',
+          companyStatus: 'ACTIVE',
+          activeBuses: 1,
+          totalBuses: 2,
+        },
+      ],
+    });
+  });
+
+  it('a model without buses has no operators; an unknown model is null', async () => {
+    const lonely = await prisma.busModel.create({
+      data: {
+        model: 'UsageLonely',
+        manufacturer: 'Usagemaker',
+        yearOfManufacture: 2024,
+        totalSeats: 2,
+        createdById: ids.admin,
+      },
+    });
+    try {
+      expect(await s.bus.busModelUsage(lonely.id)).toEqual({
+        activeBuses: 0,
+        totalBuses: 0,
+        operators: [],
+      });
+    } finally {
+      await prisma.busModel.delete({ where: { id: lonely.id } });
+    }
+    expect(await s.bus.busModelUsage(randomUUID())).toBeNull();
+  });
+
+  it('the usage is for a super admin only', () => {
+    const rule = new Reflector().get<unknown>(
+      ACCESS_KEY,
+      Object.getOwnPropertyDescriptor(BusController.prototype, 'busModelUsage')
+        ?.value as (...args: never[]) => unknown,
+    );
+    expect(rule).toEqual({
+      realms: ['SYSTEM'],
+      roles: ['SUPER_ADMIN'],
+      mode: 'AND',
+    });
+  });
+});
+
+describe('Edit bus model page: updates keep the layout and seat count together', () => {
+  const cell = (type: string, seatNumber: string | null = null) => ({
+    type,
+    seatNumber,
+  });
+  const threeSeats = [
+    [cell('seat', '1'), cell('aisle'), cell('seat', '2')],
+    [cell('seat', '3'), cell('aisle'), cell('door')],
+  ];
+  const fourSeats = [
+    [cell('seat', '1'), cell('aisle'), cell('seat', '2')],
+    [cell('seat', '3'), cell('aisle'), cell('seat', '4')],
+  ];
+  let modelId: string;
+  let otherId: string;
+
+  beforeAll(async () => {
+    const base = {
+      manufacturer: 'Editmaker',
+      yearOfManufacture: 2024,
+      amenities,
+    };
+    modelId = (
+      await s.bus.createBusModel(
+        {
+          ...base,
+          model: 'EM-Edit',
+          totalSeats: 3,
+          seatLayout: threeSeats,
+        } as unknown as CreateBusModelDTO,
+        ids.admin,
+      )
+    ).id;
+    otherId = (
+      await s.bus.createBusModel(
+        {
+          ...base,
+          model: 'EM-Other',
+          totalSeats: 4,
+          seatLayout: fourSeats,
+        } as unknown as CreateBusModelDTO,
+        ids.admin,
+      )
+    ).id;
+  });
+
+  afterAll(async () => {
+    await prisma.busModel.deleteMany({
+      where: { id: { in: [modelId, otherId] } },
+    });
+  });
+
+  const stored = () =>
+    prisma.busModel.findUniqueOrThrow({ where: { id: modelId } });
+
+  it('a seat count alone must match the stored layout; a layout alone, the stored count', async () => {
+    expect(
+      await errorOf(() =>
+        s.bus.updateBusModel(
+          modelId,
+          { totalSeats: 4 } as unknown as CreateBusModelDTO,
+          ids.admin,
+        ),
+      ),
+    ).toMatchObject({
+      status: 400,
+      message: 'totalSeats is 4 but the layout has 3 seats',
+    });
+    expect(
+      await errorOf(() =>
+        s.bus.updateBusModel(
+          modelId,
+          { seatLayout: fourSeats } as unknown as CreateBusModelDTO,
+          ids.admin,
+        ),
+      ),
+    ).toMatchObject({ status: 400 });
+    expect((await stored()).totalSeats).toBe(3);
+
+    const updated = await s.bus.updateBusModel(
+      modelId,
+      {
+        seatLayout: fourSeats,
+        totalSeats: 4,
+      } as unknown as CreateBusModelDTO,
+      ids.admin,
+    );
+    expect(updated?.totalSeats).toBe(4);
+    expect(updated?.seatLayout).toEqual(fourSeats);
+  });
+
+  it("a rename cannot take another model's name; keeping its own name is fine", async () => {
+    expect(
+      await errorOf(() =>
+        s.bus.updateBusModel(
+          modelId,
+          { model: 'EM-Other' } as unknown as CreateBusModelDTO,
+          ids.admin,
+        ),
+      ),
+    ).toMatchObject({ status: 409 });
+    expect((await stored()).model).toBe('EM-Edit');
+    const same = await s.bus.updateBusModel(
+      modelId,
+      {
+        model: 'EM-Edit',
+        description: 'Refitted',
+      } as unknown as CreateBusModelDTO,
+      ids.admin,
+    );
+    expect(same).toMatchObject({ model: 'EM-Edit', description: 'Refitted' });
+  });
+
+  it('a null description clears it; fields not sent are kept', async () => {
+    const cleared = await s.bus.updateBusModel(
+      modelId,
+      { description: null } as unknown as CreateBusModelDTO,
+      ids.admin,
+    );
+    expect(cleared).toMatchObject({
+      model: 'EM-Edit',
+      manufacturer: 'Editmaker',
+      description: null,
+    });
+  });
+});
+
+describe('Register bus model page: the layout must match the seat count', () => {
+  const cell = (type: string, seatNumber: string | null = null) => ({
+    type,
+    seatNumber,
+  });
+  const layout = [
+    [cell('seat', '1'), cell('aisle'), cell('seat', '2')],
+    [cell('seat', '3'), cell('aisle'), cell('door')],
+  ];
+
+  it('seatLayoutProblem: seats counted, numbered and unique', () => {
+    expect(seatLayoutProblem(layout, 3)).toBeNull();
+    expect(seatLayoutProblem(layout, 4)).toBe(
+      'totalSeats is 4 but the layout has 3 seats',
+    );
+    expect(seatLayoutProblem([[cell('aisle'), cell('door')]], 0)).toBe(
+      'The seat layout has no seats',
+    );
+    expect(seatLayoutProblem([[cell('seat', '1'), cell('seat', ' ')]], 2)).toBe(
+      'Every seat in the layout needs a seat number',
+    );
+    expect(seatLayoutProblem([[cell('seat', '1'), cell('seat', '1')]], 2)).toBe(
+      'Seat number 1 is used more than once in the layout',
+    );
+  });
+
+  it('createBusModel and updateBusModel refuse a layout that does not match; nothing is saved', async () => {
+    const dto = {
+      manufacturer: 'Layoutmaker',
+      model: 'LM-Mismatch',
+      yearOfManufacture: 2025,
+      totalSeats: 45,
+      amenities,
+      seatLayout: layout,
+    } as unknown as CreateBusModelDTO;
+    expect(
+      await errorOf(() => s.bus.createBusModel(dto, ids.admin)),
+    ).toMatchObject({ status: 400 });
+    expect(
+      await prisma.busModel.count({ where: { model: 'LM-Mismatch' } }),
+    ).toBe(0);
+
+    const created = await s.bus.createBusModel(
+      { ...dto, model: 'LM-Match', totalSeats: 3 },
+      ids.admin,
+    );
+    try {
+      expect(created.totalSeats).toBe(3);
+      expect(
+        await errorOf(() =>
+          s.bus.updateBusModel(
+            created.id,
+            {
+              seatLayout: layout,
+              totalSeats: 2,
+            } as unknown as CreateBusModelDTO,
+            ids.admin,
+          ),
+        ),
+      ).toMatchObject({ status: 400 });
+      expect(
+        (await prisma.busModel.findUniqueOrThrow({ where: { id: created.id } }))
+          .totalSeats,
+      ).toBe(3);
+    } finally {
+      await prisma.busModel.delete({ where: { id: created.id } });
+    }
+  });
+});
+
+describe('Manage bus model page: Active / Inactive with a note, recorded in the audit log', () => {
+  let modelId: string;
+  let otherId: string;
+  const busIds: string[] = [];
+  const layout = [[{ type: 'seat', seatNumber: '1' }]];
+
+  beforeAll(async () => {
+    const make = async (model: string) =>
+      (
+        await s.bus.createBusModel(
+          {
+            model,
+            manufacturer: 'Managemaker',
+            yearOfManufacture: 2024,
+            totalSeats: 1,
+            seatLayout: layout,
+            amenities,
+          } as unknown as CreateBusModelDTO,
+          ids.admin,
+        )
+      ).id;
+    modelId = await make('MM-Status');
+    otherId = await make('MM-Other');
+    const bus = await prisma.bus.create({
+      data: {
+        companyId: ids.company1,
+        busModelId: modelId,
+        plateNumber: 'MM-1',
+        busNumber: 'MM-1',
+        createdById: ids.admin,
+      },
+    });
+    busIds.push(bus.id);
+  });
+
+  afterAll(async () => {
+    await prisma.bus.deleteMany({
+      where: {
+        OR: [{ id: { in: busIds } }, { plateNumber: { startsWith: 'MM-' } }],
+      },
+    });
+    await prisma.busModel.deleteMany({
+      where: { id: { in: [modelId, otherId] } },
+    });
+  });
+
+  const enabledOf = async (id: string) =>
+    (await prisma.busModel.findUniqueOrThrow({ where: { id } })).enabled;
+  const auditOf = (id: string) =>
+    prisma.auditLog.findMany({
+      where: { entityType: 'bus_model', entityId: id },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    });
+
+  it('sets Inactive with a note and records who, from, to and the note', async () => {
+    const row = await s.bus.setBusModelStatus(
+      modelId,
+      false,
+      { userId: ids.admin, role: 'SUPER_ADMIN' },
+      '  Superseded by the 2027 model.  ',
+    );
+    expect(row?.enabled).toBe(false);
+    expect(row?.updatedById).toBe(ids.admin);
+    const [entry] = await auditOf(modelId);
+    expect(entry).toMatchObject({
+      action: 'bus_model.status_changed',
+      actorId: ids.admin,
+      actorRole: 'SUPER_ADMIN',
+      companyId: null,
+      details: {
+        enabled: false,
+        previousEnabled: true,
+        note: 'Superseded by the 2027 model.',
+      },
+    });
+  });
+
+  it('the same status without a note is refused (409); with a note it records the note alone', async () => {
+    expect(
+      await errorOf(() => s.bus.setBusModelStatus(modelId, false, ids.admin)),
+    ).toMatchObject({
+      status: 409,
+      message: 'The bus model is already Inactive.',
+    });
+    expect(await auditOf(modelId)).toHaveLength(1);
+    await s.bus.setBusModelStatus(modelId, false, ids.admin, 'Checked again.');
+    const entries = await auditOf(modelId);
+    expect(entries).toHaveLength(2);
+    expect(entries[1].details).toEqual({
+      enabled: false,
+      previousEnabled: false,
+      note: 'Checked again.',
+    });
+    expect(await enabledOf(modelId)).toBe(false);
+  });
+
+  it('an unknown model is 404 and writes nothing', async () => {
+    const unknown = randomUUID();
+    expect(
+      await errorOf(() => s.bus.setBusModelStatus(unknown, true, ids.admin)),
+    ).toMatchObject({ status: 404 });
+    expect(await auditOf(unknown)).toHaveLength(0);
+  });
+
+  it('an inactive model takes no new bus: register, duplicate and move are refused', async () => {
+    const refused = {
+      status: 400,
+      message:
+        'Bus model "MM-Status" is inactive: new buses cannot be registered on it.',
+    };
+    expect(
+      await errorOf(() =>
+        s.bus.create({
+          userId: ids.admin,
+          companyId: ids.company1,
+          bus: {
+            busModelId: modelId,
+            plateNumber: 'MM-2',
+            busNumber: 'MM-2',
+            seatLayout: layout as never,
+          },
+        }),
+      ),
+    ).toMatchObject(refused);
+    expect(
+      await errorOf(() =>
+        s.bus.duplicateBus({
+          userId: ids.admin,
+          companyId: ids.company1,
+          bus: { busId: busIds[0], plateNumber: 'MM-3', busNumber: 'MM-3' },
+        }),
+      ),
+    ).toMatchObject(refused);
+    expect(
+      await errorOf(() =>
+        s.bus.update({
+          id: ids.bus3,
+          userId: ids.admin,
+          companyId: null,
+          bus: { busModelId: modelId } as never,
+        }),
+      ),
+    ).toMatchObject(refused);
+    expect(await prisma.bus.count({ where: { busModelId: modelId } })).toBe(1);
+  });
+
+  it('a bus already on an inactive model keeps working and can still be edited', async () => {
+    const [updated] = await s.bus.update({
+      id: busIds[0],
+      userId: ids.admin,
+      companyId: ids.company1,
+      bus: { busModelId: modelId, busNumber: 'MM-1B' } as never,
+    });
+    expect(updated).toMatchObject({ busModelId: modelId, busNumber: 'MM-1B' });
+  });
+
+  it('an unknown model is 404 when registering a bus', async () => {
+    expect(
+      await errorOf(() =>
+        s.bus.create({
+          userId: ids.admin,
+          companyId: ids.company1,
+          bus: {
+            busModelId: randomUUID(),
+            plateNumber: 'MM-4',
+            busNumber: 'MM-4',
+            seatLayout: layout as never,
+          },
+        }),
+      ),
+    ).toMatchObject({ status: 404, message: 'Bus model not found.' });
+  });
+
+  it('set Active again: new buses are allowed', async () => {
+    await s.bus.setBusModelStatus(modelId, true, ids.admin);
+    const created = await s.bus.create({
+      userId: ids.admin,
+      companyId: ids.company1,
+      bus: {
+        busModelId: modelId,
+        plateNumber: 'MM-5',
+        busNumber: 'MM-5',
+        seatLayout: layout as never,
+      },
+    });
+    expect(created?.busModelId).toBe(modelId);
+  });
+
+  it('the older toggle endpoint is recorded too', async () => {
+    const row = await s.bus.toggleBusModelStatus(otherId, ids.admin);
+    expect(row?.enabled).toBe(false);
+    const [entry] = await auditOf(otherId);
+    expect(entry.details).toEqual({ enabled: false, previousEnabled: true });
+  });
+
+  it('history: changes and notes newest first, then the registration, with names', async () => {
+    const history = await s.bus.busModelStatusHistory(modelId);
+    expect(
+      history.map((h) => [h.action, h.enabled, h.previousEnabled, h.note]),
+    ).toEqual([
+      ['bus_model.status_changed', true, false, null],
+      ['bus_model.status_changed', false, false, 'Checked again.'],
+      [
+        'bus_model.status_changed',
+        false,
+        true,
+        'Superseded by the 2027 model.',
+      ],
+      ['bus_model.created', true, null, null],
+    ]);
+    expect(history[3].id).toBe(`created-${modelId}`);
+    expect(history.every((h) => h.actor?.id === ids.admin)).toBe(true);
+    expect(history[0].actor).toEqual(
+      expect.objectContaining({
+        firstName: expect.any(String),
+        role: expect.any(String),
+      }),
+    );
+    expect(
+      await errorOf(() => s.bus.busModelStatusHistory(randomUUID())),
+    ).toMatchObject({ status: 404 });
+  });
+
+  it('the status endpoints are for a super admin only', () => {
+    for (const name of ['setBusModelStatus', 'busModelStatusHistory']) {
+      const rule = new Reflector().get<unknown>(
+        ACCESS_KEY,
+        Object.getOwnPropertyDescriptor(BusController.prototype, name)
+          ?.value as (...args: never[]) => unknown,
+      );
+      expect(rule).toEqual({
+        realms: ['SYSTEM'],
+        roles: ['SUPER_ADMIN'],
+        mode: 'AND',
+      });
+    }
+  });
+
+  it('the body takes a boolean and an optional trimmed note of at most 500 characters', async () => {
+    const errors = async (body: object) =>
+      (
+        await validate(plainToInstance(UpdateBusModelStatusDto, body), {
+          whitelist: true,
+        })
+      ).map((e) => e.property);
+    expect(await errors({ enabled: false, note: 'ok' })).toEqual([]);
+    expect(await errors({ enabled: true })).toEqual([]);
+    expect(await errors({ enabled: 'no' })).toEqual(['enabled']);
+    expect(await errors({ enabled: true, note: '   ' })).toEqual(['note']);
+    expect(await errors({ enabled: true, note: 'x'.repeat(501) })).toEqual([
+      'note',
+    ]);
   });
 });
