@@ -24,6 +24,18 @@ export function buildPoolConfig(connectionString: string): PoolConfig {
 }
 
 /**
+ * Every transaction's limits, unless a call passes its own. Prisma's default
+ * `maxWait` (2 s) includes getting a connection: after a pause, the pool opens
+ * a new TLS connection to Neon (and Neon may first wake its compute), which
+ * can take longer, and the request failed with P2028 "Unable to start a
+ * transaction in the given time". The booking services already used these.
+ */
+export const DEFAULT_TRANSACTION_OPTIONS = {
+  maxWait: 10_000,
+  timeout: 30_000,
+} as const;
+
+/**
  * The application's single Prisma client (PRISMA_MIGRATION_PLAN.md step 3).
  * Uses the pooled `DB_URL`; migrations use `DIRECT_DB_URL` through prisma.config.ts.
  */
@@ -39,7 +51,10 @@ export class PrismaService
     if (!url) {
       throw new Error('DB_URL is not set');
     }
-    super({ adapter: new PrismaPg(buildPoolConfig(url)) });
+    super({
+      adapter: new PrismaPg(buildPoolConfig(url)),
+      transactionOptions: DEFAULT_TRANSACTION_OPTIONS,
+    });
   }
 
   async onModuleInit(): Promise<void> {

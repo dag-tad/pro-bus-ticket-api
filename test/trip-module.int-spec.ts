@@ -643,7 +643,7 @@ describe('Trip create', () => {
 
   it('a layout with a seat number twice is rejected (400 since F06) and no trip is created', async () => {
     await prisma.$executeRaw`
-      UPDATE buses SET "seatLayout" = ${JSON.stringify([
+      UPDATE buses SET status = 'active', "seatLayout" = ${JSON.stringify([
         [
           { type: 'seat', seatNumber: '1' },
           { type: 'seat', seatNumber: '1' },
@@ -728,7 +728,8 @@ describe('F06: a new trip counts the seats it actually has', () => {
   // Bus 3 uses model 1, whose totalSeats is 4; each test gives it its own layout.
   const setLayout = (seatLayout: unknown) =>
     prisma.$executeRaw`
-      UPDATE buses SET "seatLayout" = ${seatLayout === null ? null : JSON.stringify(seatLayout)}::json
+      UPDATE buses SET status = 'active',
+        "seatLayout" = ${seatLayout === null ? null : JSON.stringify(seatLayout)}::json
       WHERE id = ${ids.bus3}::uuid`;
   const createOnBus3 = (departure: string) =>
     s.create({
@@ -922,5 +923,42 @@ describe('F56: the bus list for trip planning takes its paging as query text', (
     expect((await parse({ page: '1', limit: '10' })).errors).toEqual([
       'departureDate',
     ]);
+  });
+});
+
+describe('Decisions 2026-12-26: only an active bus is put on a new trip', () => {
+  it('a bus in maintenance, inactive or retired is refused with 400 and no trip is created', async () => {
+    await prisma.$executeRaw`
+      UPDATE buses SET "seatLayout" = ${JSON.stringify([
+        [
+          { type: 'seat', seatNumber: '1' },
+          { type: 'seat', seatNumber: '2' },
+        ],
+      ])}::json
+      WHERE id = ${ids.bus3}::uuid`;
+    const before = await prisma.trip.count({ where: { busId: ids.bus3 } });
+    for (const status of ['maintenance', 'inactive', 'retired'] as const) {
+      await prisma.bus.update({ where: { id: ids.bus3 }, data: { status } });
+      expect(
+        await errorOf(() =>
+          s.create({
+            userId: ids.companyAdmin,
+            trip: newTrip({
+              busId: ids.bus3,
+              departureDateTime: '2026-07-01T08:00',
+              arrivalDateTime: '2026-07-01T12:00',
+            }),
+            companyId: ids.company1,
+          }),
+        ),
+      ).toEqual({
+        error: 'BadRequestException',
+        status: 400,
+        message: `Bus 103 is ${status}: only an active bus can be put on a trip.`,
+      });
+    }
+    expect(await prisma.trip.count({ where: { busId: ids.bus3 } })).toBe(
+      before,
+    );
   });
 });

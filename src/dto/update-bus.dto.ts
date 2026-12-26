@@ -1,5 +1,5 @@
-import { ApiProperty } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { Transform, Type } from 'class-transformer';
 import {
   IsUUID,
   IsNotEmpty,
@@ -7,9 +7,15 @@ import {
   IsOptional,
   IsArray,
   ValidateNested,
+  MaxLength,
   IsBoolean,
+  IsIn,
 } from 'class-validator';
 import { SeatCellDTO } from './seat-cell.dto';
+import { BusStatus } from 'src/enums/bus-status.enum';
+
+const trimmed = ({ value }: { value: unknown }) =>
+  typeof value === 'string' ? value.trim() : value;
 
 export class UpdateBusDTO {
   @ApiProperty({
@@ -24,16 +30,20 @@ export class UpdateBusDTO {
     description: 'Plate number',
     example: '3-ET-A12345',
   })
+  @Transform(trimmed)
   @IsString()
   @IsNotEmpty()
+  @MaxLength(32)
   plateNumber: string;
 
   @ApiProperty({
     description: 'Bus number',
     example: '4422',
   })
+  @Transform(trimmed)
   @IsString()
   @IsNotEmpty()
+  @MaxLength(32)
   busNumber: string;
 
   @ApiProperty({
@@ -78,12 +88,23 @@ export class UpdateBusDTO {
   @ValidateNested({ each: true })
   @Type(() => SeatCellDTO)
   seatLayout!: SeatCellDTO[][];
-  
+
   @ApiProperty({
-    description: 'Apply for all',
-    example: 'false',
-    required: false
+    description:
+      "Also give this layout and model to the company's other buses of the bus's current model",
+    example: false,
+    required: false,
   })
+  @IsOptional()
   @IsBoolean()
-  applyForAll: boolean;
+  applyForAll?: boolean;
+
+  @ApiPropertyOptional({
+    description:
+      'New status (decisions 2026-12-26), recorded in the status history; left out keeps it',
+    enum: BusStatus,
+  })
+  @IsOptional()
+  @IsIn(Object.values(BusStatus))
+  status?: BusStatus;
 }

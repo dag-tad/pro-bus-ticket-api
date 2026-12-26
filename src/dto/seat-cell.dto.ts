@@ -8,6 +8,7 @@ import {
   IsIn,
   IsNumber,
   IsOptional,
+  MaxLength,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 
@@ -28,6 +29,7 @@ export class SeatCellDTO {
     required: false,
   })
   @IsString()
+  @MaxLength(8)
   @IsOptional()
   seatNumber!: string | null;
 }

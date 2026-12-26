@@ -10,6 +10,7 @@ import { CreateBusDTO } from 'src/dto/create-bus.dto';
 import { BusStatus } from 'src/enums/bus-status.enum';
 import { PaginationDto } from 'src/dto/pagination.dto';
 import { BusModelListQueryDto } from 'src/dto/bus-model-list-query.dto';
+import { BusListQueryDto } from 'src/dto/bus-list-query.dto';
 import { BusClass } from 'src/enums/bus-class.enum';
 import { FuelType } from 'src/enums/fuel-type.enum';
 import { PaginatedResponse } from 'src/interfaces/paginatedResponse.interface';
@@ -21,6 +22,7 @@ import {
   BusClass as DbBusClass,
   BusStatus as DbBusStatus,
   FuelType as DbFuelType,
+  TripStatus as DbTripStatus,
 } from 'src/generated/prisma/enums';
 import { buildPaginatedResponse, toSkipTake } from 'src/common/pagination';
 import { resolveSort } from 'src/common/sorting';
@@ -221,12 +223,180 @@ export function seatLayoutProblem(
   return null;
 }
 
+type BusLayoutCell = { type: string; seatNumber?: string | number | null };
+
+/**
+ * A bus layout as stored: seat numbers trimmed text on seats, null on every
+ * other cell (aisle, door, ...), so a stray number there is not sold.
+ */
+export function normalizeBusLayout(
+  layout: BusLayoutCell[][],
+): { type: string; seatNumber: string | null }[][] {
+  return layout.map((row) =>
+    row.map((cell) => ({
+      type: cell.type,
+      seatNumber:
+        cell.type === 'seat' &&
+        cell.seatNumber !== null &&
+        cell.seatNumber !== undefined
+          ? String(cell.seatNumber).trim() || null
+          : null,
+    })),
+  );
+}
+
+/** The model's grid when it is stored as rows of cells; null otherwise (older rows). */
+function modelGrid(
+  layout: Prisma.JsonValue | null,
+): { type: string }[][] | null {
+  if (!Array.isArray(layout) || layout.length === 0) return null;
+  if (!layout.every((row) => Array.isArray(row))) return null;
+  return layout as unknown as { type: string }[][];
+}
+
+/**
+ * A bus layout (already normalized) is sellable: every seat has a number, no
+ * number is used twice, and when the model has a grid the bus keeps it cell
+ * for cell (the model fixes the grid; the bus only numbers its seats).
+ * Returns the problem, or null.
+ */
+export function busLayoutProblem(
+  layout: { type: string; seatNumber: string | null }[][],
+  modelLayout: Prisma.JsonValue | null,
+): string | null {
+  const seats = layout.flat().filter((cell) => cell.type === 'seat');
+  if (seats.length === 0) return 'The seat layout has no seats.';
+  const unnumbered = seats.filter((cell) => !cell.seatNumber).length;
+  if (unnumbered > 0) {
+    return unnumbered === 1
+      ? 'A seat has no seat number.'
+      : `${unnumbered} seats have no seat number.`;
+  }
+  const seen = new Set<string>();
+  const repeated = new Set<string>();
+  for (const { seatNumber } of seats) {
+    if (seen.has(seatNumber!)) repeated.add(seatNumber!);
+    seen.add(seatNumber!);
+  }
+  if (repeated.size > 0) {
+    return `Seat number ${[...repeated].join(', ')} is used more than once.`;
+  }
+  const grid = modelGrid(modelLayout);
+  if (
+    grid &&
+    (grid.length !== layout.length ||
+      grid.some(
+        (row, r) =>
+          row.length !== layout[r].length ||
+          row.some((cell, c) => cell?.type !== layout[r][c].type),
+      ))
+  ) {
+    return "The seat layout does not match the bus model's layout.";
+  }
+  return null;
+}
+
+/** `GET /bus/stats`: the caller's fleet (every company for a super admin). */
+export interface BusStats {
+  total: number;
+  byStatus: Record<BusStatus, number>;
+  /** The models the fleet uses, with their bus counts; most buses first. */
+  models: {
+    id: string;
+    manufacturer: string;
+    model: string;
+    yearOfManufacture: number;
+    class: string | null;
+    buses: number;
+  }[];
+}
+
+/**
+ * One line of a bus's status history (`GET /bus/:id/status-history`): its
+ * registration or a status change / note, newest first.
+ */
+export interface BusStatusHistoryEntry {
+  /** The audit entry's id; `created-<bus id>` for a bus registered before 2026-12-26. */
+  id: string;
+  action: 'bus.created' | 'bus.status_changed';
+  status: BusStatus;
+  /** Null for the registration. Equal to `status` for a note alone. */
+  previousStatus: BusStatus | null;
+  note: string | null;
+  at: Date;
+  actor: {
+    id: string;
+    firstName: string;
+    lastName: string;
+    role: string;
+  } | null;
+}
+
+/** A trip of a bus, for its detail and manage pages. */
+export interface BusTrip {
+  id: string;
+  status: string;
+  departureTime: Date;
+  arrivalTime: Date;
+  origin: string;
+  destination: string;
+  totalSeats: number;
+  bookedSeats: number;
+}
+
+/** `GET /bus/:id/trips`: the next and the latest trips of a bus. */
+export interface BusTrips {
+  /** Trips not yet departed and not cancelled or completed. */
+  upcomingCount: number;
+  /** The next ones, soonest first. */
+  upcoming: BusTrip[];
+  /** The latest departed or closed ones, newest first. */
+  recent: BusTrip[];
+}
+
+/** How many trips each list of `GET /bus/:id/trips` returns. */
+const BUS_TRIPS_LIMIT = 5;
+
+/** Trip statuses that still run: a bus on them is committed. */
+const OPEN_TRIP_STATUSES = ['scheduled', 'on_time', 'delayed'] as const;
+
+const busTripSelect = {
+  id: true,
+  status: true,
+  departureTime: true,
+  arrivalTime: true,
+  totalSeats: true,
+  bookedSeats: true,
+  originCity: { select: { cityName: true } },
+  destinationCity: { select: { cityName: true } },
+} satisfies Prisma.TripSelect;
+
+function toBusTrip(
+  row: Prisma.TripGetPayload<{ select: typeof busTripSelect }>,
+): BusTrip {
+  return {
+    id: row.id,
+    status: row.status,
+    departureTime: row.departureTime,
+    arrivalTime: row.arrivalTime,
+    origin: row.originCity.cityName,
+    destination: row.destinationCity.cityName,
+    totalSeats: row.totalSeats,
+    bookedSeats: row.bookedSeats,
+  };
+}
+
+const asBusStatus = (value: unknown): BusStatus | null =>
+  (Object.values(BusStatus) as string[]).includes(value as string)
+    ? (value as BusStatus)
+    : null;
+
 @Injectable()
 export class BusService {
   constructor(private readonly prisma: PrismaService) {}
 
   async findAllBusses(
-    options: PaginationDto,
+    options: PaginationDto & Partial<BusListQueryDto>,
     companyId?: string,
   ): Promise<PaginatedResponse<BusListResponse>> {
     const { page = 1, limit = 10, search, sortBy, sortOrder } = options;
@@ -238,7 +408,7 @@ export class BusService {
     );
 
     // TypeORM searched a `name` column that buses do not have (every search was a
-    // 500); search the plate and bus numbers instead.
+    // 500); search the plate and bus numbers, and the model's name and maker.
     const where: Prisma.BusWhereInput = {
       ...(companyId ? { companyId } : {}),
       ...(search
@@ -246,8 +416,19 @@ export class BusService {
             OR: [
               { plateNumber: { contains: search, mode: 'insensitive' } },
               { busNumber: { contains: search, mode: 'insensitive' } },
+              { model: { model: { contains: search, mode: 'insensitive' } } },
+              {
+                model: {
+                  manufacturer: { contains: search, mode: 'insensitive' },
+                },
+              },
             ],
           }
+        : {}),
+      ...(options.busModelId ? { busModelId: options.busModelId } : {}),
+      ...(options.status ? { status: toDbBusStatus(options.status) } : {}),
+      ...(options.class
+        ? { model: { class: options.class as string as DbBusClass } }
         : {}),
     };
 
@@ -329,6 +510,121 @@ export class BusService {
       include: busDetailInclude,
     });
     return bus && withCompany(bus);
+  }
+
+  /** The buses page's summary: counts by status and the models in use. */
+  async busStats(companyId: string | null): Promise<BusStats> {
+    const where = companyFilter(companyId);
+    const [byStatus, byModel] = await this.prisma.$transaction([
+      this.prisma.bus.groupBy({
+        by: ['status'],
+        where,
+        orderBy: { status: 'asc' },
+        _count: { _all: true },
+      }),
+      this.prisma.bus.groupBy({
+        by: ['busModelId'],
+        where,
+        orderBy: { busModelId: 'asc' },
+        _count: { _all: true },
+      }),
+    ]);
+    const models = await this.prisma.busModel.findMany({
+      where: { id: { in: byModel.map((g) => g.busModelId) } },
+      select: {
+        id: true,
+        manufacturer: true,
+        model: true,
+        yearOfManufacture: true,
+        class: true,
+      },
+    });
+    const countOf = (g: { _count: unknown }) =>
+      (g._count as { _all: number })._all;
+    const busesByModel = new Map(
+      byModel.map((g) => [g.busModelId, countOf(g)]),
+    );
+
+    const statuses = Object.fromEntries(
+      Object.values(BusStatus).map((status) => [status, 0]),
+    ) as Record<BusStatus, number>;
+    for (const group of byStatus) {
+      const status = asBusStatus(group.status);
+      if (status) statuses[status] = countOf(group);
+    }
+
+    return {
+      total: Object.values(statuses).reduce((n, c) => n + c, 0),
+      byStatus: statuses,
+      models: models
+        .map((m) => ({ ...m, buses: busesByModel.get(m.id) ?? 0 }))
+        .sort(
+          (a, b) =>
+            b.buses - a.buses ||
+            `${a.manufacturer} ${a.model}`.localeCompare(
+              `${b.manufacturer} ${b.model}`,
+            ),
+        ),
+    };
+  }
+
+  /**
+   * A bus's next and latest trips. `companyId` is the caller's scope (F16):
+   * another company's bus is not found.
+   */
+  async busTrips(id: string, companyId: string | null): Promise<BusTrips> {
+    await this.scopedBus(id, companyId);
+    const now = new Date();
+    const open = {
+      busId: id,
+      status: { in: [...OPEN_TRIP_STATUSES] as DbTripStatus[] },
+      departureTime: { gte: now },
+    } satisfies Prisma.TripWhereInput;
+    const [upcomingCount, upcoming, recent] = await this.prisma.$transaction([
+      this.prisma.trip.count({ where: open }),
+      this.prisma.trip.findMany({
+        where: open,
+        select: busTripSelect,
+        orderBy: [{ departureTime: 'asc' }, { id: 'asc' }],
+        take: BUS_TRIPS_LIMIT,
+      }),
+      this.prisma.trip.findMany({
+        where: { busId: id, NOT: open },
+        select: busTripSelect,
+        orderBy: [{ departureTime: 'desc' }, { id: 'desc' }],
+        take: BUS_TRIPS_LIMIT,
+      }),
+    ]);
+    return {
+      upcomingCount,
+      upcoming: upcoming.map(toBusTrip),
+      recent: recent.map(toBusTrip),
+    };
+  }
+
+  /** The bus in the caller's scope, or 404. */
+  private async scopedBus(
+    id: string,
+    companyId: string | null,
+  ): Promise<{
+    id: string;
+    companyId: string;
+    status: DbBusStatus;
+    createdAt: Date;
+    createdById: string;
+  }> {
+    const bus = await this.prisma.bus.findFirst({
+      where: { id, ...companyFilter(companyId) },
+      select: {
+        id: true,
+        companyId: true,
+        status: true,
+        createdAt: true,
+        createdById: true,
+      },
+    });
+    if (!bus) throw new NotFoundException(`Bus with ID ${id} not found`);
+    return bus;
   }
 
   /**
@@ -501,33 +797,96 @@ export class BusService {
       }
     }
 
-    const existingBus = await this.prisma.bus.findUnique({
-      where: { plateNumber: _bus.plateNumber },
-      select: { id: true },
+    await this.assertNumbersFree({
+      plateNumber: _bus.plateNumber,
+      busNumber: _bus.busNumber,
+      companyId: company,
     });
-    if (existingBus) {
-      throw new BadRequestException(
-        `Bus with plate number ${_bus.plateNumber} already exists`,
-      );
-    }
 
-    await this.assertModelTakesNewBuses(_bus.busModelId);
+    const model = await this.assertModelTakesNewBuses(_bus.busModelId);
+    const seatLayout = this.checkedLayout(_bus.seatLayout, model.seatLayout);
 
-    const saved = await this.prisma.bus.create({
-      data: {
-        plateNumber: _bus.plateNumber,
-        busNumber: _bus.busNumber,
-        busModelId: _bus.busModelId,
-        seatLayout: json(_bus.seatLayout),
-        status: toDbBusStatus(BusStatus.ACTIVE),
-        // As before, a missing company fails in the database (companyId is NOT NULL).
-        companyId: company as string,
-        createdById: userId,
-      },
-      select: { id: true },
+    const saved = await this.prisma.$transaction(async (tx) => {
+      const row = await tx.bus.create({
+        data: {
+          plateNumber: _bus.plateNumber,
+          busNumber: _bus.busNumber,
+          busModelId: _bus.busModelId,
+          seatLayout,
+          status: toDbBusStatus(BusStatus.ACTIVE),
+          // As before, a missing company fails in the database (companyId is NOT NULL).
+          companyId: company as string,
+          createdById: userId,
+        },
+        select: { id: true, companyId: true },
+      });
+      await recordAudit(tx, {
+        actor: auditActor(userId),
+        action: 'bus.created',
+        entityType: 'bus',
+        entityId: row.id,
+        companyId: row.companyId,
+        details: { busModelId: _bus.busModelId, status: BusStatus.ACTIVE },
+      });
+      return row;
     });
 
     return this.findBusWithModel(saved.id);
+  }
+
+  /**
+   * Decisions 2026-12-26: a plate number is used once on the platform, a bus
+   * number once within a company (letter case and surrounding spaces ignored).
+   * `exceptId` is the bus being edited.
+   */
+  private async assertNumbersFree(numbers: {
+    plateNumber?: string;
+    busNumber?: string;
+    companyId: string | null;
+    exceptId?: string;
+  }): Promise<void> {
+    const { plateNumber, busNumber, companyId, exceptId } = numbers;
+    const notSelf = exceptId ? { id: { not: exceptId } } : {};
+    if (plateNumber !== undefined) {
+      const plate = await this.prisma.bus.findFirst({
+        where: {
+          plateNumber: { equals: plateNumber.trim(), mode: 'insensitive' },
+          ...notSelf,
+        },
+        select: { id: true },
+      });
+      if (plate) {
+        throw new BadRequestException(
+          `Bus with plate number ${plateNumber} already exists`,
+        );
+      }
+    }
+    if (busNumber !== undefined && companyId) {
+      const number = await this.prisma.bus.findFirst({
+        where: {
+          companyId,
+          busNumber: { equals: busNumber.trim(), mode: 'insensitive' },
+          ...notSelf,
+        },
+        select: { id: true },
+      });
+      if (number) {
+        throw new BadRequestException(
+          `Bus number ${busNumber} is already used by another bus of the company`,
+        );
+      }
+    }
+  }
+
+  /** The layout as stored, or 400 when it cannot be sold (see busLayoutProblem). */
+  private checkedLayout(
+    layout: BusLayoutCell[][],
+    modelLayout: Prisma.JsonValue | null,
+  ): Prisma.InputJsonValue {
+    const normalized = normalizeBusLayout(json(layout) as BusLayoutCell[][]);
+    const problem = busLayoutProblem(normalized, modelLayout);
+    if (problem) throw new BadRequestException(problem);
+    return normalized as Prisma.InputJsonValue;
   }
 
   async update(data: {
@@ -558,29 +917,86 @@ export class BusService {
     // id, updated this model's buses in every company).
     const scopeCompanyId = existingBus.companyId;
 
-    // Moving buses to another model adds buses to it; staying on an inactive one is fine.
-    if (busModelId && busModelId !== existingBus.busModelId) {
-      await this.assertModelTakesNewBuses(busModelId);
-    }
+    await this.assertNumbersFree({
+      plateNumber,
+      busNumber,
+      companyId: scopeCompanyId,
+      exceptId: id,
+    });
 
-    const layout = seatLayout === undefined ? undefined : json(seatLayout);
-    await this.prisma.$transaction([
-      ...(applyForAll
-        ? [
-            this.prisma.bus.updateMany({
-              where: {
-                busModelId: existingBus.busModelId,
-                companyId: scopeCompanyId,
-              },
-              data: { seatLayout: layout, busModelId },
-            }),
-          ]
+    // Moving buses to another model adds buses to it; staying on an inactive one is fine.
+    const targetModelId = busModelId ?? existingBus.busModelId;
+    const model =
+      targetModelId !== existingBus.busModelId
+        ? await this.assertModelTakesNewBuses(targetModelId)
+        : await this.prisma.busModel.findUnique({
+            where: { id: targetModelId },
+            select: { seatLayout: true },
+          });
+
+    const layout =
+      seatLayout === undefined
+        ? undefined
+        : this.checkedLayout(seatLayout, model?.seatLayout ?? null);
+    const previousStatus = asBusStatus(existingBus.status);
+    const statusChanged =
+      bus.status !== undefined && bus.status !== previousStatus;
+    const changed = [
+      ...(plateNumber !== undefined && plateNumber !== existingBus.plateNumber
+        ? ['plateNumber']
         : []),
-      this.prisma.bus.updateMany({
+      ...(busNumber !== undefined && busNumber !== existingBus.busNumber
+        ? ['busNumber']
+        : []),
+      ...(targetModelId !== existingBus.busModelId ? ['busModelId'] : []),
+      ...(layout !== undefined &&
+      JSON.stringify(layout) !== JSON.stringify(existingBus.seatLayout)
+        ? ['seatLayout']
+        : []),
+    ];
+
+    await this.prisma.$transaction(async (tx) => {
+      if (applyForAll) {
+        await tx.bus.updateMany({
+          where: {
+            busModelId: existingBus.busModelId,
+            companyId: scopeCompanyId,
+          },
+          data: { seatLayout: layout, busModelId, updatedById: userId },
+        });
+      }
+      await tx.bus.updateMany({
         where: { id },
-        data: { seatLayout: layout, plateNumber, busNumber, busModelId },
-      }),
-    ]);
+        data: {
+          seatLayout: layout,
+          plateNumber,
+          busNumber,
+          busModelId,
+          ...(statusChanged ? { status: toDbBusStatus(bus.status!) } : {}),
+          updatedById: userId,
+        },
+      });
+      if (changed.length > 0 || applyForAll) {
+        await recordAudit(tx, {
+          actor: auditActor(userId),
+          action: 'bus.updated',
+          entityType: 'bus',
+          entityId: id,
+          companyId: scopeCompanyId,
+          details: { changed, applyForAll: applyForAll || undefined },
+        });
+      }
+      if (statusChanged) {
+        await recordAudit(tx, {
+          actor: auditActor(userId),
+          action: 'bus.status_changed',
+          entityType: 'bus',
+          entityId: id,
+          companyId: scopeCompanyId,
+          details: { status: bus.status, previousStatus },
+        });
+      }
+    });
 
     return this.prisma.bus.findMany({ where: { id } });
   }
@@ -624,28 +1040,47 @@ export class BusService {
       throw new NotFoundException(`Source bus not found.`);
     }
 
-    if (
-      source.plateNumber === _bus.plateNumber ||
-      source.busNumber === _bus.busNumber
-    ) {
-      throw new BadRequestException(`Duplicate bus number or plate number`);
-    }
+    const targetCompanyId = company ?? source.companyId;
+    // Decisions 2026-12-26: the copy has its own plate and bus number (it took
+    // the source's bus number before) and the status asked for (always active before).
+    await this.assertNumbersFree({
+      plateNumber: _bus.plateNumber,
+      busNumber: _bus.busNumber,
+      companyId: targetCompanyId,
+    });
 
     await this.assertModelTakesNewBuses(source.busModelId);
+    const status = _bus.status ?? BusStatus.ACTIVE;
 
-    const saved = await this.prisma.bus.create({
-      data: {
-        plateNumber: _bus.plateNumber,
-        // Kept as before: the copy takes the source's bus number, not the requested one.
-        busNumber: source.busNumber,
-        busModelId: source.busModelId,
-        seatLayout:
-          source.seatLayout === null ? Prisma.DbNull : json(source.seatLayout),
-        status: toDbBusStatus(BusStatus.ACTIVE),
-        companyId: company ?? source.companyId,
-        createdById: userId,
-      },
-      select: { id: true },
+    const saved = await this.prisma.$transaction(async (tx) => {
+      const row = await tx.bus.create({
+        data: {
+          plateNumber: _bus.plateNumber,
+          busNumber: _bus.busNumber,
+          busModelId: source.busModelId,
+          seatLayout:
+            source.seatLayout === null
+              ? Prisma.DbNull
+              : json(source.seatLayout),
+          status: toDbBusStatus(status),
+          companyId: targetCompanyId,
+          createdById: userId,
+        },
+        select: { id: true },
+      });
+      await recordAudit(tx, {
+        actor: auditActor(userId),
+        action: 'bus.created',
+        entityType: 'bus',
+        entityId: row.id,
+        companyId: targetCompanyId,
+        details: {
+          busModelId: source.busModelId,
+          status,
+          duplicatedFrom: source.id,
+        },
+      });
+      return row;
     });
 
     return this.findBusWithModel(saved.id);
@@ -900,10 +1335,12 @@ export class BusService {
    * Decisions 2026-12-25: no new bus on an inactive model (registering,
    * duplicating, or moving a bus to it). Buses already on it are unchanged.
    */
-  private async assertModelTakesNewBuses(busModelId: string): Promise<void> {
+  private async assertModelTakesNewBuses(
+    busModelId: string,
+  ): Promise<{ seatLayout: Prisma.JsonValue | null }> {
     const model = await this.prisma.busModel.findUnique({
       where: { id: busModelId },
-      select: { model: true, enabled: true },
+      select: { model: true, enabled: true, seatLayout: true },
     });
     if (!model) {
       throw new NotFoundException('Bus model not found.');
@@ -913,35 +1350,131 @@ export class BusService {
         `Bus model "${model.model}" is inactive: new buses cannot be registered on it.`,
       );
     }
+    return model;
   }
 
+  /**
+   * Decisions 2026-12-26: any status may follow any other (Retired is not
+   * final); a bus that is not active is not put on new trips, and trips
+   * already scheduled on it are unchanged. The change and its optional note
+   * go to the status history. The same status again records the note alone,
+   * and without a note it is refused, so the history has no empty entries.
+   */
   async toggleBusStatus(
     id: string,
-    userId: string,
+    actor: UserRef,
     status: BusStatus,
     companyId: string | null = null,
+    note?: string,
   ): Promise<BusRow | null> {
+    const userId = userIdOf(actor);
     if (!(await this.userExists(userId))) {
       throw new NotFoundException(`Invalid user`);
     }
+    const reason = note?.trim() || undefined;
 
-    // Scoped to the caller's company (F16).
-    const bus = await this.prisma.bus.findFirst({
-      where: { id, ...companyFilter(companyId) },
-      select: { id: true },
+    await this.prisma.$transaction(async (tx) => {
+      // Locked, so the recorded previous status is the one this change replaced.
+      const [row] = await tx.$queryRaw<{ status: string; companyId: string }[]>`
+        SELECT status::text AS status, "companyId" FROM buses
+        WHERE id = ${id}::uuid FOR UPDATE`;
+      // Scoped to the caller's company (F16).
+      if (!row || (companyId && row.companyId !== companyId)) {
+        throw new NotFoundException(`Bus with ID ${id} not found`);
+      }
+      const previousStatus = asBusStatus(row.status);
+      if (status === previousStatus && !reason) {
+        throw new ConflictException(`The bus is already ${status}.`);
+      }
+      if (status !== previousStatus) {
+        await tx.bus.update({
+          where: { id },
+          data: { status: toDbBusStatus(status), updatedById: userId },
+        });
+      }
+      await recordAudit(tx, {
+        actor: auditActor(actor),
+        action: 'bus.status_changed',
+        entityType: 'bus',
+        entityId: id,
+        companyId: row.companyId,
+        details: { status, previousStatus, note: reason },
+      });
     });
-    if (!bus) {
-      throw new NotFoundException(`Bus with ID ${id} not found`);
-    }
-
-    const result = await this.prisma.bus.updateMany({
-      where: { id },
-      data: { status: toDbBusStatus(status), updatedById: userId },
-    });
-    if (result.count === 0) {
-      throw new NotFoundException(`Bus with ID ${id} not found`);
-    }
 
     return this.prisma.bus.findUnique({ where: { id } });
+  }
+
+  /**
+   * The Manage Bus page's history, newest first: up to 50 status changes and
+   * notes, then the bus's registration. A bus registered before 2026-12-26
+   * has no registration entry in the audit log; its row stands in for it
+   * (such buses were always registered active).
+   */
+  async busStatusHistory(
+    id: string,
+    companyId: string | null,
+  ): Promise<BusStatusHistoryEntry[]> {
+    const bus = await this.scopedBus(id, companyId);
+    const entries = await this.prisma.auditLog.findMany({
+      where: {
+        entityType: 'bus',
+        entityId: id,
+        action: { in: ['bus.status_changed', 'bus.created'] },
+      },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: STATUS_HISTORY_LIMIT + 1,
+      select: {
+        id: true,
+        action: true,
+        actorId: true,
+        createdAt: true,
+        details: true,
+      },
+    });
+
+    const actorIds = [
+      ...new Set([
+        bus.createdById,
+        ...entries.flatMap((e) => (e.actorId ? [e.actorId] : [])),
+      ]),
+    ];
+    const actors = await this.prisma.user.findMany({
+      where: { id: { in: actorIds } },
+      select: { id: true, firstName: true, lastName: true, role: true },
+    });
+    const actorById = new Map(actors.map((a) => [a.id, a]));
+    const actorOf = (actorId: string | null) =>
+      (actorId && actorById.get(actorId)) || null;
+
+    const history: BusStatusHistoryEntry[] = entries.map((entry) => {
+      const details = (
+        entry.details && typeof entry.details === 'object' ? entry.details : {}
+      ) as Record<string, unknown>;
+      const created = entry.action === 'bus.created';
+      return {
+        id: entry.id,
+        action: created ? 'bus.created' : 'bus.status_changed',
+        status: asBusStatus(details.status) ?? BusStatus.ACTIVE,
+        previousStatus: created ? null : asBusStatus(details.previousStatus),
+        note: typeof details.note === 'string' ? details.note : null,
+        at: entry.createdAt,
+        actor: actorOf(entry.actorId),
+      };
+    });
+
+    const changes = history
+      .filter((e) => e.action === 'bus.status_changed')
+      .slice(0, STATUS_HISTORY_LIMIT);
+    const registration = history.find((e) => e.action === 'bus.created') ?? {
+      id: `created-${id}`,
+      action: 'bus.created' as const,
+      status: BusStatus.ACTIVE,
+      previousStatus: null,
+      note: null,
+      at: bus.createdAt,
+      actor: actorOf(bus.createdById),
+    };
+    return [...changes, registration];
   }
 }

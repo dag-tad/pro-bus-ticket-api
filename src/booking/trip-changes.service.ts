@@ -18,7 +18,7 @@ import { parsePlatformDateTime } from 'src/common/ethiopian-time';
 import { TripStatus } from 'src/enums/trip-status.enum';
 import { UpdateTripDto } from 'src/dto/update-trip.dto';
 import { BlockSeatsDto } from 'src/dto/seat-block.dto';
-import { seatNumbersOf } from 'src/trip/trip.service';
+import { assertBusTakesNewTrips, seatNumbersOf } from 'src/trip/trip.service';
 import { OutboxItem, deliverQueued, queueSms } from 'src/notification/outbox';
 import { formatDateTime } from 'src/util/format-date';
 import { SeatInventoryService } from './seat-inventory.service';
@@ -296,11 +296,17 @@ export class TripChangesService {
       if (dto.busId !== undefined && dto.busId !== trip.busId) {
         const bus = await tx.bus.findFirst({
           where: { id: dto.busId, companyId: trip.companyId },
-          select: { id: true, seatLayout: true },
+          select: {
+            id: true,
+            seatLayout: true,
+            busNumber: true,
+            status: true,
+          },
         });
         if (!bus) {
           throw new NotFoundException(`Bus with id = ${dto.busId} not found`);
         }
+        assertBusTakesNewTrips(bus);
         await this.seatInventory.changeLayout(
           tx,
           tripId,

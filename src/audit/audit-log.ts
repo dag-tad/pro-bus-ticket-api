@@ -41,6 +41,9 @@ export const AUDIT_ACTIONS = [
   'trip.completed',
   'trip.deleted',
   'bus_model.status_changed',
+  'bus.created',
+  'bus.updated',
+  'bus.status_changed',
   'city.updated',
   'terminal.created',
   'terminal.updated',
@@ -60,6 +63,7 @@ export const AUDIT_ENTITY_TYPES = [
   'refund',
   'trip',
   'bus_model',
+  'bus',
   'city',
   'terminal',
 ] as const;

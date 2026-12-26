@@ -874,10 +874,10 @@ exports[`BusService writes createBusModel: returns the saved model with its crea
 }
 `;
 
-exports[`BusService writes duplicateBus: copies the source (including its bus number) 1`] = `
+exports[`BusService writes duplicateBus: copies the source's model and layout, with the entered bus number (decisions 2026-12-26) 1`] = `
 {
   "busModelId": "<model1>",
-  "busNumber": "201",
+  "busNumber": "900",
   "company": {
     "city": "Addis Ababa",
     "commissionType": "percentage",
@@ -1008,7 +1008,7 @@ exports[`BusService writes duplicateBus: errors and the missing source id 4`] = 
 exports[`BusService writes duplicateBus: errors and the missing source id 5`] = `
 {
   "error": "BadRequestException",
-  "message": "Duplicate bus number or plate number",
+  "message": "Bus with plate number AA-2 already exists",
   "status": 400,
 }
 `;
@@ -1016,7 +1016,7 @@ exports[`BusService writes duplicateBus: errors and the missing source id 5`] = 
 exports[`BusService writes duplicateBus: errors and the missing source id 6`] = `
 {
   "error": "BadRequestException",
-  "message": "Duplicate bus number or plate number",
+  "message": "Bus number 201 is already used by another bus of the company",
   "status": 400,
 }
 `;
@@ -1154,6 +1154,7 @@ exports[`BusService writes update: applyForAll changes every company bus of the 
     ],
     "status": "active",
     "updatedAt": "<date>",
+    "updatedById": "<admin>",
   },
 ]
 `;

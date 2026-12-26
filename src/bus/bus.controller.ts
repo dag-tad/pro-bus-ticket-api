@@ -18,6 +18,9 @@ import {
   BusModelUsage,
   BusRow,
   BusService,
+  BusStats,
+  BusStatusHistoryEntry,
+  BusTrips,
 } from './bus.service';
 import { AccessGuard } from '../auth/guard/access.guard';
 import { AccessTokenJWTGuard } from '../auth/guard/access-token-jwt.guard';
@@ -38,7 +41,7 @@ import {
   type AuthUser,
   CurrentUser,
 } from 'src/decorators/current-user.decorator';
-import { PaginationDto } from 'src/dto/pagination.dto';
+import { BusListQueryDto } from 'src/dto/bus-list-query.dto';
 import { BusModelListQueryDto } from 'src/dto/bus-model-list-query.dto';
 import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
 import { DuplicateBusDTO } from 'src/dto/duplicate-bus.dto';
@@ -168,7 +171,10 @@ export class BusController {
     return this.busService.updateBusModel(id, model, userId);
   }
 
-  @ApiOperation({ summary: 'fetch bus models' })
+  @ApiOperation({
+    summary:
+      'Fetch buses: search by bus or plate number, model or maker; filter by model, class and status',
+  })
   @RequireAccess(
     [REALM.SYSTEM, REALM.TRANSPORT_COMPANY],
     [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
@@ -176,12 +182,63 @@ export class BusController {
   @Get('paginate')
   async findAllBusses(
     @CurrentUser() user: AuthUser,
-    @Query(new NormalizeQueryPipe()) options: PaginationDto,
+    @Query(new NormalizeQueryPipe()) options: BusListQueryDto,
   ) {
     return await this.busService.findAllBusses(
       options,
       user.companyId ?? undefined,
     );
+  }
+
+  @ApiOperation({
+    summary:
+      "The fleet summary: buses by status and the models in use (the caller's company; every company for a super admin)",
+  })
+  @RequireAccess(
+    [REALM.SYSTEM, REALM.TRANSPORT_COMPANY],
+    [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
+  )
+  @Get('stats')
+  async busStats(@CurrentUser() user: ScopeActor): Promise<{ data: BusStats }> {
+    return { data: await this.busService.busStats(companyScopeOf(user)) };
+  }
+
+  @ApiOperation({
+    summary:
+      "A bus's status history, newest first: status changes and notes, then its registration",
+  })
+  @ApiParam({ name: 'id', description: 'Bus id', type: String })
+  @ApiResponse({ status: 404, description: 'Bus not found.' })
+  @RequireAccess(
+    [REALM.SYSTEM, REALM.TRANSPORT_COMPANY],
+    [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
+  )
+  @Get(':id/status-history')
+  async busStatusHistory(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: ScopeActor,
+  ): Promise<{ data: BusStatusHistoryEntry[] }> {
+    return {
+      data: await this.busService.busStatusHistory(id, companyScopeOf(user)),
+    };
+  }
+
+  @ApiOperation({
+    summary:
+      "A bus's next trips (with their count) and its latest departed or closed trips",
+  })
+  @ApiParam({ name: 'id', description: 'Bus id', type: String })
+  @ApiResponse({ status: 404, description: 'Bus not found.' })
+  @RequireAccess(
+    [REALM.SYSTEM, REALM.TRANSPORT_COMPANY],
+    [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
+  )
+  @Get(':id/trips')
+  async busTrips(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: ScopeActor,
+  ): Promise<{ data: BusTrips }> {
+    return { data: await this.busService.busTrips(id, companyScopeOf(user)) };
   }
 
   @ApiOperation({ summary: 'fetch bus models' })
@@ -330,8 +387,16 @@ export class BusController {
     [REALM.SYSTEM, REALM.TRANSPORT_COMPANY],
     [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
   )
-  @ApiOperation({ summary: 'Toggle bus status' })
+  @ApiOperation({
+    summary:
+      'Set a bus status, with an optional reason / audit note. A bus that is not active is not put on new trips.',
+  })
   @ApiParam({ name: 'id', description: 'Bus id', type: String })
+  @ApiBody({ type: UpdateBusStatusDto })
+  @ApiResponse({
+    status: 409,
+    description: 'The bus already has this status and no note was sent.',
+  })
   @ApiResponse({
     status: 200,
     description: 'Bus status changed successfully.',
@@ -348,9 +413,10 @@ export class BusController {
   ): Promise<{ data: BusRow }> {
     const result = await this.busService.toggleBusStatus(
       id,
-      user.userId,
+      { userId: user.userId, role: user.role },
       data.status,
       companyScopeOf(user),
+      data.note,
     );
 
     if (!result) {

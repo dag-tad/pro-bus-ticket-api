@@ -86,6 +86,22 @@ export type TripListItem = ReturnType<typeof formatTripRelations<TripListRow>>;
  * and its seat counters both come from this list (audit F06), so it must be
  * usable: at least one seat and no seat number twice (400 otherwise).
  */
+/**
+ * Decisions 2026-12-26: only an active bus is put on a new trip (created, or
+ * swapped onto an existing one). Trips already scheduled on a bus that later
+ * leaves service are unchanged.
+ */
+export function assertBusTakesNewTrips(bus: {
+  busNumber: string;
+  status: string;
+}): void {
+  if (bus.status !== 'active') {
+    throw new BadRequestException(
+      `Bus ${bus.busNumber} is ${bus.status}: only an active bus can be put on a trip.`,
+    );
+  }
+}
+
 export function seatNumbersOf(seatLayout: Prisma.JsonValue): string[] {
   const rows: unknown[] = Array.isArray(seatLayout) ? seatLayout : [];
   const seatNumbers: string[] = [];
@@ -387,6 +403,7 @@ export class TripService {
     if (!existingBus) {
       throw new NotFoundException(`Bus with id = ${_trip.busId} not found`);
     }
+    assertBusTakesNewTrips(existingBus);
 
     const existingDriver = _trip.driverId
       ? await this.prisma.driver.findFirst({

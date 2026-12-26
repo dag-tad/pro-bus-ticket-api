@@ -25,6 +25,10 @@ import { CreateBusModelDTO } from 'src/dto/bus-model.dto';
 import { UpdateBusModelStatusDto } from 'src/dto/update-bus-model-status.dto';
 import { CreateRouteDto, RouteStopDto } from 'src/dto/create-route.dto';
 import { SeatCellDTO } from 'src/dto/seat-cell.dto';
+import { DuplicateBusDTO } from 'src/dto/duplicate-bus.dto';
+import { UpdateBusDTO } from 'src/dto/update-bus.dto';
+import { UpdateBusStatusDto } from 'src/dto/update-bus-status.dto';
+import { BusListQueryDto } from 'src/dto/bus-list-query.dto';
 import { BusStatus } from 'src/enums/bus-status.enum';
 import { BusClass } from 'src/enums/bus-class.enum';
 import { FuelType } from 'src/enums/fuel-type.enum';
@@ -156,6 +160,18 @@ const layoutA = [
     { type: 'seat', seatNumber: '1' },
     { type: 'aisle', seatNumber: null },
     { type: 'seat', seatNumber: '2' },
+  ],
+];
+/** Model 1's grid with other seat numbers. */
+const layoutA2 = [
+  [
+    { type: 'driver', seatNumber: null },
+    { type: 'door', seatNumber: null },
+  ],
+  [
+    { type: 'seat', seatNumber: '1A' },
+    { type: 'aisle', seatNumber: null },
+    { type: 'seat', seatNumber: '1B' },
   ],
 ];
 const layoutB = [
@@ -447,7 +463,7 @@ describe('BusService writes', () => {
     }
   });
 
-  it('duplicateBus: copies the source (including its bus number)', async () => {
+  it("duplicateBus: copies the source's model and layout, with the entered bus number (decisions 2026-12-26)", async () => {
     // Since F16b the copy stays in the source's company (bus2 is company2's).
     const dup = await s.bus.duplicateBus({
       userId: ids.admin,
@@ -852,21 +868,23 @@ describe('Changes made during the Prisma port (step 4b)', () => {
         busModelId: ids.model1,
         plateNumber: 'AA-2',
         busNumber: '201',
-        seatLayout: layoutB as never,
+        seatLayout: layoutA2 as never,
         applyForAll: true,
       },
     });
-    expect(await busSubset(ids.bus2)).toMatchObject({ seatLayout: layoutB });
+    expect(await busSubset(ids.bus2)).toMatchObject({
+      seatLayout: norm(layoutA2),
+    });
     const bus3 = (await busSubset(ids.bus3)) as Row;
     expect(bus3.busModelId).toBe('<model1>');
-    expect(bus3.seatLayout).not.toEqual(layoutB);
+    expect(bus3.seatLayout).not.toEqual(norm(layoutA2));
   });
 
   it('request DTO instances are stored as plain JSON', async () => {
-    const cell = Object.assign(new SeatCellDTO(), {
-      type: 'seat',
-      seatNumber: '1',
-    });
+    // Model 1's grid, as DTO instances.
+    const cells = layoutA.map((row) =>
+      row.map((cell) => Object.assign(new SeatCellDTO(), cell)),
+    );
     const stop = Object.assign(new RouteStopDto(), {
       cityName: 'Ziway',
       distanceFromOrigin: 160,
@@ -878,10 +896,10 @@ describe('Changes made during the Prisma port (step 4b)', () => {
         busModelId: ids.model1,
         plateNumber: 'AA-20',
         busNumber: '120',
-        seatLayout: [[cell]],
+        seatLayout: cells as never,
       },
     });
-    expect(bus?.seatLayout).toEqual([[{ type: 'seat', seatNumber: '1' }]]);
+    expect(bus?.seatLayout).toEqual(layoutA);
     const route = (await s.route.create({
       userId: ids.admin,
       companyId: ids.company1,
@@ -1888,5 +1906,477 @@ describe('Manage bus model page: Active / Inactive with a note, recorded in the 
     expect(await errors({ enabled: true, note: 'x'.repeat(501) })).toEqual([
       'note',
     ]);
+  });
+});
+
+// ---------------------------------------------------------------- company buses pages
+
+describe('Company buses pages (decisions 2026-12-26)', () => {
+  const c3 = randomUUID();
+  const c4 = randomUUID();
+  const m3 = randomUUID(); // a grid of 4 seats
+  const m4 = randomUUID(); // no grid stored
+  const driverUser = randomUUID();
+  const driver = randomUUID();
+  const route = randomUUID();
+  const grid = [
+    [{ type: 'driver' }, { type: 'door' }],
+    [{ type: 'seat' }, { type: 'aisle' }, { type: 'seat' }],
+    [{ type: 'seat' }, { type: 'aisle' }, { type: 'seat' }],
+  ];
+  const numbered = (...numbers: (string | null)[]) => {
+    let i = 0;
+    return grid.map((row) =>
+      row.map((cell) => ({
+        type: cell.type,
+        seatNumber: cell.type === 'seat' ? numbers[i++] : null,
+      })),
+    );
+  };
+  const four = () => numbered('1A', '1B', '2A', '2B');
+  const register = (
+    companyId: string,
+    plateNumber: string,
+    busNumber: string,
+    seatLayout: unknown = four(),
+    busModelId = m3,
+  ) =>
+    s.bus.create({
+      userId: ids.admin,
+      companyId,
+      bus: {
+        busModelId,
+        plateNumber,
+        busNumber,
+        seatLayout: seatLayout as never,
+      },
+    });
+  const statusOf = async (id: string) =>
+    (await prisma.bus.findUniqueOrThrow({ where: { id } })).status;
+
+  beforeAll(async () => {
+    for (const [id, name, lic] of [
+      [c3, 'Abay Buses', 'LIC-B3'],
+      [c4, 'Zemen Buses', 'LIC-B4'],
+    ]) {
+      await prisma.$executeRaw`
+        INSERT INTO transport_companies (id, "licenseNumber", name, "phoneNumber", region, city,
+                                         status, "commissionValue", settings, "createdAt", "updatedAt")
+        VALUES (${id}::uuid, ${lic}, ${name}, '0911111112', 'Addis Ababa', 'Addis Ababa',
+                'ACTIVE', 7.5, '{}'::json, ${day(1)}, ${day(1)})`;
+    }
+    await prisma.$executeRaw`
+      INSERT INTO bus_models (id, model, manufacturer, "yearOfManufacture", "totalSeats", class,
+                              "fuelType", "seatLayout", enabled, "createdById", "createdAt", "updatedAt")
+      VALUES (${m3}::uuid, 'ZK6122', 'Yutong', 2024, 4, 'vip', 'diesel',
+              ${JSON.stringify(grid)}::json, true, ${ids.admin}::uuid, ${day(1)}, ${day(1)}),
+             (${m4}::uuid, 'KLQ6129', 'Higer', 2022, 4, 'standard', 'diesel',
+              NULL, true, ${ids.admin}::uuid, ${day(1)}, ${day(1)})`;
+  });
+
+  it('register: seat numbers are trimmed and only seats keep one; a layout that cannot be sold is 400', async () => {
+    const layout = numbered(' 1A ', '1B', '2A', '2B');
+    (layout[0][1] as { seatNumber: string | null }).seatNumber = 'X';
+    const bus = await register(c3, 'BB-1', '001', layout);
+    expect(bus?.seatLayout).toEqual(four());
+
+    for (const [bad, message] of [
+      [numbered('1A', '', '2A', '2B'), 'A seat has no seat number.'],
+      [numbered('1A', null, null, '2B'), '2 seats have no seat number.'],
+      [
+        numbered('1A', '1A', '2A', '2B'),
+        'Seat number 1A is used more than once.',
+      ],
+      [
+        [[{ type: 'seat', seatNumber: '1' }]],
+        "The seat layout does not match the bus model's layout.",
+      ],
+      [
+        [[{ type: 'aisle', seatNumber: null }]],
+        'The seat layout has no seats.',
+      ],
+    ] as const) {
+      expect(await errorOf(() => register(c3, 'BB-X', '0XX', bad))).toEqual({
+        error: 'BadRequestException',
+        status: 400,
+        message,
+      });
+    }
+    // A model without a stored grid takes any sellable layout.
+    expect(
+      (
+        await register(
+          c3,
+          'BB-5',
+          '005',
+          [[{ type: 'seat', seatNumber: '1' }]],
+          m4,
+        )
+      )?.busModelId,
+    ).toBe(m4);
+    expect(await prisma.bus.count({ where: { plateNumber: 'BB-X' } })).toBe(0);
+  });
+
+  it('plate numbers are unique everywhere, bus numbers within a company; letter case is ignored', async () => {
+    expect(await errorOf(() => register(c4, 'bb-1', '009'))).toEqual({
+      error: 'BadRequestException',
+      status: 400,
+      message: 'Bus with plate number bb-1 already exists',
+    });
+    expect(await errorOf(() => register(c3, 'BB-2', '001'))).toEqual({
+      error: 'BadRequestException',
+      status: 400,
+      message: 'Bus number 001 is already used by another bus of the company',
+    });
+    // Another company may use the same bus number.
+    const other = await register(c4, 'BB-3', '001');
+    expect(other?.companyId).toBe(c4);
+
+    const own = (
+      await prisma.bus.findFirstOrThrow({ where: { plateNumber: 'BB-1' } })
+    ).id;
+    const edit = (bus: Partial<UpdateBusDTO>) =>
+      s.bus.update({
+        id: own,
+        userId: ids.admin,
+        companyId: c3,
+        bus: {
+          busModelId: m3,
+          plateNumber: 'BB-1',
+          busNumber: '001',
+          seatLayout: four() as never,
+          ...bus,
+        },
+      });
+    // Keeping its own numbers is fine.
+    expect((await edit({}))[0]).toMatchObject({
+      busNumber: '001',
+      updatedById: ids.admin,
+    });
+    expect(await errorOf(() => edit({ busNumber: '005' }))).toMatchObject({
+      status: 400,
+      message: 'Bus number 005 is already used by another bus of the company',
+    });
+    expect(await errorOf(() => edit({ plateNumber: 'BB-3' }))).toMatchObject({
+      status: 400,
+      message: 'Bus with plate number BB-3 already exists',
+    });
+  });
+
+  it('duplicate: the entered bus number and status, the source model and layout', async () => {
+    const source = await prisma.bus.findFirstOrThrow({
+      where: { plateNumber: 'BB-1' },
+    });
+    const copy = await s.bus.duplicateBus({
+      userId: ids.admin,
+      companyId: c3,
+      bus: {
+        busId: source.id,
+        plateNumber: 'BB-4',
+        busNumber: '002',
+        status: BusStatus.MAINTENANCE,
+      },
+    });
+    expect(copy).toMatchObject({
+      busNumber: '002',
+      plateNumber: 'BB-4',
+      status: 'maintenance',
+      busModelId: m3,
+      companyId: c3,
+      seatLayout: four(),
+    });
+    expect(
+      await errorOf(() =>
+        s.bus.duplicateBus({
+          userId: ids.admin,
+          companyId: c3,
+          bus: { busId: source.id, plateNumber: 'BB-6', busNumber: '002' },
+        }),
+      ),
+    ).toMatchObject({
+      status: 400,
+      message: 'Bus number 002 is already used by another bus of the company',
+    });
+    // Another company's bus is not a source.
+    expect(
+      await errorOf(() =>
+        s.bus.duplicateBus({
+          userId: ids.admin,
+          companyId: c4,
+          bus: { busId: source.id, plateNumber: 'BB-6', busNumber: '090' },
+        }),
+      ),
+    ).toMatchObject({ status: 404 });
+    expect(await prisma.bus.count({ where: { plateNumber: 'BB-6' } })).toBe(0);
+  });
+
+  it('status: any change, with a note; the same status needs a note; history newest first, registration last', async () => {
+    const id = (
+      await prisma.bus.findFirstOrThrow({ where: { plateNumber: 'BB-1' } })
+    ).id;
+    const actor = { userId: ids.admin, role: 'SUPER_ADMIN' };
+    await s.bus.toggleBusStatus(id, actor, BusStatus.RETIRED, c3, 'Sold');
+    // Retired is not final.
+    await s.bus.toggleBusStatus(id, actor, BusStatus.MAINTENANCE, c3);
+    expect(
+      await errorOf(() =>
+        s.bus.toggleBusStatus(id, actor, BusStatus.MAINTENANCE, c3),
+      ),
+    ).toEqual({
+      error: 'ConflictException',
+      status: 409,
+      message: 'The bus is already maintenance.',
+    });
+    await s.bus.toggleBusStatus(
+      id,
+      actor,
+      BusStatus.MAINTENANCE,
+      c3,
+      '  Brakes  ',
+    );
+    // A status chosen on the edit page is recorded too.
+    await s.bus.update({
+      id,
+      userId: ids.admin,
+      companyId: c3,
+      bus: {
+        busModelId: m3,
+        plateNumber: 'BB-1',
+        busNumber: '001',
+        seatLayout: four() as never,
+        status: BusStatus.ACTIVE,
+      },
+    });
+    expect(await statusOf(id)).toBe('active');
+
+    const history = await s.bus.busStatusHistory(id, c3);
+    expect(
+      history.map(({ action, status, previousStatus, note, actor: who }) => ({
+        action,
+        status,
+        previousStatus,
+        note,
+        actor: who?.id === ids.admin,
+      })),
+    ).toEqual([
+      {
+        action: 'bus.status_changed',
+        status: 'active',
+        previousStatus: 'maintenance',
+        note: null,
+        actor: true,
+      },
+      {
+        action: 'bus.status_changed',
+        status: 'maintenance',
+        previousStatus: 'maintenance',
+        note: 'Brakes',
+        actor: true,
+      },
+      {
+        action: 'bus.status_changed',
+        status: 'maintenance',
+        previousStatus: 'retired',
+        note: null,
+        actor: true,
+      },
+      {
+        action: 'bus.status_changed',
+        status: 'retired',
+        previousStatus: 'active',
+        note: 'Sold',
+        actor: true,
+      },
+      {
+        action: 'bus.created',
+        status: 'active',
+        previousStatus: null,
+        note: null,
+        actor: true,
+      },
+    ]);
+
+    // Another company's bus is not found, and nothing changes.
+    expect(await errorOf(() => s.bus.busStatusHistory(id, c4))).toMatchObject({
+      status: 404,
+    });
+    expect(
+      await errorOf(() =>
+        s.bus.toggleBusStatus(id, actor, BusStatus.RETIRED, c4),
+      ),
+    ).toMatchObject({ status: 404 });
+    expect(await statusOf(id)).toBe('active');
+  });
+
+  it('a bus registered before the audit log has its row as registration', async () => {
+    const history = await s.bus.busStatusHistory(ids.bus3, null);
+    expect(history.at(-1)).toMatchObject({
+      id: `created-${ids.bus3}`,
+      action: 'bus.created',
+      status: 'active',
+      actor: { id: ids.admin },
+    });
+  });
+
+  it('stats and list filters stay inside the company', async () => {
+    expect(await s.bus.busStats(c3)).toEqual({
+      total: 3,
+      byStatus: { active: 2, maintenance: 1, retired: 0, inactive: 0 },
+      models: [
+        {
+          id: m3,
+          manufacturer: 'Yutong',
+          model: 'ZK6122',
+          yearOfManufacture: 2024,
+          class: 'vip',
+          buses: 2,
+        },
+        {
+          id: m4,
+          manufacturer: 'Higer',
+          model: 'KLQ6129',
+          yearOfManufacture: 2022,
+          class: 'standard',
+          buses: 1,
+        },
+      ],
+    });
+    expect((await s.bus.busStats(c4)).total).toBe(1);
+
+    const plates = async (query: Partial<BusListQueryDto>, companyId = c3) =>
+      (
+        await s.bus.findAllBusses(
+          { ...page({ sortBy: 'plateNumber', sortOrder: 'ASC' }), ...query },
+          companyId,
+        )
+      ).data.map((b) => b.plateNumber);
+    expect(await plates({})).toEqual(['BB-1', 'BB-4', 'BB-5']);
+    expect(await plates({ status: BusStatus.MAINTENANCE })).toEqual(['BB-4']);
+    expect(await plates({ class: BusClass.STANDARD })).toEqual(['BB-5']);
+    expect(await plates({ busModelId: m3 })).toEqual(['BB-1', 'BB-4']);
+    expect(await plates({ search: 'higer' })).toEqual(['BB-5']);
+    expect(await plates({ search: 'zk61' })).toEqual(['BB-1', 'BB-4']);
+    expect(await plates({ search: 'yutong' }, c4)).toEqual(['BB-3']);
+  });
+
+  it('trips: the next open ones with their count, then the latest others; another company is 404', async () => {
+    const id = (
+      await prisma.bus.findFirstOrThrow({ where: { plateNumber: 'BB-1' } })
+    ).id;
+    await prisma.$executeRaw`
+      INSERT INTO users (id, "firstName", "lastName", email, phone, password, realm, role,
+                         "companyId", "createdAt", "updatedAt")
+      VALUES (${driverUser}::uuid, 'Dan', 'Driver', 'dan.b@example.com', '0911000777', 'hash',
+              'TRANSPORT_COMPANY', 'DRIVER', ${c3}::uuid, ${day(1)}, ${day(1)})`;
+    await prisma.$executeRaw`
+      INSERT INTO drivers (id, "companyId", "userId", "licenseNumber", status, "createdById",
+                           "drivingLicensIssuedOn", "drivingLicenseExpresOn", "createdAt", "updatedAt")
+      VALUES (${driver}::uuid, ${c3}::uuid, ${driverUser}::uuid, 'L-B3', 'ACTIVE', ${ids.admin}::uuid,
+              ${day(1)}, ${day(2)}, ${day(1)}, ${day(1)})`;
+    await prisma.$executeRaw`
+      INSERT INTO routes (id, "companyId", "originCityId", "originTerminalId", "destinationCityId",
+                          "destinationTerminalId", distance, price, stops, "isActive",
+                          "estimatedDurationMinutes", "createdById", "createdAt", "updatedAt")
+      VALUES (${route}::uuid, ${c3}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
+              ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid, 100, 300, '[]'::json, true, 120,
+              ${ids.admin}::uuid, ${day(1)}, ${day(1)})`;
+    const hour = 3600 * 1000;
+    const trip = async (offsetHours: number, status: string) => {
+      const tripId = randomUUID();
+      const dep = new Date(Date.now() + offsetHours * hour);
+      const arr = new Date(dep.getTime() + 2 * hour);
+      await prisma.$executeRaw`
+        INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
+                           "originTerminalId", "destinationCityId", "destinationTerminalId",
+                           "baseFare", "currentFare", "totalSeats", "availableSeats", "bookedSeats",
+                           status, "departureTime", "arrivalTime")
+        VALUES (${tripId}::uuid, ${c3}::uuid, ${route}::uuid, ${id}::uuid, ${driver}::uuid,
+                ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid, ${ids.cityAdama}::uuid,
+                ${ids.terminalAdama}::uuid, 300, 300, 4, 1, 3, ${status}::trips_status_enum,
+                ${dep}, ${arr})`;
+      return tripId;
+    };
+    const later = await trip(48, 'scheduled');
+    const soon = await trip(24, 'delayed');
+    const cancelled = await trip(30, 'cancelled');
+    const past = await trip(-24, 'completed');
+
+    const trips = await s.bus.busTrips(id, c3);
+    expect(trips.upcomingCount).toBe(2);
+    expect(trips.upcoming.map((t) => t.id)).toEqual([soon, later]);
+    expect(trips.recent.map((t) => t.id)).toEqual([cancelled, past]);
+    expect(trips.upcoming[0]).toMatchObject({
+      status: 'delayed',
+      origin: 'Addis Ababa',
+      destination: 'Adama',
+      totalSeats: 4,
+      bookedSeats: 3,
+    });
+    expect(await errorOf(() => s.bus.busTrips(id, c4))).toMatchObject({
+      status: 404,
+    });
+  });
+
+  it('the request bodies: status and note on duplicate, edit and status; companyId optional', async () => {
+    const errors = async (cls: new () => object, body: object) =>
+      (await validate(plainToInstance(cls, body), { whitelist: true })).map(
+        (e) => e.property,
+      );
+    expect(
+      await errors(DuplicateBusDTO, {
+        busId: randomUUID(),
+        plateNumber: ' P ',
+        busNumber: 'N',
+      }),
+    ).toEqual([]);
+    expect(
+      await errors(DuplicateBusDTO, {
+        busId: randomUUID(),
+        plateNumber: '  ',
+        busNumber: 'N',
+        status: 'parked',
+      }),
+    ).toEqual(['plateNumber', 'status']);
+    expect(
+      await errors(UpdateBusDTO, {
+        busModelId: randomUUID(),
+        plateNumber: 'P',
+        busNumber: 'N',
+        seatLayout: [[{ type: 'seat', seatNumber: '123456789' }]],
+        status: 'retired',
+      }),
+    ).toEqual(['seatLayout']);
+    expect(
+      await errors(UpdateBusStatusDto, { status: 'inactive', note: '  ' }),
+    ).toEqual(['note']);
+    expect(
+      await errors(UpdateBusStatusDto, {
+        status: 'inactive',
+        note: 'x'.repeat(501),
+      }),
+    ).toEqual(['note']);
+    expect(
+      await errors(BusListQueryDto, { status: 'retired', class: 'vip' }),
+    ).toEqual([]);
+    expect(
+      await errors(BusListQueryDto, { busModelId: 'x', status: 'gone' }),
+    ).toEqual(['busModelId', 'status']);
+  });
+
+  it('the new bus routes are for super and company admins', () => {
+    const reflector = new Reflector();
+    for (const name of ['busStats', 'busStatusHistory', 'busTrips'] as const) {
+      expect(
+        reflector.get<unknown>(
+          ACCESS_KEY,
+          Object.getOwnPropertyDescriptor(BusController.prototype, name)
+            ?.value as (...args: never[]) => unknown,
+        ),
+      ).toEqual({
+        realms: ['SYSTEM', 'TRANSPORT_COMPANY'],
+        roles: ['SUPER_ADMIN', 'COMPANY_ADMIN'],
+        mode: 'AND',
+      });
+    }
   });
 });

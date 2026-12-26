@@ -350,7 +350,11 @@ async function fleetOf(companyId: string): Promise<Fleet> {
   }
   const known = fleets.get(companyId);
   if (known) return known;
-  const fleet = { route: randomUUID(), bus: randomUUID(), driver: randomUUID() };
+  const fleet = {
+    route: randomUUID(),
+    bus: randomUUID(),
+    driver: randomUUID(),
+  };
   const user = randomUUID();
   const tag = String(fleets.size + 1).padStart(4, '0');
   await prisma.$executeRaw`
@@ -4462,6 +4466,23 @@ describe('F40: trips are edited, cancelled by their company, or deleted if never
       '4:AVAILABLE',
     ]);
 
+    // Decisions 2026-12-26: a bus that is not active is not swapped onto a trip.
+    await prisma.bus.update({
+      where: { id: busA },
+      data: { status: 'maintenance' },
+    });
+    expect(
+      await failure(() => t.update(admin, trips.booked, { busId: busA })),
+    ).toEqual({
+      status: 400,
+      message:
+        'Bus AA-F40-A is maintenance: only an active bus can be put on a trip.',
+    });
+    await prisma.bus.update({
+      where: { id: busA },
+      data: { status: 'active' },
+    });
+
     // seats 1, 2, 5: seat 3 goes, seat 4 is kept BLOCKED for its history
     await t.update(admin, trips.booked, { busId: busA });
     expect(await seatsOf(trips.booked)).toEqual([
@@ -6144,7 +6165,10 @@ describe('F44: SMS records, retries and broadcasts (CLAUDE.md §7.6, AD07)', () 
 
     mockedSendSMS.mockImplementation(() => Promise.resolve(true));
     expect(
-      await notifications.resend(id, { userId: ids.admin, role: 'SUPER_ADMIN' }),
+      await notifications.resend(id, {
+        userId: ids.admin,
+        role: 'SUPER_ADMIN',
+      }),
     ).toMatchObject({
       id,
       status: 'sent',
@@ -6157,7 +6181,11 @@ describe('F44: SMS records, retries and broadcasts (CLAUDE.md §7.6, AD07)', () 
         select: { actorId: true, actorRole: true, entityType: true },
       }),
     ).toEqual([
-      { actorId: ids.admin, actorRole: 'SUPER_ADMIN', entityType: 'notification' },
+      {
+        actorId: ids.admin,
+        actorRole: 'SUPER_ADMIN',
+        entityType: 'notification',
+      },
     ]);
     expect(await failure(() => notifications.resend(id))).toEqual({
       status: 409,
@@ -6750,7 +6778,11 @@ describe('F45: rating prompts on trip completion; ratings, replies and hiding (F
       }),
     ).toEqual([
       { action: 'rating.hidden', actorId: ids.admin, companyId: ids.company1 },
-      { action: 'rating.unhidden', actorId: ids.admin, companyId: ids.company1 },
+      {
+        action: 'rating.unhidden',
+        actorId: ids.admin,
+        companyId: ids.company1,
+      },
     ]);
     expect(
       (await ratings.listPublic(ids.company1, { page: 1, limit: 10 })).summary,
@@ -8289,7 +8321,10 @@ describe('F58: StarPay is called through a client that tests can replace', () =>
 describe('F51: the actions in this file left audit entries with the right company', () => {
   it('records every audited booking, boarding, refund and trip action', async () => {
     const actions = (
-      await prisma.auditLog.findMany({ distinct: ['action'], select: { action: true } })
+      await prisma.auditLog.findMany({
+        distinct: ['action'],
+        select: { action: true },
+      })
     )
       .map((r) => r.action)
       .sort();
@@ -8339,13 +8374,18 @@ describe('F51: the actions in this file left audit entries with the right compan
       GROUP BY action ORDER BY action`;
     // Gateway callbacks have no user; a cancellation by SMS code has none either.
     for (const row of rows) {
-      expect(['payment.confirmed', 'payment.failed', 'booking.cancelled']).toContain(
-        row.action,
-      );
+      expect([
+        'payment.confirmed',
+        'payment.failed',
+        'booking.cancelled',
+      ]).toContain(row.action);
     }
     expect(
       await prisma.auditLog.count({
-        where: { action: { in: ['payment.confirmed', 'payment.failed'] }, NOT: { actorId: null } },
+        where: {
+          action: { in: ['payment.confirmed', 'payment.failed'] },
+          NOT: { actorId: null },
+        },
       }),
     ).toBe(0);
   });
