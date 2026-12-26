@@ -1,6 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { IsArray, IsNotEmpty, IsNumber, IsOptional, IsPositive, IsString, Max, Min, ValidateNested } from 'class-validator';
+import { IsArray, IsBoolean, IsNotEmpty, IsNumber, IsOptional, IsPositive, IsString, Max, Min, ValidateNested } from 'class-validator';
 
 export class RouteStopDto {
   @ApiProperty({
@@ -120,4 +120,13 @@ export class CreateRouteDto {
   @ValidateNested({ each: true })
   @Type(() => RouteStopDto)
   stops: RouteStopDto[];
+
+  @ApiPropertyOptional({
+    description:
+      'Whether the route takes new trips. A new route is active when left out; an update leaves the status as it is.',
+    example: true,
+  })
+  @IsOptional()
+  @IsBoolean()
+  isActive?: boolean;
 }

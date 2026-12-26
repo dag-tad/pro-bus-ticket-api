@@ -1642,7 +1642,7 @@ exports[`RouteService writes create: returns the saved route 1`] = `
 }
 `;
 
-exports[`RouteService writes getRouteDetail: stops saved by create have no cityId 1`] = `
+exports[`RouteService writes getRouteDetail: stops saved by create keep their city name (no cityId) 1`] = `
 {
   "createdAt": "<date>",
   "createdBy": {
@@ -1684,6 +1684,7 @@ exports[`RouteService writes getRouteDetail: stops saved by create have no cityI
   "price": "250.00",
   "stops": [
     {
+      "cityName": "Mojo",
       "distanceFromOrigin": 30,
     },
   ],
@@ -1692,7 +1693,7 @@ exports[`RouteService writes getRouteDetail: stops saved by create have no cityI
 }
 `;
 
-exports[`RouteService writes getRouteDetail: stops saved by create have no cityId 2`] = `"no error"`;
+exports[`RouteService writes getRouteDetail: stops saved by create keep their city name (no cityId) 2`] = `"no error"`;
 
 exports[`RouteService writes toggleRouteStatus: flips isActive; errors 1`] = `
 {
@@ -1738,19 +1739,19 @@ exports[`RouteService writes toggleRouteStatus: flips isActive; errors 3`] = `
 }
 `;
 
-exports[`RouteService writes update: returns the route; terminals and company are not changed 1`] = `
+exports[`RouteService writes update: returns the route; terminals are saved, the company is not changed 1`] = `
 {
   "companyId": "<company2>",
   "createdAt": "2026-01-06T08:30:00.000Z",
   "createdById": "<admin>",
   "destinationCityId": "<cityAdama>",
-  "destinationTerminalId": "<terminalHawassa>",
+  "destinationTerminalId": "<terminalAdama>",
   "distance": 100,
   "estimatedDurationMinutes": 90,
   "id": "<route2>",
   "isActive": false,
   "originCityId": "<cityHawassa>",
-  "originTerminalId": "<terminalAdama>",
+  "originTerminalId": "<terminalHawassa>",
   "price": "120.25",
   "stops": [],
   "updatedAt": "<date>",

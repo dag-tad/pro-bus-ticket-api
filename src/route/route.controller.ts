@@ -28,9 +28,16 @@ import {
 import { CreateRouteDto } from 'src/dto/create-route.dto';
 import { REALM } from 'src/enums/realm.enum';
 import { ROLE } from 'src/enums/role.enum';
-import { RouteRecord, RouteService } from './route.service';
+import {
+  RouteOperations,
+  RouteRecord,
+  RouteService,
+  RouteStats,
+  RouteStatusHistoryEntry,
+} from './route.service';
 import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
-import { PaginationDto } from 'src/dto/pagination.dto';
+import { RouteListQueryDto } from 'src/dto/route-list-query.dto';
+import { UpdateRouteStatusDto } from 'src/dto/update-route-status.dto';
 import { companyScopeOf } from 'src/common/company-scope';
 
 @ApiTags('route')
@@ -48,7 +55,7 @@ export class RouteController {
   @Get('paginate')
   async paginate(
     @CurrentUser() user: AuthUser,
-    @Query(new NormalizeQueryPipe()) options: PaginationDto,
+    @Query(new NormalizeQueryPipe()) options: RouteListQueryDto,
   ) {
     return await this.service.getRoutes(options, companyScopeOf(user));
   }
@@ -61,6 +68,61 @@ export class RouteController {
   @Get('count')
   async countUsers(@CurrentUser() user: AuthUser) {
     return await this.service.countRoutes(companyScopeOf(user));
+  }
+
+  @ApiOperation({
+    summary:
+      'Route counts (total, active, inactive) with the average fare and distance',
+  })
+  @RequireAccess(
+    [REALM.SYSTEM, REALM.TRANSPORT_COMPANY],
+    [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
+  )
+  @Get('stats')
+  async routeStats(
+    @CurrentUser() user: AuthUser,
+  ): Promise<{ data: RouteStats }> {
+    return { data: await this.service.routeStats(companyScopeOf(user)) };
+  }
+
+  @ApiOperation({
+    summary:
+      "A route's status history, newest first: status changes and notes, then its registration",
+  })
+  @ApiParam({ name: 'id', description: 'Route id', type: String })
+  @ApiResponse({ status: 404, description: 'Route not found.' })
+  @RequireAccess(
+    [REALM.SYSTEM, REALM.TRANSPORT_COMPANY],
+    [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
+  )
+  @Get(':id/status-history')
+  async routeStatusHistory(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: AuthUser,
+  ): Promise<{ data: RouteStatusHistoryEntry[] }> {
+    return {
+      data: await this.service.routeStatusHistory(id, companyScopeOf(user)),
+    };
+  }
+
+  @ApiOperation({
+    summary:
+      "A route's trips: upcoming ones, the buses on them, and the last 30 days' occupancy",
+  })
+  @ApiParam({ name: 'id', description: 'Route id', type: String })
+  @ApiResponse({ status: 404, description: 'Route not found.' })
+  @RequireAccess(
+    [REALM.SYSTEM, REALM.TRANSPORT_COMPANY],
+    [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
+  )
+  @Get(':id/operations')
+  async routeOperations(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: AuthUser,
+  ): Promise<{ data: RouteOperations }> {
+    return {
+      data: await this.service.routeOperations(id, companyScopeOf(user)),
+    };
   }
 
   @ApiOperation({ summary: 'route detail' })
@@ -92,16 +154,15 @@ export class RouteController {
     @CurrentUser() user: AuthUser,
     @Body() data: CreateRouteDto,
   ) {
-    const _user = user as unknown as any;
     const companyId = companyScopeOf(user) ?? data.companyId;
 
     const result = await this.service.create({
-      userId: _user.userId,
+      userId: { userId: user.userId, role: user.role },
       companyId: companyId!,
       route: data,
     });
-    
-    return result
+
+    return result;
   }
 
   @RequireAccess(
@@ -125,9 +186,42 @@ export class RouteController {
   ): Promise<RouteRecord | null> {
     return await this.service.toggleRouteStatus(
       id,
-      user.userId,
+      { userId: user.userId, role: user.role },
       companyScopeOf(user),
     );
+  }
+
+  @RequireAccess(
+    [REALM.SYSTEM, REALM.TRANSPORT_COMPANY],
+    [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
+  )
+  @ApiOperation({
+    summary:
+      'Set the route status, with an optional note; an inactive route takes no new trips',
+  })
+  @ApiParam({ name: 'id', description: 'route id', type: String })
+  @ApiResponse({ status: 404, description: 'Route not found.' })
+  @ApiResponse({
+    status: 409,
+    description: 'The route already has that status and no note was sent.',
+  })
+  @Patch(':id/status')
+  async setRouteStatus(
+    @CurrentUser() user: AuthUser,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() data: UpdateRouteStatusDto,
+  ): Promise<{ data: RouteRecord }> {
+    const result = await this.service.setRouteStatus(
+      id,
+      { userId: user.userId, role: user.role },
+      data.isActive,
+      companyScopeOf(user),
+      data.note,
+    );
+    if (!result) {
+      throw new NotFoundException(`Route with id = ${id} not found.`);
+    }
+    return { data: result };
   }
 
   @Patch(':id')
@@ -147,12 +241,11 @@ export class RouteController {
     @CurrentUser() user: AuthUser,
     @Body() data: CreateRouteDto,
   ) {
-    const _user = user as unknown as any;
     // The caller's scope (F16): the controller worked it out but never used it.
     const companyId = companyScopeOf(user);
 
     return await this.service.update({
-      userId: _user.userId,
+      userId: { userId: user.userId, role: user.role },
       id,
       route: data,
       companyId,

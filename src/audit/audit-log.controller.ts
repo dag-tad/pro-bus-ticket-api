@@ -23,7 +23,7 @@ export class AuditLogController {
   @Get()
   @RequireAccess(
     [REALM.SYSTEM, REALM.TRANSPORT_COMPANY],
-    [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
+    [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN]
   )
   @ApiOperation({
     summary:

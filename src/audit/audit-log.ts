@@ -44,6 +44,9 @@ export const AUDIT_ACTIONS = [
   'bus.created',
   'bus.updated',
   'bus.status_changed',
+  'route.created',
+  'route.updated',
+  'route.status_changed',
   'city.updated',
   'terminal.created',
   'terminal.updated',
@@ -64,6 +67,7 @@ export const AUDIT_ENTITY_TYPES = [
   'trip',
   'bus_model',
   'bus',
+  'route',
   'city',
   'terminal',
 ] as const;

@@ -16,7 +16,13 @@ import { randomUUID } from 'crypto';
 import { ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { BusService, seatLayoutProblem } from 'src/bus/bus.service';
-import { RouteService } from 'src/route/route.service';
+import {
+  RouteService,
+  assertRouteTakesNewTrips,
+} from 'src/route/route.service';
+import { RouteController } from 'src/route/route.controller';
+import { RouteListQueryDto } from 'src/dto/route-list-query.dto';
+import { UpdateRouteStatusDto } from 'src/dto/update-route-status.dto';
 import { PaginationDto } from 'src/dto/pagination.dto';
 import { BusModelListQueryDto } from 'src/dto/bus-model-list-query.dto';
 import { plainToInstance } from 'class-transformer';
@@ -616,7 +622,7 @@ describe('RouteService writes', () => {
     expect(norm(created)).toMatchSnapshot();
   });
 
-  it('getRouteDetail: stops saved by create have no cityId', async () => {
+  it('getRouteDetail: stops saved by create keep their city name (no cityId)', async () => {
     expect(
       await errorOf(async () =>
         expect(norm(await s.route.getRouteDetail(createdId))).toMatchSnapshot(),
@@ -688,14 +694,15 @@ describe('RouteService writes', () => {
     ]);
   });
 
-  it('update: returns the route; terminals and company are not changed', async () => {
+  it('update: returns the route; terminals are saved, the company is not changed', async () => {
     const updated = await s.route.update({
       userId: ids.admin,
       id: ids.route2,
       route: newRoute({
         origin: ids.cityHawassa,
         destination: ids.cityAdama,
-        originTerminalId: ids.terminalAddis,
+        originTerminalId: ids.terminalHawassa,
+        destinationTerminalId: ids.terminalAdama,
         fare: 120.25,
         description: undefined,
         stops: [],
@@ -775,11 +782,12 @@ describe('Changes made during the Prisma port (step 4b)', () => {
     expect(byModel.data.map((m) => m.model)).toEqual(['ZK6122']);
   });
 
-  it('route search works on origin and destination city names (was a 500)', async () => {
+  it('route search works on city names, and on stops (was a 500)', async () => {
     const hawassa = normPage(
       await s.route.getRoutes(page({ search: 'hawas' })),
     );
-    expect(hawassa.data.map((r) => r.id)).toEqual(['<route2>']);
+    // route2 ends in Hawassa; route1 stops there.
+    expect(hawassa.data.map((r) => r.id)).toEqual(['<route2>', '<route1>']);
     const adama = normPage(await s.route.getRoutes(page({ search: 'ADAMA' })));
     expect(adama.meta.totalItems).toBe(3);
   });
@@ -904,7 +912,12 @@ describe('Changes made during the Prisma port (step 4b)', () => {
       userId: ids.admin,
       companyId: ids.company1,
       route: {
-        ...newRoute({ origin: ids.cityAddis, destination: ids.cityHawassa }),
+        ...newRoute({
+          origin: ids.cityAddis,
+          destination: ids.cityHawassa,
+          originTerminalId: ids.terminalAddis,
+          destinationTerminalId: ids.terminalHawassa,
+        }),
         stops: [stop],
       },
     })) as { stops: unknown };
@@ -2370,6 +2383,283 @@ describe('Company buses pages (decisions 2026-12-26)', () => {
         reflector.get<unknown>(
           ACCESS_KEY,
           Object.getOwnPropertyDescriptor(BusController.prototype, name)
+            ?.value as (...args: never[]) => unknown,
+        ),
+      ).toEqual({
+        realms: ['SYSTEM', 'TRANSPORT_COMPANY'],
+        roles: ['SUPER_ADMIN', 'COMPANY_ADMIN'],
+        mode: 'AND',
+      });
+    }
+  });
+});
+
+// ---------------------------------------------------------------- route pages (2026-12-26)
+
+describe('Route pages: stats, filters, status, history, operations (2026-12-26)', () => {
+  let routeId: string;
+
+  it('create: takes an initial status and records the registration', async () => {
+    const created = (await s.route.create({
+      userId: { userId: ids.admin, role: 'COMPANY_ADMIN' },
+      companyId: ids.company2,
+      route: newRoute({
+        origin: ids.cityAddis,
+        destination: ids.cityHawassa,
+        originTerminalId: ids.terminalAddis,
+        destinationTerminalId: ids.terminalHawassa,
+        description: 'Rift Valley express',
+        stops: [{ cityName: 'Ziway', distanceFromOrigin: 160 }],
+        isActive: false,
+      }),
+    })) as { id: string; isActive: boolean };
+    routeId = created.id;
+    expect(created.isActive).toBe(false);
+    const history = await s.route.routeStatusHistory(routeId, ids.company2);
+    expect(history.map((e) => [e.action, e.isActive, e.actor?.id])).toEqual([
+      ['route.created', false, ids.admin],
+    ]);
+  });
+
+  it('create and update: the two ends must differ and terminals be in their city', async () => {
+    const create = (over: Partial<CreateRouteDto>) =>
+      errorOf(() =>
+        s.route.create({
+          userId: ids.admin,
+          companyId: ids.company2,
+          route: newRoute(over),
+        }),
+      );
+    expect(
+      await create({ origin: ids.cityAdama, destination: ids.cityAdama }),
+    ).toEqual({
+      error: 'BadRequestException',
+      status: 400,
+      message: 'The departure and destination cities must differ.',
+    });
+    expect(
+      await create({
+        originTerminalId: ids.terminalAddis,
+      }),
+    ).toMatchObject({
+      status: 400,
+      message: 'The departure terminal is not in the departure city.',
+    });
+    expect(
+      await create({ destinationTerminalId: ids.terminalHawassa }),
+    ).toMatchObject({
+      status: 400,
+      message: 'The destination terminal is not in the destination city.',
+    });
+  });
+
+  it('update: saves terminals; another route of the company with the same pair is 409', async () => {
+    expect(
+      await errorOf(() =>
+        s.route.update({
+          userId: ids.admin,
+          id: routeId,
+          companyId: ids.company2,
+          route: newRoute({
+            origin: ids.cityHawassa,
+            destination: ids.cityAdama,
+            originTerminalId: ids.terminalHawassa,
+            destinationTerminalId: ids.terminalAdama,
+          }),
+        }),
+      ),
+    ).toEqual({
+      error: 'ConflictException',
+      status: 409,
+      message: 'Route already exists',
+    });
+    // Its own pair is not a conflict; isActive left out keeps the status.
+    const same = await s.route.update({
+      userId: ids.admin,
+      id: routeId,
+      companyId: ids.company2,
+      route: newRoute({
+        origin: ids.cityAddis,
+        destination: ids.cityHawassa,
+        originTerminalId: ids.terminalAddis,
+        destinationTerminalId: ids.terminalHawassa,
+        description: 'Rift Valley express',
+        stops: [{ cityName: 'Ziway', distanceFromOrigin: 160 }],
+        fare: 650,
+        distance: 275,
+      }),
+    });
+    expect(same).toMatchObject({
+      originTerminalId: ids.terminalAddis,
+      destinationTerminalId: ids.terminalHawassa,
+      price: '650.00',
+      isActive: false,
+    });
+  });
+
+  it('setRouteStatus: changes with a note; same status needs a note; other company is 404', async () => {
+    const actor = { userId: ids.admin, role: 'COMPANY_ADMIN' };
+    const active = await s.route.setRouteStatus(
+      routeId,
+      actor,
+      true,
+      ids.company2,
+      '  Opened for sales  ',
+    );
+    expect(active?.isActive).toBe(true);
+    expect(
+      await errorOf(() =>
+        s.route.setRouteStatus(routeId, actor, true, ids.company2),
+      ),
+    ).toEqual({
+      error: 'ConflictException',
+      status: 409,
+      message: 'The route is already active.',
+    });
+    await s.route.setRouteStatus(routeId, actor, true, ids.company2, 'Checked');
+    expect(
+      await errorOf(() =>
+        s.route.setRouteStatus(routeId, actor, false, ids.company1),
+      ),
+    ).toMatchObject({ status: 404 });
+    expect(
+      await errorOf(() =>
+        s.route.setRouteStatus(routeId, randomUUID(), false, ids.company2),
+      ),
+    ).toMatchObject({ status: 401 });
+
+    const history = await s.route.routeStatusHistory(routeId, ids.company2);
+    expect(
+      history.map((e) => [e.action, e.previousIsActive, e.isActive, e.note]),
+    ).toEqual([
+      ['route.status_changed', true, true, 'Checked'],
+      ['route.status_changed', false, true, 'Opened for sales'],
+      ['route.created', null, false, null],
+    ]);
+    expect(
+      await errorOf(() => s.route.routeStatusHistory(routeId, ids.company1)),
+    ).toMatchObject({ status: 404 });
+  });
+
+  it('update: a changed isActive goes to the status history', async () => {
+    await s.route.update({
+      userId: ids.admin,
+      id: routeId,
+      companyId: ids.company2,
+      route: newRoute({
+        origin: ids.cityAddis,
+        destination: ids.cityHawassa,
+        originTerminalId: ids.terminalAddis,
+        destinationTerminalId: ids.terminalHawassa,
+        isActive: false,
+      }),
+    });
+    const [latest] = await s.route.routeStatusHistory(routeId, ids.company2);
+    expect([latest.previousIsActive, latest.isActive, latest.note]).toEqual([
+      true,
+      false,
+      null,
+    ]);
+  });
+
+  it('a route seeded without audit entries gets its row as the registration', async () => {
+    const history = await s.route.routeStatusHistory(ids.route2, ids.company2);
+    expect(history.at(-1)).toMatchObject({
+      id: `created-${ids.route2}`,
+      action: 'route.created',
+      isActive: true,
+    });
+  });
+
+  it('getRoutes: status filter, and search on terminals and description', async () => {
+    const list = (over: Partial<RouteListQueryDto>) =>
+      s.route.getRoutes({ ...page(), ...over }, ids.company2);
+    const inactive = await list({ status: 'inactive' });
+    expect(inactive.data.every((r) => !r.isActive)).toBe(true);
+    expect(inactive.data.map((r) => r.id)).toContain(routeId);
+    const active = await list({ status: 'active' });
+    expect(active.data.every((r) => r.isActive)).toBe(true);
+    expect(
+      (await list({ search: 'RETURN' })).data.map((r) => r.id),
+    ).toEqual([routeId]);
+    // route2 (Adama Main → …) is found by its terminal.
+    expect(
+      (await list({ search: 'adama main' })).data.map((r) => r.id),
+    ).toEqual([ids.route2]);
+  });
+
+  it('routeStats: counts and averages in the caller scope', async () => {
+    const rows = await prisma.route.findMany({
+      where: { companyId: ids.company2 },
+      select: { isActive: true, price: true, distance: true },
+    });
+    const stats = await s.route.routeStats(ids.company2);
+    const sum = rows.reduce((t, r) => t + Number(r.price), 0);
+    expect(stats).toEqual({
+      total: rows.length,
+      active: rows.filter((r) => r.isActive).length,
+      inactive: rows.filter((r) => !r.isActive).length,
+      averageFare: (sum / rows.length).toFixed(2),
+      averageDistance: Math.round(
+        rows.reduce((t, r) => t + r.distance, 0) / rows.length,
+      ),
+    });
+    const none = await s.route.routeStats(randomUUID());
+    expect(none).toEqual({
+      total: 0,
+      active: 0,
+      inactive: 0,
+      averageFare: null,
+      averageDistance: null,
+    });
+  });
+
+  it('routeOperations: no trips yet; other company is 404', async () => {
+    expect(await s.route.routeOperations(routeId, ids.company2)).toEqual({
+      upcomingTrips: 0,
+      tripsNext7Days: 0,
+      assignedBuses: 0,
+      averageOccupancy: null,
+      occupancyTrips: 0,
+    });
+    expect(
+      await errorOf(() => s.route.routeOperations(routeId, ids.company1)),
+    ).toMatchObject({ status: 404 });
+  });
+
+  it('only an active route takes a new trip', () => {
+    expect(() => assertRouteTakesNewTrips({ isActive: true })).not.toThrow();
+    expect(() => assertRouteTakesNewTrips({ isActive: false })).toThrow(
+      'This route is inactive: only an active route can take a new trip.',
+    );
+  });
+
+  it('validates the new DTOs', async () => {
+    const errors = async (dto: new () => object, body: object) =>
+      (await validate(plainToInstance(dto, body), { whitelist: true })).map(
+        (e) => e.property,
+      );
+    expect(await errors(UpdateRouteStatusDto, { isActive: false })).toEqual([]);
+    expect(
+      await errors(UpdateRouteStatusDto, { isActive: 'no', note: '   ' }),
+    ).toEqual(['isActive', 'note']);
+    expect(await errors(RouteListQueryDto, { status: 'paused' })).toEqual([
+      'status',
+    ]);
+  });
+
+  it('the new route endpoints are for super and company admins', () => {
+    const reflector = new Reflector();
+    for (const name of [
+      'routeStats',
+      'routeStatusHistory',
+      'routeOperations',
+      'setRouteStatus',
+    ] as const) {
+      expect(
+        reflector.get<unknown>(
+          ACCESS_KEY,
+          Object.getOwnPropertyDescriptor(RouteController.prototype, name)
             ?.value as (...args: never[]) => unknown,
         ),
       ).toEqual({

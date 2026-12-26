@@ -1,3 +1,4 @@
+import { assertRouteTakesNewTrips } from 'src/route/route.service';
 import {
   BadRequestException,
   Injectable,
@@ -426,6 +427,7 @@ export class TripService {
     if (!existingRoute) {
       throw new NotFoundException(`Route with id = ${_trip.routeId} not found`);
     }
+    assertRouteTakesNewTrips(existingRoute);
 
     // The counters are the number of seat rows created, not the model's
     // `totalSeats`, which is entered separately and can differ (audit F06).
