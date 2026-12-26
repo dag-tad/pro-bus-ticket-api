@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Inject,
   Injectable,
@@ -18,7 +19,16 @@ import { ROLE } from 'src/enums/role.enum';
 import { REALM } from 'src/enums/realm.enum';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { Prisma } from 'src/generated/prisma/client';
-import { Gender, Realm, Role } from 'src/generated/prisma/enums';
+import {
+  DriverStatus as DbDriverStatus,
+  Gender,
+  Realm,
+  Role,
+} from 'src/generated/prisma/enums';
+import { DriverStatus } from 'src/enums/driver-status.enum';
+import { DriverLicenseDTO } from 'src/dto/driver-license.dto';
+import { StaffListQueryDto, StaffStatus } from 'src/dto/staff-list-query.dto';
+import { StaffAssignment, staffAssignment } from './staff-assignment';
 import {
   UserCompanyDetail,
   UserPublicRow,
@@ -109,14 +119,25 @@ function isCompanyAdminActor(actor: UserActor): boolean {
 }
 
 /**
- * Who may create which user (audit F10; user decision 2026-12-17). Returns the
- * company the new user belongs to (null for a super admin).
+ * The roles a company admin gives the staff they add (user decision
+ * 2026-12-26). The other company roles stay valid for existing users.
+ */
+export const COMPANY_CREATABLE_ROLES: readonly string[] = [
+  ROLE.COMPANY_ADMIN,
+  ROLE.DRIVER,
+  ROLE.CONDUCTOR,
+  ROLE.SALES,
+];
+
+/**
+ * Who may create which user (audit F10; user decisions 2026-12-17 and
+ * 2026-12-26). Returns the company the new user belongs to.
  * - Role and realm are required and must match: SUPER_ADMIN in SYSTEM, company
  *   roles in TRANSPORT_COMPANY. Passengers and proxy bookers are not created here.
- * - A super admin (SYSTEM realm) creates super admins (no company) or company
- *   staff, company admins included, for the company given in the request.
- * - A company admin (TRANSPORT_COMPANY realm) creates company staff, other
- *   company admins included, in their own company only.
+ * - A super admin creates super admins only. Their users never have a company
+ *   (null); company staff are added by their company's admin.
+ * - A company admin creates company admins, drivers, conductors and sales
+ *   staff in their own company only.
  * - Anyone else, including a SYSTEM-realm COMPANY_ADMIN, may not create users.
  */
 export function newUserCompanyId(
@@ -129,7 +150,7 @@ export function newUserCompanyId(
     throw new BadRequestException('Role and realm are required.');
   }
   const isSuperAdmin = role === (ROLE.SUPER_ADMIN as string);
-  if (!isSuperAdmin && !COMPANY_ROLES.has(role)) {
+  if (!isSuperAdmin && !COMPANY_CREATABLE_ROLES.includes(role)) {
     throw new BadRequestException(
       `Users with role ${role} cannot be created here.`,
     );
@@ -162,15 +183,45 @@ export function newUserCompanyId(
     return actor.companyId!;
   }
 
-  const companyId = data.companyId || null;
-  assertAdminCompanyRule(role, companyId);
-  if (!isSuperAdmin && !companyId) {
+  // The actor is a super admin.
+  if (!isSuperAdmin) {
     throw new BadRequestException(
-      'Choose the company the new user belongs to.',
+      "A super admin creates super admins only; company staff are added by their company's admin.",
     );
   }
-  return companyId;
+  assertAdminCompanyRule(role, data.companyId || null);
+  return null;
 }
+
+/** Calendar-day order of a licence's dates. */
+function assertLicenseDates(issuedOn: Date, expiresOn: Date): void {
+  if (expiresOn.getTime() <= issuedOn.getTime()) {
+    throw new BadRequestException(
+      'The licence expiry date must be after its issue date.',
+    );
+  }
+}
+
+/**
+ * A unique-key clash while writing a user and their driver record. Phone and
+ * licence are checked beforehand, so this is a race with another request: the
+ * phone key (UQ_a000cca6…) or else the licence number, the driver's only other
+ * unique column that can clash.
+ */
+function uniqueClash(error: unknown): 'phone' | 'license' | null {
+  if (
+    !(error instanceof Prisma.PrismaClientKnownRequestError) ||
+    error.code !== 'P2002'
+  ) {
+    return null;
+  }
+  const meta = JSON.stringify(error.meta ?? {});
+  return meta.includes('phone') || meta.includes('UQ_a000cca6')
+    ? 'phone'
+    : 'license';
+}
+
+const LICENSE_TAKEN = 'Another driver already has this licence number.';
 
 /**
  * Who may edit which user (audit F11; user decisions 2026-12-17): a super admin
@@ -227,6 +278,21 @@ function assertRoleChange(currentRole: string, newRole: string): void {
       `The role ${currentRole} cannot be changed to ${newRole}; a role can only change within its realm.`,
     );
   }
+  // A driver has a driver record (licence, bus, trips): it is not added or
+  // dropped by a role edit (2026-12-26).
+  if (
+    currentRole === (ROLE.DRIVER as string) ||
+    newRole === (ROLE.DRIVER as string)
+  ) {
+    throw new BadRequestException(
+      'A role edit cannot make a user a driver or stop them being one; create the driver as a new user instead.',
+    );
+  }
+  if (!COMPANY_CREATABLE_ROLES.includes(newRole)) {
+    throw new BadRequestException(
+      `Users cannot be given the role ${newRole} here.`,
+    );
+  }
 }
 
 /**
@@ -242,6 +308,7 @@ function userUpdateData(data: UpdateUserDTO): Prisma.UserUncheckedUpdateInput {
     phone: data.phone,
     gender: data.gender as string as Gender | undefined,
     role: data.role as string as Role | undefined,
+    enable2FA: data.enable2FA,
   };
 }
 
@@ -261,6 +328,23 @@ export class UserService {
   }): Promise<UserPublicRow> {
     const companyId = newUserCompanyId(actor, data);
     const createdById = actor.userId;
+    const isDriver = data.role === ROLE.DRIVER;
+    if (isDriver && !data.driver) {
+      throw new BadRequestException(
+        'A driver needs their licence: number, class, issue and expiry dates.',
+      );
+    }
+    if (!isDriver && data.driver) {
+      throw new BadRequestException('Only a driver has licence details.');
+    }
+    if (data.driver) {
+      assertLicenseDates(data.driver.issuedOn, data.driver.expiresOn);
+      const taken = await this.prisma.driver.findUnique({
+        where: { licenseNumber: data.driver.licenseNumber },
+        select: { id: true },
+      });
+      if (taken) throw new ConflictException(LICENSE_TAKEN);
+    }
 
     if (companyId) {
       const company = await this.prisma.transportCompany.findUnique({
@@ -293,35 +377,69 @@ export class UserService {
       parseInt(process.env.MAX_PASSWORD_HISTORY || '7'),
     );
 
-    const user = await this.prisma.$transaction(async (tx) => {
-      const created = await tx.user.create({
-        data: {
+    const write = () =>
+      this.prisma.$transaction(async (tx) => {
+        const created = await tx.user.create({
+          data: {
+            companyId,
+            firstName: data.firstName,
+            lastName: data.lastName,
+            phone: data.phone,
+            email: data.email,
+            role: data.role as string as Role,
+            realm: data.realm as string as Realm,
+            createdById,
+            createdAt: new Date(),
+            password: hashedPassword,
+            passwordHistory,
+            enabled: true,
+            enable2FA: data.enable2FA ?? false,
+            gender: data.gender as string as Gender | undefined,
+          },
+          select: userPublicSelect,
+        });
+        if (data.driver && companyId) {
+          // The driver record comes with the user, so a driver is never
+          // left without a licence.
+          await tx.driver.create({
+            data: {
+              userId: created.id,
+              companyId,
+              licenseNumber: data.driver.licenseNumber,
+              licenseClass: data.driver.licenseClass,
+              drivingLicensIssuedOn: data.driver.issuedOn,
+              drivingLicenseExpresOn: data.driver.expiresOn,
+              createdById,
+            },
+          });
+        }
+        await recordAudit(tx, {
+          actor,
+          action: 'user.created',
+          entityType: 'user',
+          entityId: created.id,
           companyId,
-          firstName: data.firstName,
-          lastName: data.lastName,
-          phone: data.phone,
-          email: data.email,
-          role: data.role as string as Role,
-          realm: data.realm as string as Realm,
-          createdById,
-          createdAt: new Date(),
-          password: hashedPassword,
-          passwordHistory,
-          enabled: true,
-          gender: data.gender as string as Gender | undefined,
-        },
-        select: userPublicSelect,
+          details: {
+            role: data.role,
+            realm: data.realm,
+            enable2FA: data.enable2FA ? true : undefined,
+          },
+        });
+        return created;
       });
-      await recordAudit(tx, {
-        actor,
-        action: 'user.created',
-        entityType: 'user',
-        entityId: created.id,
-        companyId,
-        details: { role: data.role, realm: data.realm },
-      });
-      return created;
-    });
+    let user: UserPublicRow;
+    try {
+      user = await write();
+    } catch (error) {
+      const clash = uniqueClash(error);
+      if (clash === 'license') throw new ConflictException(LICENSE_TAKEN);
+      if (clash === 'phone') {
+        throw new BadRequestException(
+          `User with phone number ${data.phone} already exist.`,
+        );
+      }
+      throw error;
+    }
 
     // F44: recorded without the password.
     void sendAndLog(
@@ -362,6 +480,19 @@ export class UserService {
     if (data.role) {
       assertRoleChange(target.role, data.role);
       assertAdminCompanyRule(data.role, target.companyId);
+    }
+
+    // Another user's number would hit the unique key and answer 500.
+    if (data.phone) {
+      const other = await this.prisma.user.findFirst({
+        where: { phone: data.phone, id: { not: id } },
+        select: { id: true },
+      });
+      if (other) {
+        throw new BadRequestException(
+          `User with phone number ${data.phone} already exist.`,
+        );
+      }
     }
 
     const changes = userUpdateData(data);
@@ -536,4 +667,542 @@ export class UserService {
 
     return toUserCompanyDetail(user, true);
   }
+
+  // ------------------------------------------------------------ users pages
+
+  /** The users list, cards and filters. */
+  async listStaff(
+    actor: UserActor,
+    query: StaffListQueryDto,
+  ): Promise<PaginatedResponse<StaffRow>> {
+    const page = query.page || 1;
+    const limit = query.limit || 10;
+    const orderBy = resolveSort(
+      query.sortBy,
+      query.sortOrder,
+      USER_SORT_FIELDS,
+      'createdAt',
+    );
+    const where: Prisma.UserWhereInput = {
+      AND: [
+        staffScope(actor),
+        query.role ? { role: query.role as string as Role } : {},
+        query.status ? staffStatusWhere(query.status) : {},
+        staffSearchWhere(query.search),
+      ],
+    };
+    const [rows, totalItems] = await Promise.all([
+      this.prisma.user.findMany({
+        where,
+        select: staffRowSelect,
+        orderBy: [orderBy, { id: 'asc' }],
+        ...toSkipTake(page, limit),
+      }),
+      this.prisma.user.count({ where }),
+    ]);
+    return buildPaginatedResponse(
+      rows.map(toStaffRow),
+      totalItems,
+      page,
+      limit,
+    );
+  }
+
+  /** The four cards above the list, over everyone the actor manages. */
+  async staffStats(actor: UserActor): Promise<StaffStats> {
+    const scope = staffScope(actor);
+    const count = (status: StaffStatus) =>
+      this.prisma.user.count({
+        where: { AND: [scope, staffStatusWhere(status)] },
+      });
+    const [byRole, active, inactive, onLeave, suspended] = await Promise.all([
+      this.prisma.user.groupBy({
+        by: ['role'],
+        where: scope,
+        _count: { _all: true },
+      }),
+      count('ACTIVE'),
+      count('INACTIVE'),
+      count('ON_LEAVE'),
+      count('SUSPENDED'),
+    ]);
+    const roles: Record<string, number> = {};
+    let total = 0;
+    for (const row of byRole) {
+      roles[row.role] = row._count._all;
+      total += row._count._all;
+    }
+    return { total, active, inactive, onLeave, suspended, byRole: roles };
+  }
+
+  /**
+   * One user's page: the account, who added them, and for crew the licence
+   * and bus (same reach as edit: out of reach is the same 404 as unknown).
+   */
+  async staffDetail(actor: UserActor, id: string): Promise<StaffDetail> {
+    const user = await this.prisma.user.findUnique({
+      where: { id },
+      select: {
+        ...staffRowSelect,
+        gender: true,
+        enable2FA: true,
+        lockedReason: true,
+        passwordSet: true,
+        realm: true,
+        companyId: true,
+        company: { select: { id: true, name: true } },
+        createdBy: { select: { firstName: true, lastName: true, role: true } },
+      },
+    });
+    if (!userInReach(actor, user, 'view') || !user) {
+      throw new NotFoundException(`User with id = ${id} not found.`);
+    }
+    const { company, createdBy, ...rest } = user;
+    return {
+      ...toStaffRow(rest),
+      gender: rest.gender,
+      enable2FA: rest.enable2FA,
+      passwordSet: rest.passwordSet,
+      realm: rest.realm,
+      companyId: rest.companyId,
+      company,
+      createdBy,
+      ...(await staffAssignment(this.prisma, user)),
+    };
+  }
+
+  /**
+   * Turns sign-in on or off (F16 reach, never your own account). Unchanged
+   * without a note is a 409; with a note, the note alone is recorded.
+   * Turning it off ends the user's sessions.
+   */
+  async setStaffStatus(
+    actor: UserActor,
+    id: string,
+    enabled: boolean,
+    note?: string,
+  ): Promise<StaffDetail> {
+    if (id === actor.userId) {
+      throw new BadRequestException(
+        'You cannot change the status of your own account.',
+      );
+    }
+    const changed = await this.prisma.$transaction(async (tx) => {
+      const locked = await tx.$queryRaw<{ enabled: boolean }[]>`
+        SELECT "enabled" FROM users WHERE id = ${id}::uuid FOR UPDATE`;
+      const target = await tx.user.findUnique({
+        where: { id },
+        select: { companyId: true, role: true },
+      });
+      if (!locked[0] || !userInReach(actor, target, 'edit') || !target) {
+        throw new NotFoundException(`User with id = ${id} not found.`);
+      }
+      const previous = locked[0].enabled;
+      if (previous === enabled && !note) {
+        throw new ConflictException(
+          `The account is already ${enabled ? 'Active' : 'Inactive'}.`,
+        );
+      }
+      if (previous !== enabled) {
+        await tx.user.update({ where: { id }, data: { enabled } });
+      }
+      await recordAudit(tx, {
+        actor,
+        action: 'user.status_changed',
+        entityType: 'user',
+        entityId: id,
+        companyId: target.companyId,
+        details: { enabled, previousEnabled: previous, note },
+      });
+      return previous !== enabled;
+    });
+    if (changed && !enabled) {
+      await this.redis.del(...sessionKeys(id));
+    }
+    return this.staffDetail(actor, id);
+  }
+
+  /** A driver's duty status (recorded and shown, not enforced; 2026-12-26). */
+  async setDutyStatus(
+    actor: UserActor,
+    id: string,
+    status: DriverStatus,
+    note?: string,
+  ): Promise<StaffDetail> {
+    await this.prisma.$transaction(async (tx) => {
+      const target = await tx.user.findUnique({
+        where: { id },
+        select: {
+          companyId: true,
+          role: true,
+          driver: { select: { id: true } },
+        },
+      });
+      if (!userInReach(actor, target, 'edit') || !target) {
+        throw new NotFoundException(`User with id = ${id} not found.`);
+      }
+      if (target.role !== Role.DRIVER || !target.driver) {
+        throw new BadRequestException('Only a driver has a duty status.');
+      }
+      const locked = await tx.$queryRaw<{ status: string }[]>`
+        SELECT "status"::text AS status FROM drivers WHERE id = ${target.driver.id}::uuid FOR UPDATE`;
+      const previous = locked[0]?.status;
+      const unchanged = previous === (status as string);
+      if (unchanged && !note) {
+        throw new ConflictException(
+          `The driver is already ${DUTY_LABEL[status]}.`,
+        );
+      }
+      if (!unchanged) {
+        await tx.driver.update({
+          where: { id: target.driver.id },
+          data: {
+            status: status as string as DbDriverStatus,
+            updatedById: actor.userId,
+          },
+        });
+      }
+      await recordAudit(tx, {
+        actor,
+        action: 'user.duty_status_changed',
+        entityType: 'user',
+        entityId: id,
+        companyId: target.companyId,
+        details: { status, previousStatus: previous, note },
+      });
+    });
+    return this.staffDetail(actor, id);
+  }
+
+  /** A driver's licence edit (number, class, issue and expiry dates). */
+  async updateDriverLicense(
+    actor: UserActor,
+    id: string,
+    data: DriverLicenseDTO,
+  ): Promise<StaffDetail> {
+    assertLicenseDates(data.issuedOn, data.expiresOn);
+    const target = await this.prisma.user.findUnique({
+      where: { id },
+      select: {
+        companyId: true,
+        role: true,
+        driver: {
+          select: {
+            id: true,
+            licenseNumber: true,
+            licenseClass: true,
+            drivingLicensIssuedOn: true,
+            drivingLicenseExpresOn: true,
+          },
+        },
+      },
+    });
+    if (!userInReach(actor, target, 'edit') || !target) {
+      throw new NotFoundException(`User with id = ${id} not found.`);
+    }
+    const driver = target.driver;
+    if (target.role !== Role.DRIVER || !driver) {
+      throw new BadRequestException('Only a driver has licence details.');
+    }
+    const fields = [
+      driver.licenseNumber !== data.licenseNumber && 'licenseNumber',
+      driver.licenseClass !== data.licenseClass && 'licenseClass',
+      driver.drivingLicensIssuedOn.getTime() !== data.issuedOn.getTime() &&
+        'issuedOn',
+      driver.drivingLicenseExpresOn.getTime() !== data.expiresOn.getTime() &&
+        'expiresOn',
+    ].filter((f): f is string => !!f);
+    if (fields.length > 0) {
+      try {
+        await this.prisma.$transaction(async (tx) => {
+          await tx.driver.update({
+            where: { id: driver.id },
+            data: {
+              licenseNumber: data.licenseNumber,
+              licenseClass: data.licenseClass,
+              drivingLicensIssuedOn: data.issuedOn,
+              drivingLicenseExpresOn: data.expiresOn,
+              updatedById: actor.userId,
+            },
+          });
+          await recordAudit(tx, {
+            actor,
+            action: 'user.license_updated',
+            entityType: 'user',
+            entityId: id,
+            companyId: target.companyId,
+            details: { fields },
+          });
+        });
+      } catch (error) {
+        if (uniqueClash(error)) throw new ConflictException(LICENSE_TAKEN);
+        throw error;
+      }
+    }
+    return this.staffDetail(actor, id);
+  }
+
+  /** Account and duty status changes, newest first, ending with the creation. */
+  async staffStatusHistory(
+    actor: UserActor,
+    id: string,
+  ): Promise<StaffHistoryEntry[]> {
+    const user = await this.prisma.user.findUnique({
+      where: { id },
+      select: {
+        companyId: true,
+        role: true,
+        createdAt: true,
+        createdById: true,
+      },
+    });
+    if (!userInReach(actor, user, 'view') || !user) {
+      throw new NotFoundException(`User with id = ${id} not found.`);
+    }
+    const rows = await this.prisma.auditLog.findMany({
+      where: {
+        entityType: 'user',
+        entityId: id,
+        action: { in: ['user.status_changed', 'user.duty_status_changed'] },
+      },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: STATUS_HISTORY_LIMIT,
+      select: {
+        id: true,
+        action: true,
+        actorId: true,
+        createdAt: true,
+        details: true,
+      },
+    });
+    const actorIds = [
+      ...new Set(
+        [...rows.map((r) => r.actorId), user.createdById].filter(
+          (a): a is string => !!a,
+        ),
+      ),
+    ];
+    const actors = actorIds.length
+      ? await this.prisma.user.findMany({
+          where: { id: { in: actorIds } },
+          select: { id: true, firstName: true, lastName: true, role: true },
+        })
+      : [];
+    const byId = new Map(actors.map((a) => [a.id, a]));
+    const actorOf = (actorId: string | null) =>
+      (actorId && byId.get(actorId)) || null;
+
+    const entries: StaffHistoryEntry[] = rows.map((row) => {
+      const d = asRecord(row.details);
+      const text = (v: unknown) => (typeof v === 'string' ? v : null);
+      const bool = (v: unknown) => (typeof v === 'boolean' ? v : null);
+      return row.action === 'user.duty_status_changed'
+        ? {
+            id: row.id,
+            kind: 'duty',
+            at: row.createdAt,
+            actor: actorOf(row.actorId),
+            status: text(d.status),
+            previousStatus: text(d.previousStatus),
+            note: text(d.note),
+          }
+        : {
+            id: row.id,
+            kind: 'account',
+            at: row.createdAt,
+            actor: actorOf(row.actorId),
+            enabled: bool(d.enabled),
+            previousEnabled: bool(d.previousEnabled),
+            note: text(d.note),
+          };
+    });
+    entries.push({
+      id: `created-${id}`,
+      kind: 'created',
+      at: user.createdAt,
+      actor: actorOf(user.createdById),
+      note: null,
+    });
+    return entries;
+  }
+}
+
+// ---------------------------------------------------------------- users pages: helpers
+
+const STATUS_HISTORY_LIMIT = 50;
+
+const DUTY_LABEL: Record<DriverStatus, string> = {
+  [DriverStatus.ACTIVE]: 'Active',
+  [DriverStatus.ON_LIVE]: 'On Leave',
+  [DriverStatus.SUSPENDED]: 'Suspended',
+  [DriverStatus.INACTIVE]: 'Inactive',
+};
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+/**
+ * Who the users pages manage (2026-12-26): a super admin, the platform's super
+ * admins (no company); a company admin, the staff of their own company.
+ */
+function staffScope(actor: UserActor): Prisma.UserWhereInput {
+  if (isSuperAdminActor(actor)) {
+    return { role: Role.SUPER_ADMIN, companyId: null };
+  }
+  if (isCompanyAdminActor(actor)) {
+    return {
+      companyId: actor.companyId!,
+      role: { in: [...COMPANY_ROLES] as Role[] },
+    };
+  }
+  throw new ForbiddenException('You are not allowed to view users.');
+}
+
+/** See STAFF_STATUSES: the account first, then a driver's duty status. */
+function staffStatusWhere(status: StaffStatus): Prisma.UserWhereInput {
+  switch (status) {
+    case 'ACTIVE':
+      return {
+        enabled: true,
+        OR: [
+          { driver: { is: null } },
+          { driver: { is: { status: 'ACTIVE' } } },
+        ],
+      };
+    case 'INACTIVE':
+      return {
+        OR: [{ enabled: false }, { driver: { is: { status: 'INACTIVE' } } }],
+      };
+    case 'ON_LEAVE':
+      return { enabled: true, driver: { is: { status: 'ON_LIVE' } } };
+    case 'SUSPENDED':
+      return { enabled: true, driver: { is: { status: 'SUSPENDED' } } };
+  }
+}
+
+export function staffStatusOf(
+  enabled: boolean,
+  driverStatus: string | null | undefined,
+): StaffStatus {
+  if (!enabled || driverStatus === 'INACTIVE') return 'INACTIVE';
+  if (driverStatus === 'ON_LIVE') return 'ON_LEAVE';
+  if (driverStatus === 'SUSPENDED') return 'SUSPENDED';
+  return 'ACTIVE';
+}
+
+/** Every word must match the first or last name, phone or email. */
+function staffSearchWhere(search: string | undefined): Prisma.UserWhereInput {
+  const words = (search ?? '').trim().split(/\s+/).filter(Boolean).slice(0, 5);
+  return words.length
+    ? {
+        AND: words.map((word) => ({
+          OR: [
+            { firstName: { contains: word, mode: 'insensitive' } },
+            { lastName: { contains: word, mode: 'insensitive' } },
+            { phone: { contains: word } },
+            { email: { contains: word, mode: 'insensitive' } },
+          ],
+        })),
+      }
+    : {};
+}
+
+const staffRowSelect = {
+  id: true,
+  firstName: true,
+  lastName: true,
+  email: true,
+  phone: true,
+  role: true,
+  enabled: true,
+  profilePictureUrl: true,
+  lastLogin: true,
+  createdAt: true,
+  driver: { select: { status: true } },
+} satisfies Prisma.UserSelect;
+
+type StaffRowSource = Prisma.UserGetPayload<{ select: typeof staffRowSelect }>;
+
+export interface StaffRow {
+  id: string;
+  firstName: string;
+  lastName: string;
+  email: string | null;
+  phone: string;
+  role: Role;
+  enabled: boolean;
+  /** The driver's duty status; null for everyone else. */
+  dutyStatus: DbDriverStatus | null;
+  status: StaffStatus;
+  profilePictureUrl: string | null;
+  lastLogin: Date | null;
+  createdAt: Date;
+}
+
+function toStaffRow(user: StaffRowSource): StaffRow {
+  const dutyStatus = user.driver?.status ?? null;
+  return {
+    id: user.id,
+    firstName: user.firstName,
+    lastName: user.lastName,
+    email: user.email,
+    phone: user.phone,
+    role: user.role,
+    enabled: user.enabled,
+    dutyStatus,
+    status: staffStatusOf(user.enabled, dutyStatus),
+    profilePictureUrl: user.profilePictureUrl,
+    lastLogin: user.lastLogin,
+    createdAt: user.createdAt,
+  };
+}
+
+export interface StaffStats {
+  total: number;
+  active: number;
+  inactive: number;
+  onLeave: number;
+  suspended: number;
+  byRole: Record<string, number>;
+}
+
+type HistoryActor = {
+  id: string;
+  firstName: string;
+  lastName: string;
+  role: Role;
+} | null;
+
+export type StaffHistoryEntry =
+  | {
+      id: string;
+      kind: 'account';
+      at: Date;
+      actor: HistoryActor;
+      enabled: boolean | null;
+      previousEnabled: boolean | null;
+      note: string | null;
+    }
+  | {
+      id: string;
+      kind: 'duty';
+      at: Date;
+      actor: HistoryActor;
+      status: string | null;
+      previousStatus: string | null;
+      note: string | null;
+    }
+  | { id: string; kind: 'created'; at: Date; actor: HistoryActor; note: null };
+
+export interface StaffDetail extends StaffRow, StaffAssignment {
+  gender: Gender | null;
+  enable2FA: boolean;
+  passwordSet: boolean;
+  realm: Realm;
+  companyId: string | null;
+  company: { id: string; name: string } | null;
+  createdBy: { firstName: string; lastName: string; role: Role } | null;
 }

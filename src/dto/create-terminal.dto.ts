@@ -1,10 +1,11 @@
-import { ApiProperty } from '@nestjs/swagger';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
   IsUUID,
   IsNotEmpty,
   IsString,
   IsOptional,
   IsEmail,
+  IsBoolean,
 } from 'class-validator';
 
 export class CreateTerminalDTO {
@@ -74,4 +75,13 @@ export class CreateTerminalDTO {
   })
   @IsOptional()
   longitude?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Starting status (create terminal page). Defaults to true (Active).',
+    example: true,
+  })
+  @IsOptional()
+  @IsBoolean()
+  isActive?: boolean;
 }

@@ -17,6 +17,8 @@ export const AUDIT_ACTIONS = [
   'user.created',
   'user.updated',
   'user.status_changed',
+  'user.duty_status_changed',
+  'user.license_updated',
   'platform_fee.created',
   'platform_fee.updated',
   'cancellation_policy.created',
@@ -39,6 +41,10 @@ export const AUDIT_ACTIONS = [
   'trip.completed',
   'trip.deleted',
   'bus_model.status_changed',
+  'city.updated',
+  'terminal.created',
+  'terminal.updated',
+  'terminal.status_changed',
 ] as const;
 export type AuditAction = (typeof AUDIT_ACTIONS)[number];
 
@@ -54,6 +60,8 @@ export const AUDIT_ENTITY_TYPES = [
   'refund',
   'trip',
   'bus_model',
+  'city',
+  'terminal',
 ] as const;
 export type AuditEntityType = (typeof AUDIT_ENTITY_TYPES)[number];
 

@@ -21,15 +21,8 @@ const webBody = () => ({
   totalSeats: 3,
   description: 'Mid-size',
   seatLayout: [
-    [
-      { type: 'driver', seatNumber: null },
-      { type: 'seat', seatNumber: '1' },
-    ],
-    [
-      { type: 'seat', seatNumber: '2' },
-      { type: 'aisle', seatNumber: null },
-      { type: 'seat', seatNumber: '3' },
-    ],
+    [{ type: 'driver' }, { type: 'seat' }],
+    [{ type: 'seat' }, { type: 'aisle' }, { type: 'seat' }],
   ],
 });
 
@@ -47,18 +40,18 @@ async function problems(cls: new () => object, body: object) {
 }
 
 describe('CreateBusModelDTO (F53)', () => {
-  it('accepts what the web app sends, keeping seat numbers as text', async () => {
+  it('accepts what the web app sends: cell types only', async () => {
     const { dto, errors } = await problems(CreateBusModelDTO, {
       ...webBody(),
       id: 'from-the-edit-form',
     });
     expect(errors).toEqual([]);
     const layout = (dto as CreateBusModelDTO).seatLayout;
-    expect(layout[1].map((c) => c.seatNumber)).toEqual(['2', null, '3']);
+    expect(layout[1].map((c) => c.type)).toEqual(['seat', 'aisle', 'seat']);
     expect(dto).not.toHaveProperty('id');
   });
 
-  it('accepts the optional fields missing and numeric seat numbers', async () => {
+  it('accepts the optional fields missing; drops seat numbers, which belong to a bus', async () => {
     const body: Record<string, unknown> = webBody();
     delete body.fuelType;
     delete body.description;
@@ -66,7 +59,9 @@ describe('CreateBusModelDTO (F53)', () => {
     body.seatLayout = [[{ type: 'seat', seatNumber: 7 }]];
     const { dto, errors } = await problems(CreateBusModelDTO, body);
     expect(errors).toEqual([]);
-    expect((dto as CreateBusModelDTO).seatLayout[0][0].seatNumber).toBe('7');
+    expect((dto as CreateBusModelDTO).seatLayout[0][0]).not.toHaveProperty(
+      'seatNumber',
+    );
   });
 
   it('refuses bad values instead of failing in the database', async () => {
@@ -84,9 +79,9 @@ describe('CreateBusModelDTO (F53)', () => {
     const { tv, ...noTv } = webBody().amenities;
     void tv;
     expect(await bad({ amenities: noTv })).toEqual(['amenities.tv:isBoolean']);
-    expect(
-      await bad({ seatLayout: [[{ type: 'bed', seatNumber: '1' }]] }),
-    ).toEqual(['seatLayout.0.0.type:isIn']);
+    expect(await bad({ seatLayout: [[{ type: 'bed' }]] })).toEqual([
+      'seatLayout.0.0.type:isIn',
+    ]);
     expect(await bad({ seatLayout: [{ type: 'seat' }] })).toContain(
       'seatLayout:isArray',
     );

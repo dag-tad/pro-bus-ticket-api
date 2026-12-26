@@ -1,11 +1,15 @@
+import { Type } from 'class-transformer';
 import {
+  IsBoolean,
   IsEmail,
   IsEnum,
   IsNotEmpty,
   IsOptional,
   IsString,
   IsUUID,
+  ValidateNested,
 } from 'class-validator';
+import { DriverLicenseDTO } from './driver-license.dto';
 import { Gender } from 'src/enums/gender.enum';
 import { REALM } from 'src/enums/realm.enum';
 import { ROLE } from 'src/enums/role.enum';
@@ -49,4 +53,15 @@ export class CreateUserDTO {
 
   @IsEnum(REALM)
   realm: REALM;
+
+  /** Two-step sign-in (a code by SMS after the password); off when left out. */
+  @IsOptional()
+  @IsBoolean()
+  enable2FA?: boolean;
+
+  /** Required for a DRIVER, refused for any other role: the driver record is created with the user. */
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => DriverLicenseDTO)
+  driver?: DriverLicenseDTO;
 }

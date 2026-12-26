@@ -25,6 +25,9 @@ import { AuthService } from 'src/auth/auth.service';
 import { PaginationDto } from 'src/dto/pagination.dto';
 import { CreateUserDTO } from 'src/dto/create-user.dto';
 import { UpdateUserDTO } from 'src/dto/update-user.dto';
+import { StaffListQueryDto } from 'src/dto/staff-list-query.dto';
+import { DriverLicenseDTO } from 'src/dto/driver-license.dto';
+import { DriverStatus } from 'src/enums/driver-status.enum';
 import { ROLE } from 'src/enums/role.enum';
 import { REALM } from 'src/enums/realm.enum';
 import { Gender } from 'src/enums/gender.enum';
@@ -526,8 +529,8 @@ const updateDto = (over: Partial<UpdateUserDTO>): UpdateUserDTO =>
 describe('UserService writes', () => {
   it('createUser: creates the user, texts a one-time password', async () => {
     const created = await s.users.createUser({
-      actor: superAdmin,
-      data: newUser({ companyId: ids.company2 }),
+      actor: companyAdmin,
+      data: newUser(),
     });
     expect(norm(created)).toMatchSnapshot();
     const id = (created as unknown as { id: string }).id;
@@ -546,8 +549,8 @@ describe('UserService writes', () => {
     expect(
       await errorOf(() =>
         s.users.createUser({
-          actor: superAdmin,
-          data: newUser({ phone: '0911000002', companyId: ids.company1 }),
+          actor: companyAdmin,
+          data: newUser({ phone: '0911000002' }),
         }),
       ),
     ).toMatchSnapshot();
@@ -1090,12 +1093,8 @@ describe('Changes made during the Prisma port (step 4d)', () => {
     expect(secrets(await s.users.findOneByPhone('0911000003'))).toEqual([]);
     expect(secrets(await s.auth.findOne('cora@selam.test'))).toEqual([]);
     const created = await s.users.createUser({
-      actor: superAdmin,
-      data: newUser({
-        phone: '0922000020',
-        email: 'x@selam.test',
-        companyId: ids.company1,
-      }),
+      actor: companyAdmin,
+      data: newUser({ phone: '0922000020', email: 'x@selam.test' }),
     });
     expect(secrets(created)).toEqual([]);
   });
@@ -1122,13 +1121,14 @@ describe('Changes made during the Prisma port (step 4d)', () => {
 
   it('createUser: company admins need a company, super admins must have none', async () => {
     const attempt = (
+      actor: typeof superAdmin | typeof companyAdmin,
       role: ROLE,
       companyId: string | undefined,
       phone: string,
     ) =>
       errorOf(() =>
         s.users.createUser({
-          actor: superAdmin,
+          actor,
           data: newUser({
             role,
             realm:
@@ -1141,18 +1141,22 @@ describe('Changes made during the Prisma port (step 4d)', () => {
           }),
         }),
       );
-    expect(await attempt(ROLE.COMPANY_ADMIN, undefined, '0922000030')).toEqual({
+    // 2026-12-26: a super admin's users never have a company.
+    expect(
+      await attempt(superAdmin, ROLE.COMPANY_ADMIN, ids.company2, '0922000030'),
+    ).toEqual({
       error: 'BadRequestException',
       status: 400,
-      message: 'A company admin must belong to a company.',
+      message:
+        "A super admin creates super admins only; company staff are added by their company's admin.",
     });
-    expect(await attempt(ROLE.SUPER_ADMIN, ids.company1, '0922000031')).toEqual(
-      {
-        error: 'BadRequestException',
-        status: 400,
-        message: 'A super admin must not belong to a company.',
-      },
-    );
+    expect(
+      await attempt(superAdmin, ROLE.SUPER_ADMIN, ids.company1, '0922000031'),
+    ).toEqual({
+      error: 'BadRequestException',
+      status: 400,
+      message: 'A super admin must not belong to a company.',
+    });
     expect(mockedSendSMS).not.toHaveBeenCalled();
     expect(
       await prisma.user.count({
@@ -1160,19 +1164,19 @@ describe('Changes made during the Prisma port (step 4d)', () => {
       }),
     ).toBe(0);
 
-    expect(await attempt(ROLE.COMPANY_ADMIN, ids.company2, '0922000032')).toBe(
-      'no error',
-    );
-    expect(await attempt(ROLE.SUPER_ADMIN, undefined, '0922000033')).toBe(
-      'no error',
-    );
+    expect(
+      await attempt(companyAdmin, ROLE.COMPANY_ADMIN, undefined, '0922000032'),
+    ).toBe('no error');
+    expect(
+      await attempt(superAdmin, ROLE.SUPER_ADMIN, undefined, '0922000033'),
+    ).toBe('no error');
     const rows = await prisma.user.findMany({
       where: { phone: { in: ['0922000032', '0922000033'] } },
       select: { role: true, companyId: true },
       orderBy: { phone: 'asc' },
     });
     expect(norm(rows)).toEqual([
-      { role: 'COMPANY_ADMIN', companyId: '<company2>' },
+      { role: 'COMPANY_ADMIN', companyId: '<company1>' },
       { role: 'SUPER_ADMIN' },
     ]);
   });
@@ -1268,7 +1272,7 @@ describe('F10: who may create which user', () => {
   });
 
   it('a company admin creates staff and other company admins in their own company only', async () => {
-    for (const role of [ROLE.SALES, ROLE.DRIVER, ROLE.COMPANY_ADMIN]) {
+    for (const role of [ROLE.SALES, ROLE.CONDUCTOR, ROLE.COMPANY_ADMIN]) {
       expect(await attempt(companyAdmin, { role })).toEqual({
         result: 'no error',
         row: {
@@ -1286,9 +1290,15 @@ describe('F10: who may create which user', () => {
     expect(
       (await attempt(companyAdmin, { companyId: ids.company1 })).result,
     ).toBe('no error');
+    // Only the four roles of the users page (2026-12-26).
+    for (const role of [ROLE.MAKER, ROLE.CHECKER, ROLE.DISPACHER]) {
+      expect(await attempt(companyAdmin, { role })).toEqual(
+        refused(400, `Users with role ${role} cannot be created here.`),
+      );
+    }
   });
 
-  it('a super admin creates super admins and company staff, company admins included', async () => {
+  it('a super admin creates super admins only, never with a company (2026-12-26)', async () => {
     expect(
       await attempt(superAdmin, {
         role: ROLE.SUPER_ADMIN,
@@ -1303,31 +1313,17 @@ describe('F10: who may create which user', () => {
         createdById: ids.admin,
       },
     });
+    const staffOnly = refused(
+      400,
+      "A super admin creates super admins only; company staff are added by their company's admin.",
+    );
     expect(
       await attempt(superAdmin, {
         role: ROLE.COMPANY_ADMIN,
         companyId: ids.company2,
       }),
-    ).toEqual({
-      result: 'no error',
-      row: {
-        role: 'COMPANY_ADMIN',
-        realm: 'TRANSPORT_COMPANY',
-        companyId: ids.company2,
-        createdById: ids.admin,
-      },
-    });
-    expect(await attempt(superAdmin, { role: ROLE.SALES })).toEqual(
-      refused(400, 'Choose the company the new user belongs to.'),
-    );
-    expect(
-      (await attempt(superAdmin, { role: ROLE.SALES, companyId: randomUUID() }))
-        .result,
-    ).toEqual({
-      error: 'NotFoundException',
-      status: 404,
-      message: 'The selected company was not found.',
-    });
+    ).toEqual(staffOnly);
+    expect(await attempt(superAdmin, { role: ROLE.SALES })).toEqual(staffOnly);
   });
 
   it('role and realm must be given and match; passengers are not created here', async () => {
@@ -1408,14 +1404,31 @@ describe('F11: who may edit which user, and what', () => {
   };
 
   it('a company admin edits users of their own company, including their role within the company', async () => {
-    expect(await edit(companyAdmin, ids.sales2, { role: ROLE.DRIVER })).toBe(
+    expect(await edit(companyAdmin, ids.sales2, { role: ROLE.CONDUCTOR })).toBe(
       'no error',
     );
     expect(await userRow(ids.sales2)).toMatchObject({
       lastName: 'Edited',
-      role: 'DRIVER',
+      role: 'CONDUCTOR',
       companyId: ids.company1,
     });
+  });
+
+  it('a role edit does not make a driver or stop one being a driver (2026-12-26)', async () => {
+    expect(await edit(companyAdmin, ids.sales2, { role: ROLE.DRIVER })).toEqual(
+      {
+        error: 'BadRequestException',
+        status: 400,
+        message:
+          'A role edit cannot make a user a driver or stop them being one; create the driver as a new user instead.',
+      },
+    );
+    expect(await edit(companyAdmin, ids.sales2, { role: ROLE.MAKER })).toEqual({
+      error: 'BadRequestException',
+      status: 400,
+      message: 'Users cannot be given the role MAKER here.',
+    });
+    expect((await userRow(ids.sales2)).role).toBe('CONDUCTOR');
   });
 
   it('a company admin cannot reach users of another company or a super admin: same answer as an unknown id', async () => {
@@ -1436,9 +1449,9 @@ describe('F11: who may edit which user, and what', () => {
       error: 'BadRequestException',
       status: 400,
       message:
-        'The role DRIVER cannot be changed to SUPER_ADMIN; a role can only change within its realm.',
+        'The role CONDUCTOR cannot be changed to SUPER_ADMIN; a role can only change within its realm.',
     });
-    expect((await userRow(ids.sales2)).role).toBe('DRIVER');
+    expect((await userRow(ids.sales2)).role).toBe('CONDUCTOR');
   });
 
   it('a super admin edits users of any company and other super admins', async () => {
@@ -2568,5 +2581,469 @@ describe('AuthService getMe: the profile page extras', () => {
     await s.auth.login({ phone: '0922000803', password: PASSWORDS.current });
     const after = (await s.auth.getMe(p.idle)).lastLogin;
     expect(after?.getTime()).toBeGreaterThanOrEqual(start - 1000);
+  });
+});
+
+// ---------------------------------------------------------------- users pages
+
+describe('Users pages: list, cards, detail, status, duty and licence (2026-12-26)', () => {
+  const company3 = randomUUID();
+  const company3Admin = {
+    userId: '',
+    role: 'COMPANY_ADMIN',
+    realm: 'TRANSPORT_COMPANY',
+    companyId: company3,
+  };
+  const p = {
+    driver: '0933000001',
+    conductor: '0933000002',
+    sales: '0933000003',
+    admin2: '0933000004',
+  };
+  const licence = (over: Partial<DriverLicenseDTO> = {}): DriverLicenseDTO =>
+    Object.assign(new DriverLicenseDTO(), {
+      licenseNumber: 'ETH-DL-900001',
+      licenseClass: 'Public 1',
+      issuedOn: new Date('2023-01-14'),
+      expiresOn: new Date('2028-01-13'),
+      ...over,
+    });
+  const staff = (
+    phone: string,
+    role: ROLE,
+    over: Partial<CreateUserDTO> = {},
+  ) =>
+    s.users.createUser({
+      actor: company3Admin,
+      data: newUser({
+        phone,
+        role,
+        email: `${phone}@c3.test`,
+        firstName: `F${phone.slice(-2)}`,
+        lastName: 'Crew',
+        ...over,
+      }),
+    });
+  const query = (over: Partial<StaffListQueryDto> = {}) =>
+    Object.assign(new StaffListQueryDto(), { page: 1, limit: 50, ...over });
+  const userId = async (phone: string) =>
+    (await prisma.user.findUniqueOrThrow({ where: { phone } })).id;
+
+  beforeAll(async () => {
+    await prisma.$executeRaw`
+      INSERT INTO transport_companies (id, "licenseNumber", name, "tradeName", "phoneNumber", region,
+                                       city, status, "commissionValue", "createdAt", "updatedAt")
+      VALUES (${company3}::uuid, 'LIC-3', 'Abay Bus', 'Abay Bus', '0911111113', 'Amhara', 'Bahir Dar',
+              'ACTIVE'::transport_companies_status_enum, 7.5, ${day(3)}, ${day(3)})`;
+    const admin = await prisma.user.create({
+      data: {
+        firstName: 'Hiwot',
+        lastName: 'Admin',
+        phone: '0933000000',
+        role: 'COMPANY_ADMIN',
+        realm: 'TRANSPORT_COMPANY',
+        companyId: company3,
+      },
+    });
+    company3Admin.userId = admin.id;
+  });
+
+  it('creates a driver with their licence in one step; refuses a missing, misplaced or bad licence', async () => {
+    expect(await errorOf(() => staff(p.driver, ROLE.DRIVER))).toEqual({
+      error: 'BadRequestException',
+      status: 400,
+      message:
+        'A driver needs their licence: number, class, issue and expiry dates.',
+    });
+    expect(
+      await errorOf(() => staff(p.sales, ROLE.SALES, { driver: licence() })),
+    ).toEqual({
+      error: 'BadRequestException',
+      status: 400,
+      message: 'Only a driver has licence details.',
+    });
+    expect(
+      await errorOf(() =>
+        staff(p.driver, ROLE.DRIVER, {
+          driver: licence({ expiresOn: new Date('2022-01-01') }),
+        }),
+      ),
+    ).toEqual({
+      error: 'BadRequestException',
+      status: 400,
+      message: 'The licence expiry date must be after its issue date.',
+    });
+    expect(
+      await prisma.user.count({
+        where: { phone: { in: [p.driver, p.sales] } },
+      }),
+    ).toBe(0);
+
+    await staff(p.driver, ROLE.DRIVER, { driver: licence(), enable2FA: true });
+    const row = await prisma.user.findUniqueOrThrow({
+      where: { phone: p.driver },
+      select: { role: true, companyId: true, enable2FA: true, driver: true },
+    });
+    expect(row).toMatchObject({
+      role: 'DRIVER',
+      companyId: company3,
+      enable2FA: true,
+      driver: {
+        companyId: company3,
+        licenseNumber: 'ETH-DL-900001',
+        licenseClass: 'Public 1',
+        status: 'ACTIVE',
+        createdById: company3Admin.userId,
+      },
+    });
+    // The same licence number again is a conflict, and nothing is written.
+    expect(
+      await errorOf(() =>
+        staff('0933000009', ROLE.DRIVER, { driver: licence() }),
+      ),
+    ).toEqual({
+      error: 'ConflictException',
+      status: 409,
+      message: 'Another driver already has this licence number.',
+    });
+    expect(await prisma.user.count({ where: { phone: '0933000009' } })).toBe(0);
+
+    await staff(p.conductor, ROLE.CONDUCTOR);
+    await staff(p.sales, ROLE.SALES);
+    await staff(p.admin2, ROLE.COMPANY_ADMIN);
+  });
+
+  it("lists a company admin's own staff only, with search and role filter", async () => {
+    const list = await s.users.listStaff(company3Admin, query());
+    expect(list.data.map((u) => u.phone).sort()).toEqual(
+      ['0933000000', p.driver, p.conductor, p.sales, p.admin2].sort(),
+    );
+    expect(list.data.find((u) => u.phone === p.driver)).toMatchObject({
+      role: 'DRIVER',
+      status: 'ACTIVE',
+      dutyStatus: 'ACTIVE',
+    });
+    expect(list.data.find((u) => u.phone === p.sales)).toMatchObject({
+      dutyStatus: null,
+      status: 'ACTIVE',
+    });
+    expect(JSON.stringify(list)).not.toMatch(
+      /"password"|passwordHistory|fanNumber/,
+    );
+
+    const phones = async (over: Partial<StaffListQueryDto>) =>
+      (await s.users.listStaff(company3Admin, query(over))).data.map(
+        (u) => u.phone,
+      );
+    expect(await phones({ search: '933000003' })).toEqual([p.sales]);
+    expect(await phones({ search: `${p.conductor}@C3.TEST` })).toEqual([
+      p.conductor,
+    ]);
+    expect(await phones({ search: 'F01 crew' })).toEqual([p.driver]);
+    expect(await phones({ role: ROLE.CONDUCTOR })).toEqual([p.conductor]);
+    // Another company's staff are never listed.
+    expect(await phones({ search: '0911000002' })).toEqual([]);
+  });
+
+  it("lists a super admin's platform super admins only, all without a company", async () => {
+    const list = await s.users.listStaff(superAdmin, query({ limit: 100 }));
+    expect(list.data.length).toBeGreaterThan(0);
+    expect(list.data.some((u) => u.id === ids.admin)).toBe(true);
+    expect(list.data.every((u) => u.role === 'SUPER_ADMIN')).toBe(true);
+    const rows = await prisma.user.findMany({
+      where: { id: { in: list.data.map((u) => u.id) } },
+      select: { companyId: true },
+    });
+    expect(rows.every((r) => r.companyId === null)).toBe(true);
+  });
+
+  it('detail: licence for a driver, who added them; out of reach is a 404', async () => {
+    const driverId = await userId(p.driver);
+    const detail = await s.users.staffDetail(company3Admin, driverId);
+    expect(detail).toMatchObject({
+      role: 'DRIVER',
+      status: 'ACTIVE',
+      enable2FA: true,
+      company: { id: company3, name: 'Abay Bus' },
+      createdBy: {
+        firstName: 'Hiwot',
+        lastName: 'Admin',
+        role: 'COMPANY_ADMIN',
+      },
+      driverLicense: { licenseNumber: 'ETH-DL-900001', status: 'ACTIVE' },
+      assignedBus: null,
+    });
+    expect(JSON.stringify(detail)).not.toMatch(
+      /"password"|passwordHistory|fanNumber/,
+    );
+    expect(
+      await errorOf(() => s.users.staffDetail(companyAdmin, driverId)),
+    ).toEqual({
+      error: 'NotFoundException',
+      status: 404,
+      message: 'User with id = <uuid> not found.',
+    });
+  });
+
+  it('account status: off ends sessions; unchanged is 409; a note alone is recorded; never your own', async () => {
+    const id = await userId(p.sales);
+    redis.store.set(`auth:refreshToken:user:${id}`, 'r');
+    const off = await s.users.setStaffStatus(
+      company3Admin,
+      id,
+      false,
+      'Left the company.',
+    );
+    expect(off).toMatchObject({ enabled: false, status: 'INACTIVE' });
+    expect(redis.store.has(`auth:refreshToken:user:${id}`)).toBe(false);
+    expect(
+      await errorOf(() => s.users.setStaffStatus(company3Admin, id, false)),
+    ).toEqual({
+      error: 'ConflictException',
+      status: 409,
+      message: 'The account is already Inactive.',
+    });
+    await s.users.setStaffStatus(company3Admin, id, false, 'Contract ended.');
+    expect(
+      await errorOf(() =>
+        s.users.setStaffStatus(company3Admin, company3Admin.userId, false),
+      ),
+    ).toEqual({
+      error: 'BadRequestException',
+      status: 400,
+      message: 'You cannot change the status of your own account.',
+    });
+    expect(
+      await errorOf(() => s.users.setStaffStatus(companyAdmin, id, true)),
+    ).toMatchObject({ status: 404 });
+
+    const audit = await prisma.auditLog.findMany({
+      where: { entityId: id, action: 'user.status_changed' },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      select: { details: true, actorId: true, companyId: true },
+    });
+    expect(audit).toEqual([
+      {
+        details: {
+          enabled: false,
+          previousEnabled: true,
+          note: 'Left the company.',
+        },
+        actorId: company3Admin.userId,
+        companyId: company3,
+      },
+      {
+        details: {
+          enabled: false,
+          previousEnabled: false,
+          note: 'Contract ended.',
+        },
+        actorId: company3Admin.userId,
+        companyId: company3,
+      },
+    ]);
+    expect(
+      (
+        await s.users.listStaff(company3Admin, query({ status: 'INACTIVE' }))
+      ).data.map((u) => u.phone),
+    ).toEqual([p.sales]);
+  });
+
+  it('duty status: drivers only; on leave and suspended show in the list and cards', async () => {
+    const driverId = await userId(p.driver);
+    const conductorId = await userId(p.conductor);
+    expect(
+      await errorOf(() =>
+        s.users.setDutyStatus(company3Admin, conductorId, DriverStatus.ON_LIVE),
+      ),
+    ).toEqual({
+      error: 'BadRequestException',
+      status: 400,
+      message: 'Only a driver has a duty status.',
+    });
+    const leave = await s.users.setDutyStatus(
+      company3Admin,
+      driverId,
+      DriverStatus.ON_LIVE,
+      'Annual leave.',
+    );
+    expect(leave).toMatchObject({
+      status: 'ON_LEAVE',
+      dutyStatus: 'ON_LIVE',
+      enabled: true,
+    });
+    expect(
+      await errorOf(() =>
+        s.users.setDutyStatus(company3Admin, driverId, DriverStatus.ON_LIVE),
+      ),
+    ).toEqual({
+      error: 'ConflictException',
+      status: 409,
+      message: 'The driver is already On Leave.',
+    });
+    expect(
+      (
+        await s.users.listStaff(company3Admin, query({ status: 'ON_LEAVE' }))
+      ).data.map((u) => u.phone),
+    ).toEqual([p.driver]);
+
+    const stats = await s.users.staffStats(company3Admin);
+    expect(stats).toEqual({
+      total: 5,
+      active: 3,
+      inactive: 1,
+      onLeave: 1,
+      suspended: 0,
+      byRole: { COMPANY_ADMIN: 2, DRIVER: 1, CONDUCTOR: 1, SALES: 1 },
+    });
+
+    await s.users.setDutyStatus(
+      company3Admin,
+      driverId,
+      DriverStatus.SUSPENDED,
+    );
+    const history = await s.users.staffStatusHistory(company3Admin, driverId);
+    expect(
+      history.map((e) => ({ ...e, id: undefined, at: undefined })),
+    ).toEqual([
+      {
+        kind: 'duty',
+        actor: {
+          id: company3Admin.userId,
+          firstName: 'Hiwot',
+          lastName: 'Admin',
+          role: 'COMPANY_ADMIN',
+        },
+        status: 'SUSPENDED',
+        previousStatus: 'ON_LIVE',
+        note: null,
+      },
+      {
+        kind: 'duty',
+        actor: {
+          id: company3Admin.userId,
+          firstName: 'Hiwot',
+          lastName: 'Admin',
+          role: 'COMPANY_ADMIN',
+        },
+        status: 'ON_LIVE',
+        previousStatus: 'ACTIVE',
+        note: 'Annual leave.',
+      },
+      {
+        kind: 'created',
+        actor: {
+          id: company3Admin.userId,
+          firstName: 'Hiwot',
+          lastName: 'Admin',
+          role: 'COMPANY_ADMIN',
+        },
+        note: null,
+      },
+    ]);
+  });
+
+  it('licence edit: drivers only, audited by field, a taken number is a 409', async () => {
+    const driverId = await userId(p.driver);
+    const updated = await s.users.updateDriverLicense(
+      company3Admin,
+      driverId,
+      licence({ licenseClass: 'Public 2', expiresOn: new Date('2029-01-13') }),
+    );
+    expect(updated.driverLicense).toMatchObject({ licenseClass: 'Public 2' });
+    expect(
+      (
+        await prisma.auditLog.findFirstOrThrow({
+          where: { entityId: driverId, action: 'user.license_updated' },
+        })
+      ).details,
+    ).toEqual({ fields: ['licenseClass', 'expiresOn'] });
+
+    await prisma.driver.create({
+      data: {
+        userId: ids.sales3,
+        companyId: ids.company2,
+        licenseNumber: 'ETH-DL-TAKEN',
+        drivingLicensIssuedOn: new Date('2020-01-01'),
+        drivingLicenseExpresOn: new Date('2030-01-01'),
+        createdById: ids.admin,
+      },
+    });
+    expect(
+      await errorOf(() =>
+        s.users.updateDriverLicense(
+          company3Admin,
+          driverId,
+          licence({ licenseNumber: 'ETH-DL-TAKEN' }),
+        ),
+      ),
+    ).toEqual({
+      error: 'ConflictException',
+      status: 409,
+      message: 'Another driver already has this licence number.',
+    });
+    const conductorId = await userId(p.conductor);
+    expect(
+      await errorOf(() =>
+        s.users.updateDriverLicense(company3Admin, conductorId, licence()),
+      ),
+    ).toEqual({
+      error: 'BadRequestException',
+      status: 400,
+      message: 'Only a driver has licence details.',
+    });
+  });
+
+  it("edit: another user's phone number is a 400, not a 500; your own number is fine", async () => {
+    const conductorId = await userId(p.conductor);
+    expect(
+      await errorOf(() =>
+        s.users.updateateUser({
+          actor: company3Admin,
+          id: conductorId,
+          data: updateDto({ firstName: 'Renamed', phone: p.driver }),
+        }),
+      ),
+    ).toEqual({
+      error: 'BadRequestException',
+      status: 400,
+      message: `User with phone number ${p.driver} already exist.`,
+    });
+    expect(
+      await prisma.user.findUniqueOrThrow({
+        where: { id: conductorId },
+        select: { firstName: true, phone: true },
+      }),
+    ).toEqual({ firstName: 'F02', phone: p.conductor });
+
+    await s.users.updateateUser({
+      actor: company3Admin,
+      id: conductorId,
+      data: updateDto({ firstName: 'Renamed', phone: p.conductor }),
+    });
+    expect(
+      (await prisma.user.findUniqueOrThrow({ where: { id: conductorId } }))
+        .firstName,
+    ).toBe('Renamed');
+  });
+
+  it('only super admins and company admins use the users pages', async () => {
+    expect(
+      await errorOf(() =>
+        s.users.listStaff(
+          {
+            userId: ids.sales1,
+            role: 'SALES',
+            realm: 'TRANSPORT_COMPANY',
+            companyId: ids.company1,
+          },
+          query(),
+        ),
+      ),
+    ).toEqual({
+      error: 'ForbiddenException',
+      status: 403,
+      message: 'You are not allowed to view users.',
+    });
   });
 });

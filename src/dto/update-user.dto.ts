@@ -1,4 +1,5 @@
 import {
+  IsBoolean,
   IsEmail,
   IsEnum,
   IsNotEmpty,
@@ -42,4 +43,8 @@ export class UpdateUserDTO {
   @IsOptional()
   @IsEnum(ROLE)
   role: ROLE;
+
+  @IsOptional()
+  @IsBoolean()
+  enable2FA?: boolean;
 }

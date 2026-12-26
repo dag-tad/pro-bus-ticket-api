@@ -861,11 +861,9 @@ exports[`BusService writes createBusModel: returns the saved model with its crea
   "seatLayout": [
     [
       {
-        "seatNumber": "1",
         "type": "seat",
       },
       {
-        "seatNumber": "2",
         "type": "seat",
       },
     ],

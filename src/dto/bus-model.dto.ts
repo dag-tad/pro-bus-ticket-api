@@ -1,5 +1,5 @@
 import { ApiProperty, PartialType } from '@nestjs/swagger';
-import { Transform, Type } from 'class-transformer';
+import { Type } from 'class-transformer';
 import {
   IsArray,
   IsBoolean,
@@ -17,25 +17,15 @@ import { FuelType } from 'src/enums/fuel-type.enum';
 
 const CELL_TYPES = ['driver', 'seat', 'aisle', 'door', 'restroom'] as const;
 
-/** F53: a cell of a bus model layout; seat numbers are text, as the web app sends them. */
+/**
+ * F53: a cell of a bus model layout. A model only says where seats, aisles and
+ * doors are: seat numbers belong to a bus (CreateBusDTO.seatLayout), so a
+ * `seatNumber` sent here is dropped by the global whitelist and never stored.
+ */
 class BusModelSeatCellDTO {
   @ApiProperty({ enum: CELL_TYPES, example: 'seat' })
   @IsIn(CELL_TYPES)
   type!: (typeof CELL_TYPES)[number];
-
-  @ApiProperty({
-    type: 'string',
-    nullable: true,
-    required: false,
-    example: '12',
-    description: 'Text; a number is accepted and stored as text',
-  })
-  @Transform(({ value }: { value: unknown }) =>
-    typeof value === 'number' ? String(value) : value,
-  )
-  @IsString()
-  @IsOptional()
-  seatNumber?: string | null;
 }
 
 export class BusAmenitiesDTO {
@@ -125,16 +115,8 @@ export class CreateBusModelDTO {
     type: 'array',
     items: { type: 'array', items: { type: 'object' } },
     example: [
-      [
-        { type: 'seat', seatNumber: '1' },
-        { type: 'seat', seatNumber: '2' },
-        { type: 'door', seatNumber: null },
-      ],
-      [
-        { type: 'seat', seatNumber: '3' },
-        { type: 'aisle', seatNumber: null },
-        { type: 'seat', seatNumber: '4' },
-      ],
+      [{ type: 'seat' }, { type: 'seat' }, { type: 'door' }],
+      [{ type: 'seat' }, { type: 'aisle' }, { type: 'seat' }],
     ],
   })
   @IsArray()

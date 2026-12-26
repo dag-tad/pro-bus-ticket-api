@@ -534,6 +534,20 @@ exports[`TerminalsService findAllTerminals: search is case-insensitive 1`] = `
 {
   "data": [
     {
+      "city": {
+        "cityName": "Bole",
+        "createdAt": "2026-01-01T08:30:00.000Z",
+        "id": "<cityAddis>",
+        "region": "Addis Ababa",
+        "updatedAt": "2026-01-01T08:30:00.000Z",
+      },
+      "createdAt": "2026-01-02T08:30:00.000Z",
+      "id": "<terminalLamberet>",
+      "isActive": false,
+      "name": "Lamberet",
+      "updatedAt": "2026-01-02T08:30:00.000Z",
+    },
+    {
       "address": {
         "subCity": "Bole",
         "woreda": "03",
@@ -564,7 +578,7 @@ exports[`TerminalsService findAllTerminals: search is case-insensitive 1`] = `
     "hasPreviousPage": false,
     "limit": 10,
     "page": 1,
-    "totalItems": 1,
+    "totalItems": 2,
     "totalPages": 1,
   },
 }

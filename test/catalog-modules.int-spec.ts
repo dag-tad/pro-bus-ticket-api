@@ -16,7 +16,14 @@
 // Time zone: test/support/global-setup.ts sets TZ=UTC (production runs in UTC).
 import { randomUUID } from 'crypto';
 import { ConfigService } from '@nestjs/config';
+import { CityController } from 'src/city/city.controller';
 import { CityService } from 'src/city/city.service';
+import { CityListQueryDto } from 'src/dto/city-list-query.dto';
+import { CreateCityDTO } from 'src/dto/create-city.dto';
+import { TerminalListQueryDto } from 'src/dto/terminal-list-query.dto';
+import { UpdateCityDTO } from 'src/dto/update-city.dto';
+import { CreateTerminalDTO } from 'src/dto/create-terminal.dto';
+import { UpdateTerminalStatusDto } from 'src/dto/update-terminal-status.dto';
 import { TerminalsService } from 'src/terminals/terminals.service';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
@@ -264,7 +271,409 @@ describe('CityService', () => {
   });
 });
 
+// ---------------------------------------------------------------- cities page
+
+describe('Cities page: region filter, region search and summary', () => {
+  // After the create test above: Bole and Kality (Addis Ababa), Adama (Oromia),
+  // Mekelle (Tigray).
+  const names = (result: { data: { cityName: string }[] }) =>
+    result.data.map((c) => c.cityName);
+  const query = (over: Partial<CityListQueryDto>) =>
+    Object.assign(new CityListQueryDto(), over);
+
+  it('the region filter keeps only that region', async () => {
+    const result = await s.city.findAll(
+      query({
+        region: REGION.ADDIS_ABABA,
+        sortBy: 'cityName',
+        sortOrder: 'ASC',
+      }),
+    );
+    expect(names(result)).toEqual(['Bole', 'Kality']);
+    expect(result.meta.totalItems).toBe(2);
+  });
+
+  it('the search matches a region name as well as a city name', async () => {
+    const byRegion = await s.city.findAll(query({ search: 'orom' }));
+    expect(names(byRegion)).toEqual(['Adama']);
+    const byCity = await s.city.findAll(query({ search: 'MEK' }));
+    expect(names(byCity)).toEqual(['Mekelle']);
+    const both = await s.city.findAll(
+      query({ search: 'a', region: REGION.TIGRAY }),
+    );
+    // "Tigray" contains an a: the region filter still applies.
+    expect(names(both)).toEqual(['Mekelle']);
+    expect(names(await s.city.findAll(query({ search: 'zzz' })))).toEqual([]);
+  });
+
+  it('sorting by region groups each region, its cities in name order', async () => {
+    const result = await s.city.findAll(
+      query({ sortBy: 'region', sortOrder: 'ASC' }),
+    );
+    // Region order is the enum's: Addis Ababa, Dire Dawa, Tigray, …, Oromia.
+    expect(names(result)).toEqual(['Bole', 'Kality', 'Mekelle', 'Adama']);
+  });
+
+  it('the list query refuses an unknown region', async () => {
+    const errors = await validate(
+      plainToInstance(CityListQueryDto, { region: 'Atlantis' }),
+    );
+    expect(errors.map((e) => e.property)).toEqual(['region']);
+    expect(
+      await validate(plainToInstance(CityListQueryDto, { region: 'Oromia' })),
+    ).toEqual([]);
+  });
+
+  it('the summary counts cities, regions, active terminals and active routes', async () => {
+    const active = randomUUID();
+    const inactive = randomUUID();
+    await prisma.$executeRaw`
+      INSERT INTO routes (id, "companyId", "originCityId", "originTerminalId",
+                          "destinationCityId", "destinationTerminalId", distance, "isActive")
+      VALUES (${active}::uuid, ${ids.company1}::uuid, ${ids.cityAdama}::uuid,
+              ${ids.terminalAdama}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalBole}::uuid,
+              99, true),
+             (${inactive}::uuid, ${ids.company1}::uuid, ${ids.cityAddis}::uuid,
+              ${ids.terminalBole}::uuid, ${ids.cityMekelle}::uuid,
+              ${ids.terminalLamberet}::uuid, 780, false)`;
+    try {
+      expect(await s.city.cityStats()).toEqual({
+        totalCities: 4,
+        regionsCovered: 3,
+        totalRegions: 13,
+        // Bole (two terminals, one active) and Adama; Kality and Mekelle have none.
+        citiesWithTerminals: 2,
+        // The inactive route to Mekelle does not count.
+        citiesOnRoutes: 2,
+      });
+    } finally {
+      await prisma.$executeRaw`DELETE FROM routes WHERE id IN (${active}::uuid, ${inactive}::uuid)`;
+    }
+  });
+
+  it('the summary is for super admins only; the list stays public', () => {
+    const reflector = new Reflector();
+    const proto = CityController.prototype as unknown as Record<
+      string,
+      unknown
+    >;
+    const stats = proto.cityStats as (...args: never[]) => unknown;
+    expect(Reflect.getMetadata(GUARDS_METADATA, stats) as unknown[]).toEqual([
+      AccessTokenJWTGuard,
+      AccessGuard,
+    ]);
+    expect(reflector.get<unknown>(ACCESS_KEY, stats)).toEqual({
+      realms: ['SYSTEM'],
+      roles: ['SUPER_ADMIN'],
+      mode: 'AND',
+    });
+    const list = proto.findAll as (...args: never[]) => unknown;
+    expect(Reflect.getMetadata(GUARDS_METADATA, list)).toBeUndefined();
+  });
+});
+
+describe('Register city page: name rules', () => {
+  it('the create body trims the name and refuses a blank or too long one', async () => {
+    const dto = plainToInstance(CreateCityDTO, {
+      region: 'Oromia',
+      cityName: '  Bishoftu  ',
+    });
+    expect(dto.cityName).toBe('Bishoftu');
+    expect(await validate(dto)).toEqual([]);
+    for (const cityName of ['   ', 'x'.repeat(101), 42]) {
+      const errors = await validate(
+        plainToInstance(CreateCityDTO, { region: 'Oromia', cityName }),
+      );
+      expect(errors.map((e) => e.property)).toEqual(['cityName']);
+    }
+    const errors = await validate(
+      plainToInstance(CreateCityDTO, {
+        region: 'South Ethiopia',
+        cityName: 'Wolaita',
+      }),
+    );
+    expect(errors.map((e) => e.property)).toEqual(['region']);
+  });
+
+  it('a name already in the region, in any letter case, is a 409 naming it', async () => {
+    expect(
+      await errorOf(() =>
+        s.city.create(ids.admin, { region: REGION.OROMIA, cityName: 'ADAMA' }),
+      ),
+    ).toEqual({
+      error: 'ConflictException',
+      status: 409,
+      message: 'Adama is already registered in Oromia.',
+    });
+  });
+
+  it('the same name in another region is allowed, and records its creator', async () => {
+    const created = await s.city.create(ids.admin, {
+      region: REGION.AMHARA,
+      cityName: 'Adama',
+    });
+    expect(created).toMatchObject({
+      region: 'Amhara',
+      cityName: 'Adama',
+      createdByUser: { id: ids.admin },
+    });
+    await prisma.city.delete({ where: { id: created.id } });
+  });
+});
+
+describe('Edit city page: one city, rename and region change', () => {
+  const actor = { userId: ids.admin, role: 'SUPER_ADMIN' };
+  const auditFor = (entityId: string) =>
+    prisma.auditLog.findMany({
+      where: { entityType: 'city', entityId },
+      orderBy: { createdAt: 'asc' },
+    });
+
+  it('the update body takes either field, trimmed, with the create rules', async () => {
+    expect(await validate(plainToInstance(UpdateCityDTO, {}))).toEqual([]);
+    const dto = plainToInstance(UpdateCityDTO, { cityName: '  Bahir Dar ' });
+    expect(dto.cityName).toBe('Bahir Dar');
+    expect(await validate(dto)).toEqual([]);
+    for (const cityName of ['   ', 'x'.repeat(101), 42]) {
+      const errors = await validate(
+        plainToInstance(UpdateCityDTO, { cityName }),
+      );
+      expect(errors.map((e) => e.property)).toEqual(['cityName']);
+    }
+    const errors = await validate(
+      plainToInstance(UpdateCityDTO, { region: 'South Ethiopia' }),
+    );
+    expect(errors.map((e) => e.property)).toEqual(['region']);
+  });
+
+  it('one city comes with its active route and terminal counts', async () => {
+    const active = randomUUID();
+    const inactive = randomUUID();
+    await prisma.$executeRaw`
+      INSERT INTO routes (id, "companyId", "originCityId", "originTerminalId",
+                          "destinationCityId", "destinationTerminalId", distance, "isActive")
+      VALUES (${active}::uuid, ${ids.company1}::uuid, ${ids.cityAddis}::uuid,
+              ${ids.terminalBole}::uuid, ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid,
+              99, true),
+             (${inactive}::uuid, ${ids.company1}::uuid, ${ids.cityAdama}::uuid,
+              ${ids.terminalAdama}::uuid, ${ids.cityMekelle}::uuid,
+              ${ids.terminalLamberet}::uuid, 700, false)`;
+    try {
+      expect(await s.city.findOne(ids.cityAdama)).toMatchObject({
+        id: ids.cityAdama,
+        region: 'Oromia',
+        cityName: 'Adama',
+        // Arriving counts as well as leaving; the inactive route does not.
+        usage: { activeRoutes: 1, activeTerminals: 1 },
+      });
+    } finally {
+      await prisma.$executeRaw`DELETE FROM routes WHERE id IN (${active}::uuid, ${inactive}::uuid)`;
+    }
+    expect(await s.city.findOne(randomUUID())).toBeNull();
+  });
+
+  it('renames and moves a city, audited; a name taken in the region is a 409', async () => {
+    const city = await s.city.create(ids.admin, {
+      region: REGION.OROMIA,
+      cityName: 'Bishoftu',
+    });
+    try {
+      // Another city's name, any letter case.
+      expect(
+        await errorOf(() =>
+          s.city.update(city.id, { cityName: 'ADAMA' }, actor),
+        ),
+      ).toEqual({
+        error: 'ConflictException',
+        status: 409,
+        message: 'Adama is already registered in Oromia.',
+      });
+      // Its own name in another letter case is a rename, not a duplicate.
+      expect(
+        await s.city.update(city.id, { cityName: 'bishoftu' }, actor),
+      ).toMatchObject({ region: 'Oromia', cityName: 'bishoftu' });
+      // Moving to a region where the name is free.
+      expect(
+        await s.city.update(
+          city.id,
+          { region: REGION.AMHARA, cityName: 'Debre Zeyit' },
+          actor,
+        ),
+      ).toMatchObject({ region: 'Amhara', cityName: 'Debre Zeyit' });
+
+      const saved = await prisma.city.findUniqueOrThrow({
+        where: { id: city.id },
+      });
+      expect(saved.updatedById).toBe(ids.admin);
+
+      const entries = await auditFor(city.id);
+      expect(
+        entries.map((e) => ({
+          action: e.action,
+          actorId: e.actorId,
+          actorRole: e.actorRole,
+          details: e.details,
+        })),
+      ).toEqual([
+        {
+          action: 'city.updated',
+          actorId: ids.admin,
+          actorRole: 'SUPER_ADMIN',
+          details: { fields: ['cityName'] },
+        },
+        {
+          action: 'city.updated',
+          actorId: ids.admin,
+          actorRole: 'SUPER_ADMIN',
+          details: {
+            fields: ['cityName', 'region'],
+            regionFrom: 'Oromia',
+            regionTo: 'Amhara',
+          },
+        },
+      ]);
+
+      // Nothing changed: the city as it is, and no entry.
+      expect(
+        await s.city.update(
+          city.id,
+          { region: REGION.AMHARA, cityName: 'Debre Zeyit' },
+          actor,
+        ),
+      ).toMatchObject({ cityName: 'Debre Zeyit' });
+      expect(await s.city.update(city.id, {}, actor)).toMatchObject({
+        cityName: 'Debre Zeyit',
+      });
+      expect(await auditFor(city.id)).toHaveLength(2);
+    } finally {
+      await prisma.city.delete({ where: { id: city.id } });
+    }
+  });
+
+  it('an unknown city is a 404', async () => {
+    expect(
+      await errorOf(() =>
+        s.city.update(randomUUID(), { cityName: 'Nowhere' }, actor),
+      ),
+    ).toMatchObject({ error: 'NotFoundException', status: 404 });
+  });
+
+  it('reading and editing one city are for super admins only', () => {
+    const reflector = new Reflector();
+    const proto = CityController.prototype as unknown as Record<
+      string,
+      unknown
+    >;
+    for (const name of ['findOne', 'update']) {
+      const handler = proto[name] as (...args: never[]) => unknown;
+      expect(
+        Reflect.getMetadata(GUARDS_METADATA, handler) as unknown[],
+      ).toEqual([AccessTokenJWTGuard, AccessGuard]);
+      expect(reflector.get<unknown>(ACCESS_KEY, handler)).toEqual({
+        realms: ['SYSTEM'],
+        roles: ['SUPER_ADMIN'],
+        mode: 'AND',
+      });
+    }
+  });
+});
+
 // ---------------------------------------------------------------- terminals
+
+describe('Terminals page: search, filters and summary', () => {
+  // Seed: Bole Terminal (city "Bole", Addis Ababa; active; sub city Bole, woreda
+  // 03; GPS; phone and email), Lamberet (Bole; inactive), Adama Main (Adama,
+  // Oromia; active), Floating (no city; active).
+  const query = (over: Partial<TerminalListQueryDto> = {}) =>
+    Object.assign(new TerminalListQueryDto(), { limit: 50, ...over });
+  const idsOf = async (over: Partial<TerminalListQueryDto>) =>
+    (await s.terminals.findAllTerminals(query(over))).data
+      .map((t) => t.id)
+      .sort();
+  const sorted = (...list: string[]) => [...list].sort();
+
+  it('the search matches name, city, region, sub city, woreda and contact', async () => {
+    // "bole": the Bole Terminal by name, Lamberet by its city's name.
+    expect(await idsOf({ search: 'BOLE' })).toEqual(
+      sorted(ids.terminalBole, ids.terminalLamberet),
+    );
+    expect(await idsOf({ search: '03' })).toEqual([ids.terminalBole]);
+    expect(await idsOf({ search: 'oromia' })).toEqual([ids.terminalAdama]);
+    expect(await idsOf({ search: 'example.com' })).toEqual([ids.terminalBole]);
+    expect(await idsOf({ search: '0911222' })).toEqual([ids.terminalBole]);
+    // LIKE wildcards are matched as text.
+    expect(await idsOf({ search: '%' })).toEqual([]);
+    expect(await idsOf({ search: '_' })).toEqual([]);
+  });
+
+  it('the region, city and status filters narrow the list, with the search', async () => {
+    expect(await idsOf({ region: REGION.ADDIS_ABABA })).toEqual(
+      sorted(ids.terminalBole, ids.terminalLamberet),
+    );
+    expect(await idsOf({ cityId: ids.cityAdama })).toEqual([ids.terminalAdama]);
+    expect(await idsOf({ status: 'inactive' })).toEqual([ids.terminalLamberet]);
+    expect(
+      await idsOf({ region: REGION.ADDIS_ABABA, status: 'active' }),
+    ).toEqual([ids.terminalBole]);
+    expect(await idsOf({ status: 'active', search: 'bole' })).toEqual([
+      ids.terminalBole,
+    ]);
+    const page = await s.terminals.findAllTerminals(
+      query({ status: 'active' }),
+    );
+    expect(page.meta.totalItems).toBe(3);
+  });
+
+  it('the list query refuses an unknown status, region or city id', async () => {
+    const errors = await validate(
+      plainToInstance(TerminalListQueryDto, {
+        status: 'gone',
+        region: 'Atlantis',
+        cityId: 'x',
+      }),
+    );
+    expect(errors.map((e) => e.property).sort()).toEqual([
+      'cityId',
+      'region',
+      'status',
+    ]);
+    expect(
+      await validate(
+        plainToInstance(TerminalListQueryDto, {
+          status: 'active',
+          region: 'Oromia',
+          cityId: ids.cityAdama,
+        }),
+      ),
+    ).toEqual([]);
+  });
+
+  it('the summary counts terminals, cities, regions, GPS and contacts', async () => {
+    expect(await s.terminals.terminalStats()).toEqual({
+      totalTerminals: 4,
+      activeTerminals: 3,
+      // Floating has no city.
+      citiesCovered: 2,
+      regionsCovered: 2,
+      gpsMapped: 1,
+      withContact: 1,
+    });
+  });
+
+  it('the summary is for super admins only', () => {
+    const handler = (
+      TerminalsController.prototype as unknown as Record<string, unknown>
+    ).terminalStats as (...args: never[]) => unknown;
+    expect(
+      Reflect.getMetadata(GUARDS_METADATA, TerminalsController) as unknown[],
+    ).toEqual([AccessTokenJWTGuard, AccessGuard]);
+    expect(new Reflector().get<unknown>(ACCESS_KEY, handler)).toEqual({
+      realms: ['SYSTEM'],
+      roles: ['SUPER_ADMIN'],
+      mode: 'AND',
+    });
+  });
+});
 
 describe('TerminalsService', () => {
   it('findAllTerminals: defaults', async () => {
@@ -491,7 +900,8 @@ describe('Changes made during the Prisma port (step 4a)', () => {
     ).toEqual({
       error: 'ConflictException',
       status: 409,
-      message: 'City with this region and name already exists',
+      // Since the register city page: checked before the insert, naming the city.
+      message: 'Adama is already registered in Oromia.',
     });
   });
 
@@ -572,6 +982,14 @@ describe('Changes made during the Prisma port (step 4a)', () => {
 
 // ---------------------------------------------------------------- F15
 
+/** The terminals routes only a super admin may call (the admin pages). */
+const SUPER_ADMIN_ROUTES = [
+  'terminalStats',
+  'changeTerminalStatus',
+  'terminalStatusHistory',
+  'terminalOperators',
+];
+
 describe('F15: the terminals API checks its access rules', () => {
   it('the controller runs the JWT and access guards', () => {
     expect(
@@ -585,8 +1003,9 @@ describe('F15: the terminals API checks its access rules', () => {
       string,
       unknown
     >;
+    // The super admin's routes are tested with the terminals pages.
     const routes = Object.getOwnPropertyNames(proto).filter(
-      (name) => name !== 'constructor',
+      (name) => name !== 'constructor' && !SUPER_ADMIN_ROUTES.includes(name),
     );
     expect(routes.length).toBe(6);
     for (const name of routes) {
@@ -845,6 +1264,8 @@ describe('F51: the cancellation policy changes in this file are in the audit log
                                 AND a."companyId" IS DISTINCT FROM e."companyId")::int AS wrong
       FROM audit_logs a
       LEFT JOIN cancellation_policies e ON e.id = a."entityId"
+      -- This file also records city edits; only policy entries are checked here.
+      WHERE a."entityType" = 'cancellation_policy'
       GROUP BY a.action ORDER BY a.action`;
     expect(rows.map((r) => r.action)).toEqual(
       expect.arrayContaining([
@@ -858,6 +1279,423 @@ describe('F51: the cancellation policy changes in this file are in the audit log
         wrong: 0,
       });
       expect(row.matched).toBeGreaterThan(0);
+    }
+  });
+});
+
+// ---------------------------------------------------------------- terminal pages
+
+describe('Terminal create, edit, detail and manage pages', () => {
+  const actor = { userId: ids.admin, role: 'SUPER_ADMIN' };
+  const auditFor = (entityId: string) =>
+    prisma.auditLog.findMany({
+      where: { entityType: 'terminal', entityId },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    });
+  const made: string[] = [];
+  const createTerminal = async (over: Partial<CreateTerminalDTO> = {}) => {
+    const created = await s.terminals.create(
+      {
+        cityId: ids.cityAdama,
+        name: `Test Terminal ${made.length + 1}`,
+        woreda: '01',
+        ...over,
+      },
+      actor,
+    );
+    made.push(created.id);
+    return created;
+  };
+
+  afterAll(async () => {
+    // Audit entries are append-only and stay; they hold no names.
+    if (made.length > 0) {
+      await prisma.terminal.deleteMany({ where: { id: { in: made } } });
+    }
+  });
+
+  it('the create body takes an optional boolean status; the status body a boolean and a note', async () => {
+    const create = (isActive: unknown) =>
+      validate(
+        plainToInstance(CreateTerminalDTO, {
+          cityId: ids.cityAdama,
+          name: 'X',
+          isActive,
+        }),
+      );
+    expect(await create(undefined)).toEqual([]);
+    expect(await create(false)).toEqual([]);
+    expect((await create('no')).map((e) => e.property)).toEqual(['isActive']);
+
+    const status = (body: Record<string, unknown>) =>
+      plainToInstance(UpdateTerminalStatusDto, body);
+    expect(await validate(status({ isActive: false }))).toEqual([]);
+    const noted = status({ isActive: true, note: '  Reopened  ' });
+    expect(noted.note).toBe('Reopened');
+    expect(await validate(noted)).toEqual([]);
+    for (const body of [
+      {},
+      { isActive: 'true' },
+      { isActive: true, note: '   ' },
+      { isActive: true, note: 'x'.repeat(501) },
+    ]) {
+      expect((await validate(status(body))).length).toBeGreaterThan(0);
+    }
+  });
+
+  it('a new terminal starts with the chosen status, recorded with its creator', async () => {
+    const active = await createTerminal();
+    expect(active.isActive).toBe(true);
+    const inactive = await createTerminal({ isActive: false });
+    expect(inactive.isActive).toBe(false);
+    const entries = await auditFor(inactive.id);
+    expect(
+      entries.map((e) => ({
+        action: e.action,
+        actorId: e.actorId,
+        details: e.details,
+      })),
+    ).toEqual([
+      {
+        action: 'terminal.created',
+        actorId: ids.admin,
+        details: { isActive: false },
+      },
+    ]);
+  });
+
+  it('an edit is audited with the changed field names only; no change, no entry', async () => {
+    const terminal = await createTerminal({
+      name: 'Edit Me',
+      subCity: 'Kebele',
+      latitude: '8.54',
+      longitude: '39.27',
+      phone: '0911000001',
+    });
+    const body = {
+      cityId: ids.cityAdama,
+      name: 'Edit Me',
+      subCity: 'Kebele',
+      woreda: '01',
+      latitude: '8.54',
+      longitude: '39.27',
+      phone: '0911000001',
+    };
+    // The same values: the stored "8.54" and the update's 8.54 are equal.
+    await s.terminals.update(terminal.id, body, actor);
+    expect((await auditFor(terminal.id)).map((e) => e.action)).toEqual([
+      'terminal.created',
+    ]);
+
+    // A blank sub city and coordinates clear them; null clears the phone.
+    await s.terminals.update(
+      terminal.id,
+      {
+        ...body,
+        name: 'Edited',
+        subCity: undefined,
+        latitude: undefined,
+        longitude: undefined,
+        phone: null as unknown as string,
+      },
+      actor,
+    );
+    const saved = await prisma.terminal.findUniqueOrThrow({
+      where: { id: terminal.id },
+    });
+    expect(saved).toMatchObject({
+      name: 'Edited',
+      phone: null,
+      address: { woreda: '01' },
+      coordinates: {},
+    });
+    const entries = await auditFor(terminal.id);
+    expect(
+      entries.map((e) => ({
+        action: e.action,
+        actorId: e.actorId,
+        details: e.details,
+      })),
+    ).toEqual([
+      {
+        action: 'terminal.created',
+        actorId: ids.admin,
+        details: { isActive: true },
+      },
+      {
+        action: 'terminal.updated',
+        actorId: ids.admin,
+        details: {
+          fields: ['name', 'phone', 'subCity', 'latitude', 'longitude'],
+        },
+      },
+    ]);
+  });
+
+  it('the status is set with a note; the same status without one is a 409', async () => {
+    const terminal = await createTerminal();
+    expect(
+      await s.terminals.changeTerminalStatus(
+        terminal.id,
+        actor,
+        false,
+        '  Closed for renovation ',
+      ),
+    ).toMatchObject({
+      id: terminal.id,
+      isActive: false,
+      city: { id: ids.cityAdama, cityName: 'Adama' },
+    });
+    expect(
+      await errorOf(() =>
+        s.terminals.changeTerminalStatus(terminal.id, actor, false),
+      ),
+    ).toEqual({
+      error: 'ConflictException',
+      status: 409,
+      message: 'The terminal is already Inactive.',
+    });
+    // A note on its own is recorded without a change.
+    await s.terminals.changeTerminalStatus(
+      terminal.id,
+      actor,
+      false,
+      'Still closed',
+    );
+    await s.terminals.changeTerminalStatus(terminal.id, actor, true);
+    expect(
+      (await prisma.terminal.findUniqueOrThrow({ where: { id: terminal.id } }))
+        .isActive,
+    ).toBe(true);
+
+    const history = await s.terminals.terminalStatusHistory(terminal.id);
+    const admin = {
+      id: ids.admin,
+      firstName: 'Ada',
+      lastName: 'Admin',
+      role: 'SUPER_ADMIN',
+    };
+    expect(
+      history.map(({ action, isActive, previousIsActive, note, actor }) => ({
+        action,
+        isActive,
+        previousIsActive,
+        note,
+        actor,
+      })),
+    ).toEqual([
+      {
+        action: 'terminal.status_changed',
+        isActive: true,
+        previousIsActive: false,
+        note: null,
+        actor: admin,
+      },
+      {
+        action: 'terminal.status_changed',
+        isActive: false,
+        previousIsActive: false,
+        note: 'Still closed',
+        actor: admin,
+      },
+      {
+        action: 'terminal.status_changed',
+        isActive: false,
+        previousIsActive: true,
+        note: 'Closed for renovation',
+        actor: admin,
+      },
+      {
+        action: 'terminal.created',
+        isActive: true,
+        previousIsActive: null,
+        note: null,
+        actor: admin,
+      },
+    ]);
+  });
+
+  it('a terminal made before the manage page gets a creation entry without an actor', async () => {
+    const legacy = randomUUID();
+    await prisma.$executeRaw`
+      INSERT INTO terminals (id, name, "isActive", "cityId", "createdAt", "updatedAt")
+      VALUES (${legacy}::uuid, 'Legacy', false, ${ids.cityAdama}::uuid, ${day(7)}, ${day(7)})`;
+    made.push(legacy);
+    expect(norm(await s.terminals.terminalStatusHistory(legacy))).toEqual([
+      {
+        id: `created-${legacy}`,
+        action: 'terminal.created',
+        isActive: false,
+        at: day(7).toISOString(),
+      },
+    ]);
+    await s.terminals.changeTerminalStatus(legacy, actor, true);
+    const history = await s.terminals.terminalStatusHistory(legacy);
+    // Started as the first recorded change found it.
+    expect(history.at(-1)).toMatchObject({
+      action: 'terminal.created',
+      isActive: false,
+      actor: null,
+    });
+  });
+
+  it('an unknown terminal is a 404 for the status, history and operators', async () => {
+    const unknown = randomUUID();
+    for (const call of [
+      () => s.terminals.changeTerminalStatus(unknown, actor, true),
+      () => s.terminals.terminalStatusHistory(unknown),
+      () => s.terminals.terminalOperators(unknown),
+    ]) {
+      expect(await errorOf(call)).toMatchObject({
+        error: 'NotFoundException',
+        status: 404,
+      });
+    }
+  });
+
+  it('the operators are the companies with an active route here or a departure in the next 24 hours', async () => {
+    const now = new Date(Date.UTC(2027, 0, 10, 6, 0, 0));
+    const hours = (n: number) => new Date(now.getTime() + n * 3600_000);
+    const t = {
+      model: randomUUID(),
+      bus: randomUUID(),
+      user: randomUUID(),
+      driver: randomUUID(),
+      routeOut: randomUUID(),
+      routeIn: randomUUID(),
+      routeOff: randomUUID(),
+      // Sky Bus's own route, bus and driver (a trip's must be its company's).
+      route2: randomUUID(),
+      bus2: randomUUID(),
+      user2: randomUUID(),
+      driver2: randomUUID(),
+      trips: [
+        randomUUID(),
+        randomUUID(),
+        randomUUID(),
+        randomUUID(),
+        randomUUID(),
+      ],
+    };
+    await prisma.$executeRaw`
+      INSERT INTO users (id, "firstName", "lastName", email, phone, password, "passwordHistory",
+                         realm, role, "createdAt", "updatedAt")
+      VALUES (${t.user}::uuid, 'Dawit', 'Driver', 'dawit@example.com', '0911000099', 'hash',
+              ARRAY['old-hash'], 'TRANSPORT_COMPANY', 'DRIVER', ${day(1)}, ${day(1)}),
+             (${t.user2}::uuid, 'Hana', 'Driver', 'hana@example.com', '0911000098', 'hash',
+              ARRAY['old-hash'], 'TRANSPORT_COMPANY', 'DRIVER', ${day(1)}, ${day(1)})`;
+    await prisma.$executeRaw`
+      INSERT INTO bus_models (id, model, manufacturer, "yearOfManufacture", "totalSeats", class,
+                              "seatLayout", enabled, "createdById", "createdAt", "updatedAt")
+      VALUES (${t.model}::uuid, 'Coaster', 'Toyota', 2019, 4, 'standard', '[]'::json, true,
+              ${ids.admin}::uuid, ${day(1)}, ${day(1)})`;
+    await prisma.$executeRaw`
+      INSERT INTO buses (id, "companyId", "busModelId", "plateNumber", "busNumber", status,
+                         "seatLayout", "createdById", "createdAt", "updatedAt")
+      VALUES (${t.bus}::uuid, ${ids.company1}::uuid, ${t.model}::uuid, 'AA-T1', 'T1', 'active',
+              '[]'::json, ${ids.admin}::uuid, ${day(1)}, ${day(1)}),
+             (${t.bus2}::uuid, ${ids.company2}::uuid, ${t.model}::uuid, 'AA-T2', 'T2', 'active',
+              '[]'::json, ${ids.admin}::uuid, ${day(1)}, ${day(1)})`;
+    await prisma.$executeRaw`
+      INSERT INTO drivers (id, "companyId", "userId", "licenseNumber", "licenseClass", status,
+                           "createdById", "drivingLicensIssuedOn", "drivingLicenseExpresOn",
+                           "createdAt", "updatedAt")
+      VALUES (${t.driver}::uuid, ${ids.company1}::uuid, ${t.user}::uuid, 'L-T1', 'C', 'ACTIVE',
+              ${ids.admin}::uuid, ${day(1)}, ${day(2)}, ${day(1)}, ${day(1)}),
+             (${t.driver2}::uuid, ${ids.company2}::uuid, ${t.user2}::uuid, 'L-T2', 'C', 'ACTIVE',
+              ${ids.admin}::uuid, ${day(1)}, ${day(2)}, ${day(1)}, ${day(1)})`;
+    await prisma.$executeRaw`
+      INSERT INTO routes (id, "companyId", "originCityId", "originTerminalId",
+                          "destinationCityId", "destinationTerminalId", distance, "isActive")
+      VALUES (${t.routeOut}::uuid, ${ids.company1}::uuid, ${ids.cityAddis}::uuid,
+              ${ids.terminalBole}::uuid, ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid, 99, true),
+             (${t.routeIn}::uuid, ${ids.company1}::uuid, ${ids.cityAdama}::uuid,
+              ${ids.terminalAdama}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalBole}::uuid, 99, true),
+             (${t.routeOff}::uuid, ${ids.company1}::uuid, ${ids.cityAddis}::uuid,
+              ${ids.terminalBole}::uuid, ${ids.cityMekelle}::uuid, ${ids.terminalLamberet}::uuid,
+              700, false),
+             (${t.route2}::uuid, ${ids.company2}::uuid, ${ids.cityAdama}::uuid,
+              ${ids.terminalAdama}::uuid, ${ids.cityMekelle}::uuid, ${ids.terminalLamberet}::uuid,
+              700, false)`;
+    const trips: [string, string, string, Date, string][] = [
+      // In the window, from the Bole Terminal.
+      [t.trips[0], ids.company1, ids.terminalBole, hours(2), 'scheduled'],
+      // After the window.
+      [t.trips[1], ids.company1, ids.terminalBole, hours(30), 'scheduled'],
+      // Cancelled.
+      [t.trips[2], ids.company1, ids.terminalBole, hours(3), 'cancelled'],
+      // Another company, delayed: it boards here without a route here.
+      [t.trips[3], ids.company2, ids.terminalBole, hours(1), 'delayed'],
+      // Leaving another terminal.
+      [t.trips[4], ids.company1, ids.terminalAdama, hours(2), 'scheduled'],
+    ];
+    for (const [id, companyId, from, departure, status] of trips) {
+      const own = companyId === ids.company1;
+      const route = own ? t.routeOut : t.route2;
+      const bus = own ? t.bus : t.bus2;
+      const driver = own ? t.driver : t.driver2;
+      await prisma.$executeRaw`
+        INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
+                           "originTerminalId", "destinationCityId", "destinationTerminalId",
+                           "baseFare", "currentFare", "totalSeats", "availableSeats", status,
+                           "departureTime", "arrivalTime")
+        VALUES (${id}::uuid, ${companyId}::uuid, ${route}::uuid, ${bus}::uuid,
+                ${driver}::uuid, ${ids.cityAddis}::uuid, ${from}::uuid, ${ids.cityAdama}::uuid,
+                ${ids.terminalAdama}::uuid, 100, 100, 4, 4, ${status}::trips_status_enum,
+                ${departure}, ${new Date(departure.getTime() + 3 * 3600_000)})`;
+    }
+    try {
+      expect(
+        await s.terminals.terminalOperators(ids.terminalBole, now),
+      ).toEqual({
+        windowHours: 24,
+        upcomingDepartures: 2,
+        operators: [
+          {
+            companyId: ids.company1,
+            name: 'Selam Bus',
+            // City names: the seeded "Bole" city and Adama.
+            corridors: ['Adama → Bole', 'Bole → Adama'],
+            activeRoutes: 2,
+            upcomingDepartures: 1,
+          },
+          {
+            companyId: ids.company2,
+            name: 'Sky Bus',
+            corridors: [],
+            activeRoutes: 0,
+            upcomingDepartures: 1,
+          },
+        ],
+      });
+      expect(
+        await s.terminals.terminalOperators(ids.terminalNoCity, now),
+      ).toEqual({ windowHours: 24, upcomingDepartures: 0, operators: [] });
+    } finally {
+      await prisma.$executeRaw`DELETE FROM trips WHERE id = ANY(${t.trips}::uuid[])`;
+      await prisma.$executeRaw`DELETE FROM routes WHERE id IN (${t.routeOut}::uuid, ${t.routeIn}::uuid, ${t.routeOff}::uuid, ${t.route2}::uuid)`;
+      await prisma.$executeRaw`DELETE FROM drivers WHERE id IN (${t.driver}::uuid, ${t.driver2}::uuid)`;
+      await prisma.$executeRaw`DELETE FROM buses WHERE id IN (${t.bus}::uuid, ${t.bus2}::uuid)`;
+      await prisma.$executeRaw`DELETE FROM bus_models WHERE id = ${t.model}::uuid`;
+      await prisma.$executeRaw`DELETE FROM users WHERE id IN (${t.user}::uuid, ${t.user2}::uuid)`;
+    }
+  });
+
+  it('the status, history and operators routes are for super admins only', () => {
+    const reflector = new Reflector();
+    const proto = TerminalsController.prototype as unknown as Record<
+      string,
+      unknown
+    >;
+    for (const name of SUPER_ADMIN_ROUTES) {
+      const handler = proto[name] as (...args: never[]) => unknown;
+      expect({
+        name,
+        rule: reflector.get<unknown>(ACCESS_KEY, handler),
+      }).toEqual({
+        name,
+        rule: { realms: ['SYSTEM'], roles: ['SUPER_ADMIN'], mode: 'AND' },
+      });
     }
   });
 });

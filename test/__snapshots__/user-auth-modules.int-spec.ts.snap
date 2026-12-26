@@ -584,9 +584,9 @@ exports[`UserService reads getUserDetail: company user, user without company, no
 
 exports[`UserService writes createUser: creates the user, texts a one-time password 1`] = `
 {
-  "companyId": "<company2>",
+  "companyId": "<company1>",
   "createdAt": "<date>",
-  "createdById": "<admin>",
+  "createdById": "<companyAdmin>",
   "email": "nardos@sky.test",
   "enable2FA": false,
   "enabled": true,
@@ -605,8 +605,8 @@ exports[`UserService writes createUser: creates the user, texts a one-time passw
 
 exports[`UserService writes createUser: creates the user, texts a one-time password 2`] = `
 {
-  "companyId": "<company2>",
-  "createdById": "<admin>",
+  "companyId": "<company1>",
+  "createdById": "<companyAdmin>",
   "email": "nardos@sky.test",
   "enabled": true,
   "fanNumber": null,

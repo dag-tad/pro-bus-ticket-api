@@ -18,7 +18,8 @@ import Redis from 'ioredis';
 import { PrismaService } from '../prisma/prisma.service';
 import { sendAndLog } from 'src/notification/outbox';
 import { Prisma, type User } from '../generated/prisma/client';
-import { Realm, Role, TripStatus } from '../generated/prisma/enums';
+import { Realm, Role } from '../generated/prisma/enums';
+import { staffAssignment } from '../user/staff-assignment';
 import {
   normalizeEthiopianPhone,
   phoneSpellings,
@@ -26,8 +27,6 @@ import {
 import {
   MeDetail,
   UserPublicRow,
-  profileBusSelect,
-  toProfileBus,
   toUserCompanyDetail,
   userCompanySelect,
   userPublicSelect,
@@ -175,70 +174,8 @@ export class AuthService {
       ...toUserCompanyDetail(user, true),
       lastLogin: user.lastLogin,
       fanNumber,
-      driverLicense: null,
-      assignedBus: null,
+      ...(await staffAssignment(this.prisma, user)),
     };
-
-    if (user.role === Role.DRIVER) {
-      const driver = await this.prisma.driver.findUnique({
-        where: { userId: user.id },
-        select: {
-          licenseNumber: true,
-          licenseClass: true,
-          status: true,
-          drivingLicensIssuedOn: true,
-          drivingLicenseExpresOn: true,
-          driverBuses: {
-            where: { isActive: true },
-            orderBy: [{ assignedAt: 'desc' }, { id: 'asc' }],
-            take: 1,
-            select: { bus: { select: profileBusSelect } },
-          },
-        },
-      });
-      if (driver) {
-        me.driverLicense = {
-          licenseNumber: driver.licenseNumber,
-          licenseClass: driver.licenseClass,
-          issuedOn: driver.drivingLicensIssuedOn,
-          expiresOn: driver.drivingLicenseExpresOn,
-          status: driver.status,
-        };
-        const assignment = driver.driverBuses[0];
-        if (assignment) {
-          me.assignedBus = { ...toProfileBus(assignment.bus), trip: null };
-        }
-      }
-    } else if (user.role === Role.CONDUCTOR) {
-      // A conductor has no fixed bus (user decision): the bus of the next or
-      // current trip they are assigned to.
-      const trip = await this.prisma.trip.findFirst({
-        where: {
-          conductorId: user.id,
-          status: { notIn: [TripStatus.cancelled, TripStatus.completed] },
-          arrivalTime: { gt: new Date() },
-        },
-        orderBy: [{ departureTime: 'asc' }, { id: 'asc' }],
-        select: {
-          departureTime: true,
-          arrivalTime: true,
-          originCity: { select: { cityName: true } },
-          destinationCity: { select: { cityName: true } },
-          bus: { select: profileBusSelect },
-        },
-      });
-      if (trip) {
-        me.assignedBus = {
-          ...toProfileBus(trip.bus),
-          trip: {
-            departureTime: trip.departureTime,
-            arrivalTime: trip.arrivalTime,
-            origin: trip.originCity.cityName,
-            destination: trip.destinationCity.cityName,
-          },
-        };
-      }
-    }
 
     return me;
   }

@@ -188,32 +188,35 @@ function busModelData(
     class: data.class as string as DbBusClass | undefined,
     fuelType: data.fuelType as string as DbFuelType | undefined,
     seatLayout:
-      data.seatLayout === undefined ? undefined : json(data.seatLayout),
+      data.seatLayout === undefined
+        ? undefined
+        : json(modelLayoutCells(data.seatLayout)),
     amenities: data.amenities === undefined ? undefined : json(data.amenities),
     description: data.description,
   };
 }
 
 /**
- * A layout's seats must match the model's seat count, each seat with its own
- * number: the seat count is what companies sell. Returns the problem, or null.
+ * A model layout as stored: the type of each cell only. Seat numbers are a
+ * bus's (each bus has its own layout), never a model's.
+ */
+function modelLayoutCells(layout: { type: string }[][]): { type: string }[][] {
+  return layout.map((row) => row.map((cell) => ({ type: cell.type })));
+}
+
+/**
+ * A model layout's seats must match the model's seat count: the seat count is
+ * what companies sell. Seats are not numbered on a model. Returns the problem,
+ * or null.
  */
 export function seatLayoutProblem(
-  layout: { type: string; seatNumber?: string | null }[][],
+  layout: { type: string }[][],
   totalSeats: number,
 ): string | null {
-  const numbers = layout
-    .flat()
-    .filter((cell) => cell.type === 'seat')
-    .map((cell) => cell.seatNumber?.trim() ?? '');
-  if (numbers.length === 0) return 'The seat layout has no seats';
-  if (numbers.some((n) => n === ''))
-    return 'Every seat in the layout needs a seat number';
-  const repeated = numbers.find((n, i) => numbers.indexOf(n) !== i);
-  if (repeated)
-    return `Seat number ${repeated} is used more than once in the layout`;
-  if (numbers.length !== totalSeats) {
-    return `totalSeats is ${totalSeats} but the layout has ${numbers.length} seats`;
+  const seats = layout.flat().filter((cell) => cell.type === 'seat').length;
+  if (seats === 0) return 'The seat layout has no seats';
+  if (seats !== totalSeats) {
+    return `totalSeats is ${totalSeats} but the layout has ${seats} seats`;
   }
   return null;
 }
@@ -708,7 +711,7 @@ export class BusService {
       const seats = _data.totalSeats ?? current.totalSeats;
       if (Array.isArray(layout) && layout.every(Array.isArray)) {
         const layoutProblem = seatLayoutProblem(
-          layout as { type: string; seatNumber?: string | null }[][],
+          layout as { type: string }[][],
           seats,
         );
         if (layoutProblem) throw new BadRequestException(layoutProblem);

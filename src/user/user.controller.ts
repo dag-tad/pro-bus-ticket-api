@@ -25,6 +25,12 @@ import { AccessTokenJWTGuard } from 'src/auth/guard/access-token-jwt.guard';
 import { AccessGuard } from 'src/auth/guard/access.guard';
 import { CreateUserDTO } from 'src/dto/create-user.dto';
 import { UpdateUserDTO } from 'src/dto/update-user.dto';
+import { StaffListQueryDto } from 'src/dto/staff-list-query.dto';
+import {
+  UpdateDutyStatusDto,
+  UpdateUserStatusDto,
+} from 'src/dto/update-user-status.dto';
+import { DriverLicenseDTO } from 'src/dto/driver-license.dto';
 
 @Controller('user')
 @UseGuards(AccessTokenJWTGuard, AccessGuard)
@@ -86,6 +92,117 @@ export class UserController {
   ) {
     const companyId = user.companyId ? user.companyId : options.companyId;
     return await this.userService.countUsers(companyId);
+  }
+
+  // ---- The users pages (2026-12-26). A super admin manages the platform's
+  // super admins; a company admin the staff of their own company. Declared
+  // before ':id' so "staff" is never read as a user id.
+
+  @ApiOperation({ summary: 'users list: search, role and status filters' })
+  @RequireAccess(
+    [REALM.SYSTEM, REALM.TRANSPORT_COMPANY],
+    [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
+  )
+  @Get('staff')
+  async listStaff(
+    @CurrentUser() actor: UserActor,
+    @Query() query: StaffListQueryDto,
+  ) {
+    return await this.userService.listStaff(actor, query);
+  }
+
+  @ApiOperation({ summary: 'users list cards: counts by status and role' })
+  @RequireAccess(
+    [REALM.SYSTEM, REALM.TRANSPORT_COMPANY],
+    [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
+  )
+  @Get('staff/stats')
+  async staffStats(@CurrentUser() actor: UserActor) {
+    return { data: await this.userService.staffStats(actor) };
+  }
+
+  @ApiOperation({ summary: "a user's page: account, licence and bus" })
+  @RequireAccess(
+    [REALM.SYSTEM, REALM.TRANSPORT_COMPANY],
+    [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
+  )
+  @Get('staff/:id')
+  async staffDetail(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() actor: UserActor,
+  ) {
+    return { data: await this.userService.staffDetail(actor, id) };
+  }
+
+  @ApiOperation({ summary: 'account and duty status history' })
+  @RequireAccess(
+    [REALM.SYSTEM, REALM.TRANSPORT_COMPANY],
+    [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
+  )
+  @Get('staff/:id/status-history')
+  async staffStatusHistory(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() actor: UserActor,
+  ) {
+    return { data: await this.userService.staffStatusHistory(actor, id) };
+  }
+
+  @ApiOperation({ summary: 'turn sign-in on (Active) or off (Inactive)' })
+  @RequireAccess(
+    [REALM.SYSTEM, REALM.TRANSPORT_COMPANY],
+    [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
+  )
+  @Patch('staff/:id/status')
+  async setStaffStatus(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() actor: UserActor,
+    @Body() body: UpdateUserStatusDto,
+  ) {
+    return {
+      data: await this.userService.setStaffStatus(
+        actor,
+        id,
+        body.enabled,
+        body.note,
+      ),
+    };
+  }
+
+  @ApiOperation({ summary: "a driver's duty status (recorded, not enforced)" })
+  @RequireAccess(
+    [REALM.SYSTEM, REALM.TRANSPORT_COMPANY],
+    [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
+  )
+  @Patch('staff/:id/duty-status')
+  async setDutyStatus(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() actor: UserActor,
+    @Body() body: UpdateDutyStatusDto,
+  ) {
+    return {
+      data: await this.userService.setDutyStatus(
+        actor,
+        id,
+        body.status,
+        body.note,
+      ),
+    };
+  }
+
+  @ApiOperation({ summary: "edit a driver's licence" })
+  @RequireAccess(
+    [REALM.SYSTEM, REALM.TRANSPORT_COMPANY],
+    [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
+  )
+  @Patch('staff/:id/license')
+  async updateDriverLicense(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() actor: UserActor,
+    @Body() body: DriverLicenseDTO,
+  ) {
+    return {
+      data: await this.userService.updateDriverLicense(actor, id, body),
+    };
   }
 
   @ApiOperation({ summary: 'user detail by id' })

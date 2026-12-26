@@ -1489,7 +1489,10 @@ describe('Edit bus model page: updates keep the layout and seat count together',
       ids.admin,
     );
     expect(updated?.totalSeats).toBe(4);
-    expect(updated?.seatLayout).toEqual(fourSeats);
+    // Stored as cell types only: seat numbers belong to a bus, not a model.
+    expect(updated?.seatLayout).toEqual(
+      fourSeats.map((row) => row.map(({ type }) => ({ type }))),
+    );
   });
 
   it("a rename cannot take another model's name; keeping its own name is fine", async () => {
@@ -1538,7 +1541,7 @@ describe('Register bus model page: the layout must match the seat count', () => 
     [cell('seat', '3'), cell('aisle'), cell('door')],
   ];
 
-  it('seatLayoutProblem: seats counted, numbered and unique', () => {
+  it('seatLayoutProblem: seats counted; a model needs no seat numbers', () => {
     expect(seatLayoutProblem(layout, 3)).toBeNull();
     expect(seatLayoutProblem(layout, 4)).toBe(
       'totalSeats is 4 but the layout has 3 seats',
@@ -1546,12 +1549,47 @@ describe('Register bus model page: the layout must match the seat count', () => 
     expect(seatLayoutProblem([[cell('aisle'), cell('door')]], 0)).toBe(
       'The seat layout has no seats',
     );
-    expect(seatLayoutProblem([[cell('seat', '1'), cell('seat', ' ')]], 2)).toBe(
-      'Every seat in the layout needs a seat number',
+    // Seat numbers belong to a bus: unnumbered seats are a valid model layout.
+    expect(
+      seatLayoutProblem(
+        [[{ type: 'seat' }, { type: 'aisle' }, { type: 'seat' }]],
+        2,
+      ),
+    ).toBeNull();
+  });
+
+  it('a model layout is stored without seat numbers, on create and on edit', async () => {
+    const created = await s.bus.createBusModel(
+      {
+        manufacturer: 'Layoutmaker',
+        model: 'LM-NoNumbers',
+        yearOfManufacture: 2025,
+        totalSeats: 3,
+        amenities,
+        seatLayout: layout,
+      } as unknown as CreateBusModelDTO,
+      ids.admin,
     );
-    expect(seatLayoutProblem([[cell('seat', '1'), cell('seat', '1')]], 2)).toBe(
-      'Seat number 1 is used more than once in the layout',
-    );
+    try {
+      const stored = async () =>
+        (await prisma.busModel.findUniqueOrThrow({ where: { id: created.id } }))
+          .seatLayout;
+      expect(await stored()).toEqual([
+        [{ type: 'seat' }, { type: 'aisle' }, { type: 'seat' }],
+        [{ type: 'seat' }, { type: 'aisle' }, { type: 'door' }],
+      ]);
+      await s.bus.updateBusModel(
+        created.id,
+        {
+          seatLayout: [[cell('seat', '9'), cell('seat', '9')]],
+          totalSeats: 2,
+        } as unknown as CreateBusModelDTO,
+        ids.admin,
+      );
+      expect(await stored()).toEqual([[{ type: 'seat' }, { type: 'seat' }]]);
+    } finally {
+      await prisma.busModel.delete({ where: { id: created.id } });
+    }
   });
 
   it('createBusModel and updateBusModel refuse a layout that does not match; nothing is saved', async () => {
@@ -1812,8 +1850,8 @@ describe('Manage bus model page: Active / Inactive with a note, recorded in the 
     expect(history.every((h) => h.actor?.id === ids.admin)).toBe(true);
     expect(history[0].actor).toEqual(
       expect.objectContaining({
-        firstName: expect.any(String),
-        role: expect.any(String),
+        firstName: expect.any(String) as unknown,
+        role: expect.any(String) as unknown,
       }),
     );
     expect(
