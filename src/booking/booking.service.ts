@@ -256,6 +256,84 @@ function formatPublicTrip<T extends TripPublicRow>(trip: T) {
   };
 }
 
+/** A booking as its booker sees it (F28, PB10): getMyBookings and getMyBooking. */
+const myBookingSelect = {
+  id: true,
+  bookingReference: true,
+  bookingType: true,
+  status: true,
+  fare: true,
+  platformFee: true,
+  totalAmount: true,
+  expiresAt: true,
+  createdAt: true,
+  tripId: true,
+  trip: {
+    select: {
+      departureTime: true,
+      arrivalTime: true,
+      status: true,
+      company: { select: { name: true } },
+      originCity: { select: { cityName: true } },
+      destinationCity: { select: { cityName: true } },
+      originTerminal: { select: { name: true } },
+      destinationTerminal: { select: { name: true } },
+    },
+  },
+  passengers: {
+    select: {
+      seatNumber: true,
+      ticketNumber: true,
+      cancelledAt: true,
+      isBoarded: true,
+      boardingToken: true,
+      savedPassengerId: true,
+      passenger: { select: { fullName: true, phoneNumber: true } },
+    },
+  },
+} satisfies Prisma.BookingSelect;
+
+function formatMyBooking(
+  row: Prisma.BookingGetPayload<{ select: typeof myBookingSelect }>,
+) {
+  return {
+    id: row.id,
+    bookingReference: row.bookingReference,
+    bookingType: row.bookingType,
+    status: row.status,
+    fare: formatDecimal(row.fare),
+    platformFee: formatDecimal(row.platformFee),
+    totalAmount: formatDecimal(row.totalAmount),
+    expiresAt: row.expiresAt,
+    createdAt: row.createdAt,
+    tripId: row.tripId,
+    trip: {
+      company: row.trip.company.name,
+      origin: row.trip.originCity.cityName,
+      destination: row.trip.destinationCity.cityName,
+      originTerminal: row.trip.originTerminal.name,
+      destinationTerminal: row.trip.destinationTerminal.name,
+      departureTime: row.trip.departureTime,
+      arrivalTime: row.trip.arrivalTime,
+      status: row.trip.status,
+    },
+    passengers: row.passengers
+      .map((p) => ({
+        passengerName: p.passenger.fullName,
+        phone: p.passenger.phoneNumber,
+        seat: p.seatNumber,
+        ticketNumber: p.ticketNumber,
+        cancelled: p.cancelledAt !== null,
+        boarded: p.isBoarded,
+        qrToken: activeQrToken(row.status, p),
+        savedPassengerId: p.savedPassengerId,
+      }))
+      .sort((a, b) =>
+        a.seat.localeCompare(b.seat, undefined, { numeric: true }),
+      ),
+  };
+}
+
 @Injectable()
 export class BookingService {
   private readonly logger = new Logger(BookingService.name);
@@ -419,10 +497,21 @@ export class BookingService {
       departureTime: trip.departureTime,
       companyStatus: company?.status ?? '',
     });
+    // What one seat costs now, as createBooking charges it (F05), so the seat
+    // page can show the fee before booking. createBooking recalculates it.
+    const seat = seatAmounts(
+      trip.baseFare,
+      await this.findServiceFee(trip.companyId),
+    );
     return {
       ...formatPublicTrip(trip),
       bookable: problem === null,
       notBookableReason: problem,
+      pricing: {
+        fare: formatDecimal(seat.fare),
+        platformFee: formatDecimal(seat.platformFee),
+        total: formatDecimal(seat.total),
+      },
     };
   }
 
@@ -811,7 +900,7 @@ export class BookingService {
       return {
         productId: data.tripId,
         quantity: 1,
-        item_name: `${p.fullName} = Trip from ${trip.originCity.cityName} -> ${trip.destinationCity.cityName}`,
+        item_name: `${p.fullName} - ${trip.originCity.cityName} to ${trip.destinationCity.cityName}`,
         unit_price: seat.total.toNumber(),
       };
     });
@@ -1027,7 +1116,7 @@ export class BookingService {
     try {
       order = await this.starPay.createOrder({
         amount: amounts.total.toNumber(),
-        description: `${trip.originCity.cityName} -> ${trip.destinationCity.cityName}`,
+        description: `${trip.originCity.cityName} to ${trip.destinationCity.cityName}`,
         customerName: contactName,
         customerPhoneNumber: contactPhone,
         items: _items,
@@ -1036,8 +1125,25 @@ export class BookingService {
         orderReference: bookingId,
       });
     } catch (error) {
+      // StarPay's own reason (e.g. GEN_019 "description can only contain …"):
+      // its error code and message only, never the request.
+      const reason = (
+        error as {
+          response?: {
+            data?: { error?: { code?: unknown; message?: unknown } };
+          };
+        }
+      )?.response?.data?.error;
+      const text = (value: unknown) =>
+        typeof value === 'string' || typeof value === 'number'
+          ? String(value)
+          : '';
+      const detail =
+        reason && (text(reason.code) || text(reason.message))
+          ? ` (${text(reason.code)}: ${text(reason.message)})`
+          : '';
       this.logger.error(
-        `StarPay order creation failed for booking ${bookingId}: ${(error as Error)?.message}`,
+        `StarPay order creation failed for booking ${bookingId}: ${(error as Error)?.message}${detail}`,
       );
       await this.cancelPendingBooking(bookingId, 'Payment initiation failed');
       throw new BadGatewayException(
@@ -1126,75 +1232,33 @@ export class BookingService {
     const [rows, totalItems] = await Promise.all([
       this.prisma.booking.findMany({
         where,
-        select: {
-          id: true,
-          bookingReference: true,
-          bookingType: true,
-          status: true,
-          totalAmount: true,
-          expiresAt: true,
-          createdAt: true,
-          trip: {
-            select: {
-              departureTime: true,
-              arrivalTime: true,
-              status: true,
-              company: { select: { name: true } },
-              originCity: { select: { cityName: true } },
-              destinationCity: { select: { cityName: true } },
-            },
-          },
-          passengers: {
-            select: {
-              seatNumber: true,
-              ticketNumber: true,
-              cancelledAt: true,
-              isBoarded: true,
-              boardingToken: true,
-              savedPassengerId: true,
-              passenger: { select: { fullName: true, phoneNumber: true } },
-            },
-          },
-        },
+        select: myBookingSelect,
         orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
         ...toSkipTake(page, limit),
       }),
       this.prisma.booking.count({ where }),
     ]);
 
-    const data = rows.map((row) => ({
-      id: row.id,
-      bookingReference: row.bookingReference,
-      bookingType: row.bookingType,
-      status: row.status,
-      totalAmount: formatDecimal(row.totalAmount),
-      expiresAt: row.expiresAt,
-      createdAt: row.createdAt,
-      trip: {
-        company: row.trip.company.name,
-        origin: row.trip.originCity.cityName,
-        destination: row.trip.destinationCity.cityName,
-        departureTime: row.trip.departureTime,
-        arrivalTime: row.trip.arrivalTime,
-        status: row.trip.status,
-      },
-      passengers: row.passengers
-        .map((p) => ({
-          passengerName: p.passenger.fullName,
-          phone: p.passenger.phoneNumber,
-          seat: p.seatNumber,
-          ticketNumber: p.ticketNumber,
-          cancelled: p.cancelledAt !== null,
-          boarded: p.isBoarded,
-          qrToken: activeQrToken(row.status, p),
-          savedPassengerId: p.savedPassengerId,
-        }))
-        .sort((a, b) =>
-          a.seat.localeCompare(b.seat, undefined, { numeric: true }),
-        ),
-    }));
+    return buildPaginatedResponse(
+      rows.map(formatMyBooking),
+      totalItems,
+      page,
+      limit,
+    );
+  }
 
-    return buildPaginatedResponse(data, totalItems, page, limit);
+  /**
+   * One of the signed-in user's bookings by id, as in getMyBookings (F28):
+   * for the page StarPay returns to, so the booker sees each passenger's
+   * ticket number and QR code. Someone else's booking is 404, like a missing one.
+   */
+  async getMyBooking(userId: string, id: string) {
+    const row = await this.prisma.booking.findFirst({
+      where: { id, bookerId: userId },
+      select: myBookingSelect,
+    });
+    if (!row) throw new NotFoundException('Booking not found.');
+    return formatMyBooking(row);
   }
 
   /**
@@ -1210,7 +1274,10 @@ export class BookingService {
         bookingReference: true,
         status: true,
         expiresAt: true,
+        fare: true,
+        platformFee: true,
         totalAmount: true,
+        tripId: true,
         trip: {
           select: {
             departureTime: true,
@@ -1233,7 +1300,10 @@ export class BookingService {
       bookingReference: booking.bookingReference,
       status: booking.status,
       expiresAt: booking.expiresAt,
+      fare: formatDecimal(booking.fare),
+      platformFee: formatDecimal(booking.platformFee),
       totalAmount: formatDecimal(booking.totalAmount),
+      tripId: booking.tripId,
       trip: {
         company: booking.trip.company.name,
         origin: booking.trip.originCity.cityName,
