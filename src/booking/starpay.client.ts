@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import axios from 'axios';
 import { Agent } from 'https';
 import { rootCertificates } from 'tls';
@@ -79,34 +79,102 @@ export function starPayPhone(phone: string): string {
   return /^0[79]\d{8}$/.test(value) ? `+251${value.slice(1)}` : value;
 }
 
+// TEMP StarPay debug logging (2026-12-27): remove once the deployed 418 is
+// solved. Never logs the API key; name and phone are masked.
+const debugLogger = new Logger('StarPayDebug');
+
+function debugMask(value: string): string {
+  return value.length <= 4
+    ? '***'
+    : `${value.slice(0, 2)}***${value.slice(-2)}`;
+}
+
+function debugText(value: unknown): string {
+  if (value === undefined) return '(none)';
+  let text: string;
+  try {
+    text = typeof value === 'string' ? value : JSON.stringify(value);
+  } catch {
+    text = '(unserializable)';
+  }
+  return text.length > 1500 ? `${text.slice(0, 1500)}…(truncated)` : text;
+}
+
+function debugHeaders(headers: unknown): string {
+  if (!headers || typeof headers !== 'object') return '(none)';
+  const entries = Object.entries(headers as Record<string, unknown>).filter(
+    ([name]) => !/cookie|authorization|secret|key/i.test(name),
+  );
+  return debugText(Object.fromEntries(entries));
+}
+
 @Injectable()
 export class StarPayClient {
   async createOrder(order: StarPayOrder): Promise<StarPayCreateOrderResponse> {
-    const result = await axios.post<StarPayCreateOrderResponse>(
-      process.env.STARPAY_PAYMENT_URL!,
-      {
-        amount: order.amount,
-        description: starPayDescription(order.description),
-        currency: 'ETB',
-        customerName: order.customerName,
-        customerPhoneNumber: starPayPhone(order.customerPhoneNumber),
-        items: order.items.map((item) => ({
+    const url = process.env.STARPAY_PAYMENT_URL!;
+    const body = {
+      amount: order.amount,
+      description: starPayDescription(order.description),
+      currency: 'ETB',
+      customerName: order.customerName,
+      customerPhoneNumber: starPayPhone(order.customerPhoneNumber),
+      items: order.items.map((item) => ({
+        ...item,
+        item_name: starPayItemName(item.item_name),
+      })),
+      callbackURL: `${process.env.STARPAY_CALLBACK}/booking/payment-callback`,
+      expiredAt: order.expiredAt,
+      redirectUrl: order.redirectUrl,
+      metadata: { order_reference: order.orderReference },
+    };
+
+    // TEMP debug: what we send (key only as present/length).
+    const apiKey = process.env.STARPAY_API_KEY ?? '';
+    debugLogger.log(
+      `request url=${debugText(url)} apiKeyPresent=${apiKey.length > 0} apiKeyLength=${apiKey.length} apiKeyQuoted=${/^["']|["']$/.test(apiKey)} nodeEnv=${process.env.NODE_ENV ?? '(unset)'}`,
+    );
+    debugLogger.log(
+      `request body=${debugText({
+        ...body,
+        customerName: debugMask(body.customerName),
+        customerPhoneNumber: debugMask(body.customerPhoneNumber),
+        items: body.items.map((item) => ({
           ...item,
-          item_name: starPayItemName(item.item_name),
+          item_name: debugMask(item.item_name),
         })),
-        callbackURL: `${process.env.STARPAY_CALLBACK}/booking/payment-callback`,
-        expiredAt: order.expiredAt,
-        redirectUrl: order.redirectUrl,
-        metadata: { order_reference: order.orderReference },
-      },
-      {
+      })}`,
+    );
+
+    const startedAt = Date.now();
+    try {
+      const result = await axios.post<StarPayCreateOrderResponse>(url, body, {
         headers: {
           'x-api-secret': process.env.STARPAY_API_KEY,
         },
         timeout: STARPAY_TIMEOUT_MS,
         httpsAgent: starPayAgent,
-      },
-    );
-    return result.data;
+      });
+      // TEMP debug: StarPay's reply.
+      debugLogger.log(
+        `response status=${result.status} ms=${Date.now() - startedAt} headers=${debugHeaders(result.headers)}`,
+      );
+      debugLogger.log(`response body=${debugText(result.data)}`);
+      return result.data;
+    } catch (error) {
+      // TEMP debug: everything about the failure except secrets.
+      const failure = error as {
+        message?: string;
+        code?: string;
+        response?: { status?: number; headers?: unknown; data?: unknown };
+      };
+      debugLogger.error(
+        `failure ms=${Date.now() - startedAt} message=${debugText(failure?.message)} code=${failure?.code ?? '(none)'} status=${failure?.response?.status ?? '(no response)'}`,
+      );
+      debugLogger.error(
+        `failure headers=${debugHeaders(failure?.response?.headers)}`,
+      );
+      debugLogger.error(`failure body=${debugText(failure?.response?.data)}`);
+      throw error;
+    }
   }
 }
