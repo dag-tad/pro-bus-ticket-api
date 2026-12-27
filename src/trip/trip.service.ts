@@ -139,6 +139,70 @@ export function seatNumbersOf(seatLayout: Prisma.JsonValue): string[] {
   return seatNumbers;
 }
 
+/** Where a trip runs: always its route's cities and terminals. */
+export const TRIP_PLACE_FIELDS = [
+  'originCityId',
+  'destinationCityId',
+  'originTerminalId',
+  'destinationTerminalId',
+] as const;
+export type TripPlaces = Record<(typeof TRIP_PLACE_FIELDS)[number], string>;
+
+/**
+ * A trip's cities and terminals come from its route (decision 2026-12-27):
+ * values sent with the trip are optional, and must be the route's (400
+ * otherwise), so a trip can never run somewhere its route does not.
+ */
+export function placesFromRoute(
+  route: TripPlaces,
+  sent: Partial<Record<keyof TripPlaces, string | undefined>>,
+): TripPlaces {
+  const wrong = TRIP_PLACE_FIELDS.filter(
+    (field) => sent[field] !== undefined && sent[field] !== route[field],
+  );
+  if (wrong.length > 0) {
+    throw new BadRequestException(
+      `The trip's cities and terminals come from its route; ${wrong.join(', ')} ${wrong.length === 1 ? 'does' : 'do'} not match the route.`,
+    );
+  }
+  return {
+    originCityId: route.originCityId,
+    destinationCityId: route.destinationCityId,
+    originTerminalId: route.originTerminalId,
+    destinationTerminalId: route.destinationTerminalId,
+  };
+}
+
+/** Who may be a trip's onboard conductor (F30): a conductor or checker. */
+export const TRIP_CONDUCTOR_ROLES = ['CONDUCTOR', 'CHECKER'] as const;
+
+/**
+ * The conductor chosen on the trip form: an enabled conductor or checker of
+ * the trip's company (400 otherwise, as for the boarding assignment).
+ */
+export async function findTripConductor(
+  db: Pick<Prisma.TransactionClient, 'user'>,
+  companyId: string,
+  conductorId: string,
+): Promise<{ id: string }> {
+  const conductor = await db.user.findFirst({
+    where: {
+      id: conductorId,
+      companyId,
+      realm: 'TRANSPORT_COMPANY',
+      role: { in: [...TRIP_CONDUCTOR_ROLES] },
+      enabled: true,
+    },
+    select: { id: true },
+  });
+  if (!conductor) {
+    throw new BadRequestException(
+      'The conductor must be an enabled conductor or checker of your company.',
+    );
+  }
+  return conductor;
+}
+
 /** A validated trip date-time (CreateTripDTO) as an instant. */
 function tripInstant(text: string): Date {
   const instant = parsePlatformDateTime(text);
@@ -428,6 +492,15 @@ export class TripService {
       throw new NotFoundException(`Route with id = ${_trip.routeId} not found`);
     }
     assertRouteTakesNewTrips(existingRoute);
+    const places = placesFromRoute(existingRoute, _trip);
+
+    const conductor = _trip.conductorId
+      ? await findTripConductor(
+          this.prisma,
+          existingCompany.id,
+          _trip.conductorId,
+        )
+      : null;
 
     // The counters are the number of seat rows created, not the model's
     // `totalSeats`, which is entered separately and can differ (audit F06).
@@ -436,10 +509,7 @@ export class TripService {
     const trip = await this.prisma.$transaction(async (tx) => {
       const created = await tx.trip.create({
         data: {
-          originCityId: _trip.originCityId,
-          destinationCityId: _trip.destinationCityId,
-          originTerminalId: _trip.originTerminalId,
-          destinationTerminalId: _trip.destinationTerminalId,
+          ...places,
           // F36: a time without an offset is Ethiopian time
           departureTime: tripInstant(_trip.departureDateTime),
           arrivalTime: tripInstant(_trip.arrivalDateTime),
@@ -458,6 +528,7 @@ export class TripService {
           busId: existingBus.id,
           companyId: existingCompany.id,
           routeId: existingRoute.id,
+          ...(conductor ? { conductorId: conductor.id } : {}),
         },
       });
 

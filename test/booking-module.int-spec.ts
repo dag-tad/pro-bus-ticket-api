@@ -7860,7 +7860,7 @@ describe('F48: trip search filters, sort (incl. rating) and paging; the company 
         headers[name] = value;
       },
     };
-    const body = await new TripController(trips).getTrips(
+    const body = await new TripController(trips, undefined as never).getTrips(
       { companyId: rated } as never,
       { page: 2, limit: 1 } as never,
       res as never,

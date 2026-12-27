@@ -53,6 +53,15 @@ export class UpdateTripDto {
 
   @ApiPropertyOptional({
     description:
+      'The onboard conductor (an enabled conductor or checker of the company); null removes it. Allowed with bookings.',
+    nullable: true,
+  })
+  @IsOptional()
+  @IsUUID()
+  conductorId?: string | null;
+
+  @ApiPropertyOptional({
+    description:
       'Bus ID. With bookings, the new bus must have every booked or held seat number.',
   })
   @IsOptional()

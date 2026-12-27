@@ -14,6 +14,7 @@ import { Prisma } from 'src/generated/prisma/client';
 import { DriverStatus as DbDriverStatus } from 'src/generated/prisma/enums';
 import { buildPaginatedResponse, toSkipTake } from 'src/common/pagination';
 import { companyFilter } from 'src/common/company-scope';
+import { auditActor, recordAudit } from 'src/audit/audit-log';
 import {
   toTransportCompanyResponse,
   userPublicSelect,
@@ -306,6 +307,8 @@ export class DriverService {
     busId: string;
     userId?: string;
     companyId?: string | null;
+    /** Recorded in the audit log (user decision 2026-12-27: every change is audited). */
+    actor?: { userId?: string; role?: string | null } | null;
   }) {
     const { driverId, busId } = data;
     const scope = companyFilter(data.companyId ?? null);
@@ -333,6 +336,17 @@ export class DriverService {
     const now = new Date();
 
     return this.prisma.$transaction(async (tx) => {
+      const [busCurrent, driverCurrent] = await Promise.all([
+        tx.driverBus.findFirst({
+          where: { busId, isActive: true },
+          select: { driverId: true },
+        }),
+        tx.driverBus.findFirst({
+          where: { driverId, isActive: true },
+          select: { busId: true },
+        }),
+      ]);
+
       // End the driver's current assignment.
       await tx.driverBus.updateMany({
         where: { driverId, isActive: true },
@@ -345,9 +359,22 @@ export class DriverService {
         data: { isActive: false, unassignedAt: now },
       });
 
-      return tx.driverBus.create({
+      const created = await tx.driverBus.create({
         data: { driverId, busId, isActive: true, assignedAt: now },
       });
+      await recordAudit(tx, {
+        actor: auditActor(data.actor ?? data.userId ?? null),
+        action: 'bus.driver_assigned',
+        entityType: 'bus',
+        entityId: busId,
+        companyId: bus.companyId,
+        details: {
+          driverId,
+          previousDriverId: busCurrent?.driverId ?? null,
+          driverPreviousBusId: driverCurrent?.busId ?? null,
+        },
+      });
+      return created;
     });
   }
 

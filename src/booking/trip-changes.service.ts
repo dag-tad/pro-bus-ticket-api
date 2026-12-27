@@ -18,7 +18,13 @@ import { parsePlatformDateTime } from 'src/common/ethiopian-time';
 import { TripStatus } from 'src/enums/trip-status.enum';
 import { UpdateTripDto } from 'src/dto/update-trip.dto';
 import { BlockSeatsDto } from 'src/dto/seat-block.dto';
-import { assertBusTakesNewTrips, seatNumbersOf } from 'src/trip/trip.service';
+import {
+  assertBusTakesNewTrips,
+  TRIP_PLACE_FIELDS,
+  findTripConductor,
+  placesFromRoute,
+  seatNumbersOf,
+} from 'src/trip/trip.service';
 import { OutboxItem, deliverQueued, queueSms } from 'src/notification/outbox';
 import { formatDateTime } from 'src/util/format-date';
 import { SeatInventoryService } from './seat-inventory.service';
@@ -267,18 +273,38 @@ export class TripChangesService {
       }
 
       const data: Prisma.TripUncheckedUpdateInput = {};
-      for (const field of moved) data[field] = dto[field];
 
-      // The bus, driver and route must belong to the trip's company (F16).
-      if (dto.routeId !== undefined && dto.routeId !== trip.routeId) {
+      // The cities and terminals are always the route's (decision 2026-12-27):
+      // a new route brings its own, and any sent must match the route the
+      // trip will have. The route must belong to the trip's company (F16).
+      const routeChanged =
+        dto.routeId !== undefined && dto.routeId !== trip.routeId;
+      if (
+        routeChanged ||
+        TRIP_PLACE_FIELDS.some((field) => dto[field] !== undefined)
+      ) {
         const route = await tx.route.findFirst({
-          where: { id: dto.routeId, companyId: trip.companyId },
-          select: { id: true },
+          where: {
+            id: routeChanged ? dto.routeId : trip.routeId,
+            companyId: trip.companyId,
+          },
+          select: {
+            id: true,
+            originCityId: true,
+            destinationCityId: true,
+            originTerminalId: true,
+            destinationTerminalId: true,
+          },
         });
         if (!route) {
           throw new NotFoundException(
-            `Route with id = ${dto.routeId} not found`,
+            `Route with id = ${dto.routeId ?? trip.routeId} not found`,
           );
+        }
+        const places = placesFromRoute(route, dto);
+        if (routeChanged) data.routeId = route.id;
+        for (const field of TRIP_PLACE_FIELDS) {
+          if (places[field] !== trip[field]) data[field] = places[field];
         }
       }
       if (dto.driverId !== undefined && dto.driverId !== trip.driverId) {
@@ -292,6 +318,15 @@ export class TripChangesService {
           );
         }
         data.driverId = driver.id;
+      }
+      // The onboard conductor may change with bookings (crew, not the journey).
+      if (
+        dto.conductorId !== undefined &&
+        dto.conductorId !== trip.conductorId
+      ) {
+        data.conductorId = dto.conductorId
+          ? (await findTripConductor(tx, trip.companyId, dto.conductorId)).id
+          : null;
       }
       if (dto.busId !== undefined && dto.busId !== trip.busId) {
         const bus = await tx.bus.findFirst({
