@@ -1,4 +1,4 @@
-import {
+﻿import {
   Body,
   Controller,
   Delete,
@@ -26,7 +26,7 @@ import { TripChangesService } from './trip-changes.service';
 
 /**
  * Trip edits, cancellation and deletion (audit F40), by the trip's company
- * admins (any company for a super admin), as for trip creation. Another
+ * admin, as for trip creation (decision 2026-12-27). Another
  * company's trip is 404. Served under /trip next to TripController; these
  * live in the booking module because they change bookings, seats and refunds.
  */
@@ -34,10 +34,9 @@ import { TripChangesService } from './trip-changes.service';
 @ApiBearerAuth('accessToken')
 @Controller('trip')
 @UseGuards(AccessTokenJWTGuard, AccessGuard)
-@RequireAccess(
-  [REALM.SYSTEM, REALM.TRANSPORT_COMPANY],
-  [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
-)
+// Decision 2026-12-27: only a company admin changes trips, and only their own
+// company's; the super admin lists and views them.
+@RequireAccess([REALM.TRANSPORT_COMPANY], [ROLE.COMPANY_ADMIN])
 export class TripChangesController {
   constructor(
     private readonly changes: TripChangesService,

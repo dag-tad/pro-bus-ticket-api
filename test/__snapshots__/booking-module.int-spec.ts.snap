@@ -160,18 +160,18 @@ exports[`Booking flow createBooking: stored amounts, passengers, seats and the S
     "callbackURL": "https://api.test/booking/payment-callback",
     "currency": "ETB",
     "customerName": "Contact Person",
-    "customerPhoneNumber": "0900000000",
-    "description": "Addis Ababa -> Adama",
+    "customerPhoneNumber": "+251900000000",
+    "description": "Addis Ababa to Adama",
     "expiredAt": "<date>",
     "items": [
       {
-        "item_name": "Second Seat = Trip from Addis Ababa -> Adama",
+        "item_name": "Second Seat - Addis Ababa to Adama",
         "productId": "<tripA>",
         "quantity": 1,
         "unit_price": 350.5,
       },
       {
-        "item_name": "First Seat = Trip from Addis Ababa -> Adama",
+        "item_name": "First Seat - Addis Ababa to Adama",
         "productId": "<tripA>",
         "quantity": 1,
         "unit_price": 350.5,
@@ -454,6 +454,11 @@ exports[`Booking reads getTripDetail: trip with relations and seat states; not f
     "updatedAt": "2026-01-01T08:30:00.000Z",
   },
   "originTerminalId": "<terminalAddis>",
+  "pricing": {
+    "fare": "300.00",
+    "platformFee": "0.00",
+    "total": "300.00",
+  },
   "routeId": "<route1>",
   "status": "scheduled",
   "totalSeats": 4,
@@ -662,6 +667,7 @@ exports[`F28: guests book for themselves; signed-in passengers book for themselv
   "bookingType": "self",
   "createdAt": "<date>",
   "expiresAt": "<date>",
+  "fare": "400.00",
   "id": "<uuid>",
   "passengers": [
     {
@@ -674,6 +680,7 @@ exports[`F28: guests book for themselves; signed-in passengers book for themselv
       "ticketNumber": "<ticket>",
     },
   ],
+  "platformFee": "0.00",
   "status": "confirmed",
   "totalAmount": "400.00",
   "trip": {
@@ -681,8 +688,11 @@ exports[`F28: guests book for themselves; signed-in passengers book for themselv
     "company": "Selam Bus",
     "departureTime": "<date>",
     "destination": "Adama",
+    "destinationTerminal": "Adama Main",
     "origin": "Addis Ababa",
+    "originTerminal": "Lamberet",
     "status": "scheduled",
   },
+  "tripId": "<tripF>",
 }
 `;

@@ -4,6 +4,7 @@ import {
   ArrayMaxSize,
   ArrayMinSize,
   IsArray,
+  IsBoolean,
   IsNotEmpty,
   IsNumber,
   IsOptional,
@@ -53,7 +54,7 @@ export class CancellationPolicyTierDTO {
 export class CreateCancellationPolicyDTO {
   @ApiProperty({
     description:
-      "The company (super admin only; a company admin's own company is always used)",
+      'Ignored: only a company admin saves policies, always for their own company (user decision 2026-12-27)',
     example: '123e4567-e89b-12d3-a456-426614174000',
     required: false,
   })
@@ -70,6 +71,16 @@ export class CreateCancellationPolicyDTO {
   @IsString()
   @IsOptional()
   description?: string;
+
+  @ApiProperty({
+    description:
+      'Create only (user decision 2026-12-27): false saves the policy as an inactive draft and leaves the current active policy alone. Default true: the new policy replaces the active one. Ignored by edit.',
+    example: true,
+    required: false,
+  })
+  @IsBoolean()
+  @IsOptional()
+  enabled?: boolean;
 
   @ApiProperty({
     description: `1-${MAX_POLICY_TIERS} tiers with different hours; a tier closer to departure cannot refund more`,

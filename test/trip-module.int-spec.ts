@@ -21,6 +21,21 @@ import { TripService } from 'src/trip/trip.service';
 import { PaginationDto } from 'src/dto/pagination.dto';
 import { CreateTripDTO } from 'src/dto/create-trip.dto';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { Reflector } from '@nestjs/core';
+import { ACCESS_KEY } from 'src/decorators/access.decorator';
+import { TripController } from 'src/trip/trip.controller';
+import {
+  TripPortalService,
+  tripCode,
+  tripReaderOf,
+} from 'src/trip/trip-portal.service';
+import {
+  TripListQueryDto,
+  UpdateTripLiveStatusDto,
+} from 'src/dto/trip-portal.dto';
+import { TripChangesController } from 'src/booking/trip-changes.controller';
+import { TripChangesService } from 'src/booking/trip-changes.service';
+import { SeatInventoryService } from 'src/booking/seat-inventory.service';
 import {
   resetSchemaFromMigrations,
   testDatabaseUrl,
@@ -876,7 +891,7 @@ describe('F16e: a trip uses only its own company bus, driver and route', () => {
 });
 
 describe('F35: trip stats per company, or for every company (super admin)', () => {
-  it('counts one company’s trips by status, or every trip when the scope is null', async () => {
+  it('counts one companyâ€™s trips by status, or every trip when the scope is null', async () => {
     const counts = async (companyId: string | null) =>
       Object.fromEntries(
         (await s.getStats(companyId)).map((row) => [row.status, row.count]),
@@ -960,5 +975,673 @@ describe('Decisions 2026-12-26: only an active bus is put on a new trip', () => 
     expect(await prisma.trip.count({ where: { busId: ids.bus3 } })).toBe(
       before,
     );
+  });
+});
+
+// ---------------------------------------------------------------- trip pages (2026-12-27)
+
+const mockedSendSMS = jest.fn<Promise<boolean>, unknown[]>(() =>
+  Promise.resolve(true),
+);
+jest.mock('src/util/send-message', () => ({
+  sendSMS: (...args: unknown[]) => mockedSendSMS(...args),
+}));
+
+describe('Trip pages: readers, list, overview, detail, form options, live status (2026-12-27)', () => {
+  const p = {
+    conductor: randomUUID(),
+    disabledConductor: randomUUID(),
+    otherConductor: randomUUID(),
+    future: randomUUID(),
+    arrived: randomUUID(),
+    booking1: randomUUID(),
+    booking2: randomUUID(),
+  };
+  const admin1 = {
+    userId: ids.companyAdmin,
+    role: 'COMPANY_ADMIN',
+    realm: 'TRANSPORT_COMPANY',
+    companyId: ids.company1,
+  };
+  const sales1 = { ...admin1, userId: randomUUID(), role: 'SALES' };
+  const passenger = { role: 'PASSANGER', realm: 'PASSANGER', companyId: null };
+  const superAdmin = { role: 'SUPER_ADMIN', realm: 'SYSTEM', companyId: null };
+  let portal: TripPortalService;
+  const inTwoDays = new Date(Date.now() + 2 * 24 * 3_600_000);
+
+  beforeAll(async () => {
+    portal = new TripPortalService(prisma);
+    await seedUser(
+      prisma,
+      p.conductor,
+      'Biniyam',
+      '0911000010',
+      ids.company1,
+      'CONDUCTOR',
+      'TRANSPORT_COMPANY',
+      2,
+    );
+    await seedUser(
+      prisma,
+      p.disabledConductor,
+      'Rahel',
+      '0911000011',
+      ids.company1,
+      'CHECKER',
+      'TRANSPORT_COMPANY',
+      2,
+    );
+    await prisma.user.update({
+      where: { id: p.disabledConductor },
+      data: { enabled: false },
+    });
+    await seedUser(
+      prisma,
+      p.otherConductor,
+      'Tigist',
+      '0911000012',
+      ids.company2,
+      'CONDUCTOR',
+      'TRANSPORT_COMPANY',
+      2,
+    );
+    for (const [id, dep, arr] of [
+      [p.future, inTwoDays, new Date(inTwoDays.getTime() + 4 * 3_600_000)],
+      [
+        p.arrived,
+        new Date(Date.now() - 6 * 3_600_000),
+        new Date(Date.now() - 3_600_000),
+      ],
+    ] as const) {
+      await prisma.$executeRaw`
+        INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
+                           "originTerminalId", "destinationCityId", "destinationTerminalId",
+                           "estimatedDuration", "baseFare", "currentFare", "totalSeats",
+                           "availableSeats", "bookedSeats", status, "departureTime", "arrivalTime")
+        VALUES (${id}::uuid, ${ids.company1}::uuid, ${ids.route1}::uuid, ${ids.bus1}::uuid,
+                ${ids.driver1}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
+                ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid, 240, 650, 650, 4, 2, 2,
+                'scheduled', ${dep}, ${arr})`;
+    }
+    // A confirmed booking (contact + one passenger phone) and a pending one (contact only).
+    for (const [id, status, ref, contact] of [
+      [p.booking1, 'confirmed', 'BT-TRP00001', '0911222333'],
+      [p.booking2, 'pending', 'BT-TRP00002', '0911666777'],
+    ] as const) {
+      await prisma.$executeRaw`
+        INSERT INTO bookings (id, "tripId", status, "bookingType", fare, "platformFee",
+                              "totalAmount", "bookingReference", "contactPhone", "contactName")
+        VALUES (${id}::uuid, ${p.future}::uuid, ${status}::bookings_status_enum, 'proxy',
+                650, 0, 650, ${ref}, ${contact}, 'Contact')`;
+    }
+    const seatId = randomUUID();
+    const passengerId = randomUUID();
+    await prisma.$executeRaw`
+      INSERT INTO trip_seats (id, "tripId", "seatNumber", status, "bookingId")
+      VALUES (${seatId}::uuid, ${p.future}::uuid, '1', 'BOOKED', ${p.booking1}::uuid)`;
+    await prisma.$executeRaw`
+      INSERT INTO passengers (id, "fullName", "phoneNumber") VALUES (${passengerId}::uuid, 'Abel', '0911444555')`;
+    await prisma.$executeRaw`
+      INSERT INTO booking_passengers ("bookingId", "passengerId", "tripSeatId", "tripId",
+                                      "seatNumber", "totalAmount", "ticketNumber")
+      VALUES (${p.booking1}::uuid, ${passengerId}::uuid, ${seatId}::uuid, ${p.future}::uuid, '1', 650, '123456')`;
+  });
+
+  it('readers: passengers and the super admin read every company, staff their own; crew only for staff', async () => {
+    expect(tripReaderOf(passenger)).toEqual({ companyId: null, crew: false });
+    expect(tripReaderOf({ ...passenger, realm: 'PROXY_BOOKER' })).toEqual({
+      companyId: null,
+      crew: false,
+    });
+    expect(tripReaderOf(superAdmin)).toEqual({ companyId: null, crew: true });
+    for (const role of [
+      'COMPANY_ADMIN',
+      'SALES',
+      'DRIVER',
+      'CONDUCTOR',
+      'CHECKER',
+    ]) {
+      expect(tripReaderOf({ ...admin1, role })).toEqual({
+        companyId: ids.company1,
+        crew: true,
+      });
+    }
+    for (const actor of [
+      { ...admin1, role: 'MAKER' },
+      { ...admin1, companyId: null },
+      { role: 'SUPER_ADMIN', realm: 'TRANSPORT_COMPANY', companyId: null },
+    ]) {
+      expect(
+        await errorOf(() => Promise.resolve().then(() => tripReaderOf(actor))),
+      ).toMatchObject({
+        status: 403,
+      });
+    }
+  });
+
+  it('list: scoped, latest departure first, with crew for staff only; status filter and paging', async () => {
+    const mine = await portal.list(
+      sales1,
+      Object.assign(new TripListQueryDto(), { limit: 100 }),
+    );
+    expect(mine.data.every((t) => t.company.id === ids.company1)).toBe(true);
+    expect(mine.data.map((t) => t.id)).not.toContain(ids.trip4);
+    expect(mine.data[0].id).toBe(p.future);
+    expect(mine.data[0]).toMatchObject({
+      code: tripCode(p.future),
+      fare: '650.00',
+      origin: { city: 'Addis Ababa', terminal: 'Lamberet' },
+      destination: { city: 'Adama', terminal: 'Adama Main' },
+      bus: { busNumber: '101', plateNumber: 'AA-1' },
+      crew: {
+        driver: { id: ids.driver1, name: 'Dawit Tester' },
+        conductor: null,
+      },
+    });
+    const all = await portal.list(
+      passenger,
+      Object.assign(new TripListQueryDto(), { limit: 100 }),
+    );
+    expect(all.data.map((t) => t.id)).toEqual(
+      expect.arrayContaining([ids.trip4, p.future]),
+    );
+    expect(all.data.every((t) => t.crew === null)).toBe(true);
+    const everyone = await portal.list(
+      superAdmin,
+      Object.assign(new TripListQueryDto(), { limit: 100 }),
+    );
+    expect(everyone.meta.totalItems).toBe(all.meta.totalItems);
+    expect(everyone.data.every((t) => t.crew !== null)).toBe(true);
+
+    const cancelled = await portal.list(
+      admin1,
+      Object.assign(new TripListQueryDto(), { status: 'cancelled' }),
+    );
+    expect(cancelled.data.map((t) => t.id)).toEqual([ids.trip3]);
+    const paged = await portal.list(
+      admin1,
+      Object.assign(new TripListQueryDto(), { page: 2, limit: 2 }),
+    );
+    expect(paged.data).toHaveLength(2);
+    expect(paged.meta).toMatchObject({ page: 2, limit: 2 });
+  });
+
+  it('search: every word matches some field; crew names only for staff; the trip code', async () => {
+    const ids1 = async (actor: object, search: string) =>
+      (
+        await portal.list(
+          actor,
+          Object.assign(new TripListQueryDto(), { search, limit: 100 }),
+        )
+      ).data.map((t) => t.id);
+    expect(await ids1(admin1, 'adama lamberet')).toEqual(
+      expect.arrayContaining([ids.trip1, p.future]),
+    );
+    expect(await ids1(admin1, 'adama nowhere')).toEqual([]);
+    expect((await ids1(admin1, 'dawit')).length).toBeGreaterThan(0);
+    expect(await ids1(passenger, 'dawit')).toEqual([]);
+    expect(await ids1(passenger, 'sky')).toEqual([ids.trip4]);
+    expect(await ids1(admin1, tripCode(p.future))).toEqual([p.future]);
+    expect(await ids1(admin1, tripCode(ids.trip4))).toEqual([]);
+  });
+
+  it('overview: counts by status, today, and the open trips still to depart', async () => {
+    const o = await portal.overview(admin1);
+    const mine = await prisma.trip.count({
+      where: { companyId: ids.company1 },
+    });
+    expect(o.total).toBe(mine);
+    expect(o.byStatus.cancelled).toBe(1);
+    expect(o.upcoming).toEqual({ trips: 1, availableSeats: 2, totalSeats: 4 });
+    expect(o.bookable).toBe(1);
+    expect((await portal.overview(superAdmin)).total).toBe(
+      await prisma.trip.count(),
+    );
+  });
+
+  it('view: crew and contacts for staff, none for passengers; another company is 404', async () => {
+    const staff = await portal.view(sales1, p.future);
+    expect(staff.crew).toEqual({
+      driver: {
+        id: ids.driver1,
+        name: 'Dawit Tester',
+        phone: '0911000002',
+        licenseNumber: 'L-1',
+        status: 'ACTIVE',
+      },
+      conductor: null,
+    });
+    expect(staff.activeBookings).toBe(2);
+    expect(staff.bus).toMatchObject({
+      model: 'Coaster',
+      manufacturer: 'Toyota',
+      class: 'standard',
+    });
+    expect(staff.route).toMatchObject({
+      id: ids.route1,
+      price: '350.50',
+      distance: 100,
+    });
+    const pub = await portal.view(passenger, p.future);
+    expect(pub.crew).toBeNull();
+    expect(pub.activeBookings).toBeNull();
+    expect(JSON.stringify(pub)).not.toContain('0911000002');
+    expect(await errorOf(() => portal.view(admin1, ids.trip4))).toMatchObject({
+      status: 404,
+    });
+    expect((await portal.view(superAdmin, ids.trip4)).company.id).toBe(
+      ids.company2,
+    );
+  });
+
+  it('form options: own active routes, active buses with their driver, enabled conductors', async () => {
+    const o = await portal.formOptions(ids.company1);
+    expect(o.routes.map((r) => r.id)).toEqual([ids.route1]);
+    expect(o.routes[0]).toMatchObject({ fare: '350.50', durationMinutes: 120 });
+    const bus1 = o.buses.find((b) => b.id === ids.bus1);
+    expect(bus1).toMatchObject({
+      seats: 4,
+      driver: { id: ids.driver1, licenseNumber: 'L-1' },
+    });
+    expect(o.buses.find((b) => b.id === ids.bus5)?.driver).toBeNull();
+    expect(o.buses.map((b) => b.id)).not.toContain(ids.bus4);
+    expect(o.conductors.map((c) => c.id)).toEqual([p.conductor]);
+  });
+
+  it('conductor on create and edit: only an enabled conductor or checker of the company', async () => {
+    const created = await s.create({
+      userId: ids.companyAdmin,
+      trip: newTrip({
+        conductorId: p.conductor,
+        departureDateTime: '2027-02-01T08:00',
+        arrivalDateTime: '2027-02-01T12:00',
+      }),
+      companyId: ids.company1,
+    });
+    expect(created!.conductorId).toBe(p.conductor);
+    for (const conductorId of [
+      p.disabledConductor,
+      p.otherConductor,
+      ids.userDriver1,
+    ]) {
+      expect(
+        await errorOf(() =>
+          s.create({
+            userId: ids.companyAdmin,
+            trip: newTrip({ conductorId }),
+            companyId: ids.company1,
+          }),
+        ),
+      ).toMatchObject({
+        status: 400,
+        message:
+          'The conductor must be an enabled conductor or checker of your company.',
+      });
+    }
+    const changes = new TripChangesService(prisma, new SeatInventoryService());
+    expect(
+      (await changes.update(admin1, created!.id, { conductorId: null }))
+        .conductorId,
+    ).toBeNull();
+    expect(
+      (await changes.update(admin1, created!.id, { conductorId: p.conductor }))
+        .conductorId,
+    ).toBe(p.conductor);
+    expect(
+      await errorOf(() =>
+        changes.update(admin1, created!.id, { conductorId: p.otherConductor }),
+      ),
+    ).toMatchObject({ status: 400 });
+    expect(
+      (await portal.view(admin1, created!.id)).crew?.conductor,
+    ).toMatchObject({
+      id: p.conductor,
+      name: 'Biniyam Tester',
+      role: 'CONDUCTOR',
+    });
+  });
+
+  it('live status: rules, audit, and a new delay sent by SMS to active bookings', async () => {
+    const dto = (o: object) => Object.assign(new UpdateTripLiveStatusDto(), o);
+    expect(
+      await errorOf(() =>
+        portal.setLiveStatus(admin1, p.future, dto({ status: 'delayed' })),
+      ),
+    ).toMatchObject({ status: 400 });
+    expect(
+      await errorOf(() =>
+        portal.setLiveStatus(
+          admin1,
+          p.future,
+          dto({ status: 'on_time', delayMinutes: 5 }),
+        ),
+      ),
+    ).toMatchObject({ status: 400 });
+    expect(
+      await errorOf(() =>
+        portal.setLiveStatus(admin1, ids.trip4, dto({ status: 'on_time' })),
+      ),
+    ).toMatchObject({ status: 404 });
+    expect(
+      await errorOf(() =>
+        portal.setLiveStatus(admin1, ids.trip3, dto({ status: 'on_time' })),
+      ),
+    ).toMatchObject({ status: 409 });
+    expect(
+      await errorOf(() =>
+        portal.setLiveStatus(
+          admin1,
+          p.arrived,
+          dto({ status: 'delayed', delayMinutes: 10 }),
+        ),
+      ),
+    ).toMatchObject({
+      status: 409,
+      message: 'The trip has already arrived: mark it completed instead.',
+    });
+
+    mockedSendSMS.mockClear();
+    const delayed = await portal.setLiveStatus(
+      admin1,
+      p.future,
+      dto({
+        status: 'delayed',
+        delayMinutes: 25,
+        reason: 'Fog on the escarpment',
+      }),
+    );
+    // the pending booking's contact, the confirmed one's contact and its passenger
+    expect(delayed).toEqual({
+      id: p.future,
+      status: 'delayed',
+      delayMinutes: 25,
+      delayReason: 'Fog on the escarpment',
+      notified: 3,
+    });
+    const sms = await prisma.notification.findMany({
+      where: { tripId: p.future, kind: 'schedule_change' },
+    });
+    expect(sms).toHaveLength(3);
+    expect(
+      sms.every((m) =>
+        m.message?.includes('is delayed by 25 min. Fog on the escarpment'),
+      ),
+    ).toBe(true);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(mockedSendSMS).toHaveBeenCalledTimes(3);
+
+    expect(
+      await errorOf(() =>
+        portal.setLiveStatus(
+          admin1,
+          p.future,
+          dto({
+            status: 'delayed',
+            delayMinutes: 25,
+            reason: 'Fog on the escarpment',
+          }),
+        ),
+      ),
+    ).toMatchObject({
+      status: 409,
+      message: 'The trip already has this status.',
+    });
+    // the same delay with a new reason, or a delay without SMS: nothing sent
+    expect(
+      (
+        await portal.setLiveStatus(
+          admin1,
+          p.future,
+          dto({ status: 'delayed', delayMinutes: 25, reason: 'Fog lifting' }),
+        )
+      ).notified,
+    ).toBe(0);
+    expect(
+      (
+        await portal.setLiveStatus(
+          admin1,
+          p.future,
+          dto({ status: 'delayed', delayMinutes: 40, notifyPassengers: false }),
+        )
+      ).notified,
+    ).toBe(0);
+    const onTime = await portal.setLiveStatus(
+      admin1,
+      p.future,
+      dto({ status: 'on_time' }),
+    );
+    expect(onTime).toMatchObject({
+      status: 'on_time',
+      delayMinutes: null,
+      delayReason: null,
+      notified: 0,
+    });
+    expect(
+      await prisma.notification.count({ where: { tripId: p.future } }),
+    ).toBe(3);
+
+    const audits = await prisma.auditLog.findMany({
+      where: { entityId: p.future, action: 'trip.status_changed' },
+      orderBy: { createdAt: 'asc' },
+    });
+    expect(audits.map((a) => a.details)).toEqual([
+      {
+        from: 'scheduled',
+        to: 'delayed',
+        delayMinutes: 25,
+        reason: 'Fog on the escarpment',
+        notified: 3,
+      },
+      {
+        from: 'delayed',
+        to: 'delayed',
+        delayMinutes: 25,
+        reason: 'Fog lifting',
+        notified: 0,
+      },
+      { from: 'delayed', to: 'delayed', delayMinutes: 40, notified: 0 },
+      { from: 'delayed', to: 'on_time', delayMinutes: null, notified: 0 },
+    ]);
+  });
+
+  it('DTOs: list status and live status values are checked', async () => {
+    const bad = async (cls: new () => object, body: object) =>
+      (await validate(plainToInstance(cls, body))).map(
+        (e) => `${e.property}:${Object.keys(e.constraints ?? {})[0]}`,
+      );
+    expect(await bad(TripListQueryDto, { status: 'late' })).toEqual([
+      'status:isIn',
+    ]);
+    expect(
+      await bad(TripListQueryDto, { status: 'delayed', search: 'adama' }),
+    ).toEqual([]);
+    expect(await bad(UpdateTripLiveStatusDto, { status: 'cancelled' })).toEqual(
+      ['status:isIn'],
+    );
+    expect(
+      await bad(UpdateTripLiveStatusDto, {
+        status: 'delayed',
+        delayMinutes: 0,
+      }),
+    ).toEqual(['delayMinutes:min']);
+    expect(
+      await bad(UpdateTripLiveStatusDto, {
+        status: 'delayed',
+        delayMinutes: 1441,
+      }),
+    ).toEqual(['delayMinutes:max']);
+    expect(
+      await bad(UpdateTripLiveStatusDto, {
+        status: 'on_time',
+        reason: 'x'.repeat(201),
+      }),
+    ).toEqual(['reason:maxLength']);
+  });
+
+  it('access: reads for staff, passengers and the super admin; every write for a company admin only', () => {
+    const reflector = new Reflector();
+    const readers = {
+      mode: 'AND',
+      realms: ['SYSTEM', 'TRANSPORT_COMPANY', 'PASSANGER', 'PROXY_BOOKER'],
+      roles: [
+        'SUPER_ADMIN',
+        'COMPANY_ADMIN',
+        'SALES',
+        'DRIVER',
+        'CONDUCTOR',
+        'CHECKER',
+        'PASSANGER',
+      ],
+    };
+    const adminOnly = {
+      mode: 'AND',
+      realms: ['TRANSPORT_COMPANY'],
+      roles: ['COMPANY_ADMIN'],
+    };
+    // The handler functions themselves (metadata is keyed by them), not bound calls.
+    const handler = (name: keyof TripController) =>
+      Object.getOwnPropertyDescriptor(TripController.prototype, name)!
+        .value as () => unknown;
+    for (const name of ['list', 'overview', 'view'] as const) {
+      const h = handler(name);
+      expect(reflector.get<unknown>(ACCESS_KEY, h)).toEqual(readers);
+    }
+    for (const name of ['formOptions', 'setStatus', 'createTrip'] as const) {
+      expect(reflector.get<unknown>(ACCESS_KEY, handler(name))).toEqual(
+        adminOnly,
+      );
+    }
+    expect(reflector.get<unknown>(ACCESS_KEY, TripChangesController)).toEqual(
+      adminOnly,
+    );
+  });
+});
+
+describe('Decision 2026-12-27: a trip runs on its route’s cities and terminals', () => {
+  const reverse = randomUUID();
+  const admin1 = {
+    userId: ids.companyAdmin,
+    role: 'COMPANY_ADMIN',
+    realm: 'TRANSPORT_COMPANY',
+    companyId: ids.company1,
+  };
+  const at = (day: string) => ({
+    departureDateTime: `${day}T08:00`,
+    arrivalDateTime: `${day}T12:00`,
+  });
+
+  beforeAll(async () => {
+    // Company 1's return route: Adama -> Addis Ababa.
+    await prisma.$executeRaw`
+      INSERT INTO routes (id, "companyId", "originCityId", "originTerminalId", "destinationCityId",
+                          "destinationTerminalId", distance, price, "isActive",
+                          "estimatedDurationMinutes", "createdById")
+      VALUES (${reverse}::uuid, ${ids.company1}::uuid, ${ids.cityAdama}::uuid,
+              ${ids.terminalAdama}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
+              100, 340, true, 120, ${ids.admin}::uuid)`;
+  });
+
+  it('create: the places come from the route when not sent; places that differ are refused', async () => {
+    const created = await s.create({
+      userId: ids.companyAdmin,
+      trip: newTrip({
+        ...at('2027-03-01'),
+        routeId: reverse,
+        originCityId: undefined,
+        destinationCityId: undefined,
+        originTerminalId: undefined,
+        destinationTerminalId: undefined,
+      }),
+      companyId: ids.company1,
+    });
+    expect(created).toMatchObject({
+      routeId: reverse,
+      originCityId: ids.cityAdama,
+      originTerminalId: ids.terminalAdama,
+      destinationCityId: ids.cityAddis,
+      destinationTerminalId: ids.terminalAddis,
+    });
+
+    const before = await prisma.trip.count();
+    // newTrip sends route 1's places (Addis -> Adama): not the return route's.
+    expect(
+      await errorOf(() =>
+        s.create({
+          userId: ids.companyAdmin,
+          trip: newTrip({ ...at('2027-03-02'), routeId: reverse }),
+          companyId: ids.company1,
+        }),
+      ),
+    ).toEqual({
+      error: 'BadRequestException',
+      status: 400,
+      message:
+        "The trip's cities and terminals come from its route; originCityId, destinationCityId, originTerminalId, destinationTerminalId do not match the route.",
+    });
+    expect(
+      await errorOf(() =>
+        s.create({
+          userId: ids.companyAdmin,
+          trip: newTrip({
+            ...at('2027-03-02'),
+            destinationTerminalId: ids.terminalAddis,
+          }),
+          companyId: ids.company1,
+        }),
+      ),
+    ).toMatchObject({
+      status: 400,
+      message:
+        "The trip's cities and terminals come from its route; destinationTerminalId does not match the route.",
+    });
+    expect(await prisma.trip.count()).toBe(before);
+  });
+
+  it('edit: a new route brings its places; places that differ from the route are refused', async () => {
+    const trip = await s.create({
+      userId: ids.companyAdmin,
+      trip: newTrip(at('2027-03-05')),
+      companyId: ids.company1,
+    });
+    const changes = new TripChangesService(prisma, new SeatInventoryService());
+
+    expect(
+      await errorOf(() =>
+        changes.update(admin1, trip!.id, { originCityId: ids.cityAdama }),
+      ),
+    ).toMatchObject({ status: 400 });
+    expect(
+      await errorOf(() =>
+        changes.update(admin1, trip!.id, {
+          routeId: reverse,
+          originTerminalId: ids.terminalAddis,
+        }),
+      ),
+    ).toMatchObject({
+      status: 400,
+      message:
+        "The trip's cities and terminals come from its route; originTerminalId does not match the route.",
+    });
+    expect(
+      await prisma.trip.findUniqueOrThrow({ where: { id: trip!.id } }),
+    ).toMatchObject({ routeId: ids.route1, originCityId: ids.cityAddis });
+
+    const moved = await changes.update(admin1, trip!.id, { routeId: reverse });
+    expect(moved).toMatchObject({
+      routeId: reverse,
+      originCityId: ids.cityAdama,
+      originTerminalId: ids.terminalAdama,
+      destinationCityId: ids.cityAddis,
+      destinationTerminalId: ids.terminalAddis,
+    });
+    // Sending the route's own places is fine.
+    expect(
+      (
+        await changes.update(admin1, trip!.id, {
+          originCityId: ids.cityAdama,
+          fare: 360,
+        })
+      ).baseFare,
+    ).toBe('360.00');
   });
 });

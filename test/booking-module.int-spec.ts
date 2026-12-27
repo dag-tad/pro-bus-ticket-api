@@ -16,6 +16,8 @@
  */
 // Time zone: test/support/global-setup.ts sets TZ=UTC (production runs in UTC).
 import { randomUUID } from 'crypto';
+import { Agent } from 'https';
+import { STARPAY_INTERMEDIATE_CA } from 'src/booking/starpay-ca';
 import { ethiopianDayOf } from 'src/common/ethiopian-time';
 import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -532,9 +534,15 @@ describe('Booking flow', () => {
     expect(mockedPost).toHaveBeenCalledTimes(1);
     // the return address carries this booking's id (F25)
     const bookingId = (result as { booking: { id: string } }).booking.id;
+    // StarPay's TLS agent: Node's roots plus the intermediate StarPay's
+    // servers leave out (starpay-ca.ts); checked here, kept out of the snapshot
+    const [url, body, { httpsAgent, ...options }] = mockedPost.mock
+      .calls[0] as [string, unknown, { httpsAgent: Agent }];
+    expect(httpsAgent).toBeInstanceOf(Agent);
+    expect(httpsAgent.options.ca).toContain(STARPAY_INTERMEDIATE_CA);
     expect(
       JSON.parse(
-        JSON.stringify(norm(mockedPost.mock.calls[0])).replace(
+        JSON.stringify(norm([url, body, options])).replace(
           bookingId,
           '<this booking>',
         ),
@@ -991,6 +999,13 @@ describe('F05: one booking amount, base fare per seat plus the configured servic
       ]),
     );
 
+    // the trip page shows what one seat costs before booking
+    expect((await s.getTripDetail(ids.tripD)).pricing).toEqual({
+      fare: '250.00',
+      platformFee: '18.75',
+      total: '268.75',
+    });
+
     // 250 × 7.5% = 18.75 per seat.
     expect(await amountsOf('1')).toEqual({
       booking: ['500.00', '37.50', '537.50'],
@@ -1234,8 +1249,14 @@ describe('F25: booking status for the payment-return page', () => {
       status: row.status,
       expiresAt: row.expiresAt,
       totalAmount: created.booking.totalAmount,
+      tripId: ids.tripA,
       seats: ['1', '2'],
     });
+    // the receipt lines add up to the total
+    const cents = (v: string) => Math.round(Number(v) * 100);
+    expect(cents(result.fare) + cents(result.platformFee)).toBe(
+      cents(result.totalAmount),
+    );
     expect(Object.keys(result.trip).sort()).toEqual([
       'arrivalTime',
       'company',
@@ -1357,7 +1378,7 @@ describe('F26: booking reference, contact person as booker and payer, payment ro
     // StarPay gets the contact phone as stored
     expect(mockedPost.mock.calls[0][1]).toMatchObject({
       customerName: 'Meron Tadesse Alemu',
-      customerPhoneNumber: '0944000001',
+      customerPhoneNumber: '+251944000001',
     });
 
     const row = await prisma.booking.findUniqueOrThrow({
@@ -1603,7 +1624,7 @@ describe('F26: booking reference, contact person as booker and payer, payment ro
     );
     expect(mockedPost.mock.calls[0][1]).toMatchObject({
       customerName: 'Selam  Guest Person',
-      customerPhoneNumber: '0944000009',
+      customerPhoneNumber: '+251944000009',
     });
     const row = await prisma.booking.findUniqueOrThrow({
       where: { id: result.booking.id },
@@ -2113,7 +2134,7 @@ describe('F28: guests book for themselves; signed-in passengers book for themsel
     }
     expect(mockedPost.mock.calls[0][1]).toMatchObject({
       customerName: 'Hana Bekele',
-      customerPhoneNumber: '0977000001',
+      customerPhoneNumber: '+251977000001',
     });
     expect(await prisma.user.count()).toBe(usersBefore);
   });
@@ -2208,6 +2229,27 @@ describe('F28: guests book for themselves; signed-in passengers book for themsel
 
     // nobody else's bookings
     expect((await s.getMyBookings(disabled, {})).meta.totalItems).toBe(0);
+  });
+
+  it('getMyBooking: one own booking by id, as in the list; anyone else’s is 404', async () => {
+    const [listed] = (await s.getMyBookings(hana, { page: 1, limit: 1 })).data;
+    const one = await s.getMyBooking(hana, listed.id);
+    expect(one).toEqual(listed);
+    expect(one.trip).toMatchObject({
+      originTerminal: expect.any(String) as unknown as string,
+      destinationTerminal: expect.any(String) as unknown as string,
+    });
+    expect(one.passengers[0].qrToken).toMatch(/^[0-9a-f]{64}$/);
+
+    for (const [user, id] of [
+      [disabled, listed.id],
+      [hana, randomUUID()],
+    ]) {
+      expect(await errorOf(() => s.getMyBooking(user, id))).toMatchObject({
+        status: 404,
+        message: 'Booking not found.',
+      });
+    }
   });
 });
 
@@ -3565,7 +3607,7 @@ describe('F31: sales staff sell their company trips, by StarPay or cash', () => 
     ];
     expect([body.customerName, body.customerPhoneNumber]).toEqual([
       'Counter Customer',
-      '0978000401',
+      '+251978000401',
     ]);
 
     const booking = await prisma.booking.findUniqueOrThrow({
@@ -7860,7 +7902,7 @@ describe('F48: trip search filters, sort (incl. rating) and paging; the company 
         headers[name] = value;
       },
     };
-    const body = await new TripController(trips).getTrips(
+    const body = await new TripController(trips, undefined as never).getTrips(
       { companyId: rated } as never,
       { page: 2, limit: 1 } as never,
       res as never,

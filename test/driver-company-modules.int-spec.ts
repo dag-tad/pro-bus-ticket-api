@@ -21,6 +21,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { ConfigService } from '@nestjs/config';
 import { DriverService } from 'src/driver/driver.service';
+import { DriverAssignmentService } from 'src/driver/driver-assignment.service';
 import { DriverController } from 'src/driver/driver.controller';
 import { TransportCompanyService } from 'src/transport-company/transport-company.service';
 import { ImageUploader } from 'src/transport-company/cloudinary.config';
@@ -89,7 +90,10 @@ function buildServices(client: PrismaService): Services {
   const drivers = new DriverService(client);
   return {
     drivers,
-    driverController: new DriverController(drivers),
+    driverController: new DriverController(
+      drivers,
+      new DriverAssignmentService(client),
+    ),
     companies: new TransportCompanyService(imageUploader, client),
   };
 }
@@ -2145,6 +2149,7 @@ describe('F51: the company changes in this file are in the audit log', () => {
                                 AND a."companyId" IS DISTINCT FROM e.id)::int AS wrong
       FROM audit_logs a
       LEFT JOIN transport_companies e ON e.id = a."entityId"
+      WHERE a."entityType" = 'company'
       GROUP BY a.action ORDER BY a.action`;
     expect(rows.map((r) => r.action)).toEqual(
       expect.arrayContaining([
@@ -2160,6 +2165,250 @@ describe('F51: the company changes in this file are in the audit log', () => {
         wrong: 0,
       });
       expect(row.matched).toBeGreaterThan(0);
+    }
+  });
+});
+
+describe('Driver ↔ bus assignment pages (decisions 2026-12-27)', () => {
+  const x = {
+    company: randomUUID(),
+    admin: randomUUID(),
+    u1: randomUUID(),
+    u2: randomUUID(),
+    d1: randomUUID(),
+    d2: randomUUID(),
+    b1: randomUUID(),
+    b2: randomUUID(),
+    city1: randomUUID(),
+    city2: randomUUID(),
+    term1: randomUUID(),
+    term2: randomUUID(),
+    route: randomUUID(),
+    trip: randomUUID(),
+  };
+  const admin = {
+    userId: x.admin,
+    role: 'COMPANY_ADMIN',
+    realm: 'TRANSPORT_COMPANY',
+    companyId: x.company,
+  };
+  let svc: DriverAssignmentService;
+  const audits = () =>
+    prisma.auditLog.findMany({
+      where: { companyId: x.company, action: { startsWith: 'bus.driver_' } },
+      orderBy: { createdAt: 'asc' },
+      select: { action: true, entityId: true, details: true },
+    });
+
+  beforeAll(async () => {
+    svc = new DriverAssignmentService(prisma);
+    await prisma.$executeRaw`
+      INSERT INTO transport_companies (id, "licenseNumber", name, "tradeName", "phoneNumber", region,
+                                       city, status, "commissionValue", "createdAt", "updatedAt")
+      VALUES (${x.company}::uuid, 'LIC-ASSIGN', 'Assignment Test Lines', 'AssignTest', '0911111111', 'Amhara',
+              'Gondar', 'ACTIVE'::transport_companies_status_enum, 7.5, ${day(1)}, ${day(1)})`;
+    await seedUser(
+      prisma,
+      x.admin,
+      'Zara',
+      'zara@zemen.test',
+      '0966000001',
+      x.company,
+      true,
+      1,
+      'COMPANY_ADMIN',
+    );
+    await seedUser(
+      prisma,
+      x.u1,
+      'Yonas',
+      'yonas@zemen.test',
+      '0966000002',
+      x.company,
+      true,
+      1,
+      'DRIVER',
+    );
+    await seedUser(
+      prisma,
+      x.u2,
+      'Getachew',
+      'getachew@zemen.test',
+      '0966000003',
+      x.company,
+      true,
+      1,
+      'DRIVER',
+    );
+    await prisma.$executeRaw`
+      INSERT INTO drivers (id, "companyId", "userId", "licenseNumber", "licenseClass", status,
+                           "createdById", "drivingLicensIssuedOn", "drivingLicenseExpresOn")
+      VALUES (${x.d1}::uuid, ${x.company}::uuid, ${x.u1}::uuid, 'Z-1', 'C', 'ACTIVE', ${x.admin}::uuid, ${day(20)}, ${day(21)}),
+             (${x.d2}::uuid, ${x.company}::uuid, ${x.u2}::uuid, 'Z-2', 'C', 'ACTIVE', ${x.admin}::uuid, ${day(20)}, ${day(21)})`;
+    await prisma.$executeRaw`
+      INSERT INTO buses (id, "companyId", "busModelId", "plateNumber", "busNumber", "createdById")
+      VALUES (${x.b1}::uuid, ${x.company}::uuid, ${ids.model1}::uuid, 'ZZ-1', '501', ${x.admin}::uuid),
+             (${x.b2}::uuid, ${x.company}::uuid, ${ids.model1}::uuid, 'ZZ-2', '502', ${x.admin}::uuid)`;
+    await prisma.$executeRaw`
+      INSERT INTO cities (id, region, "cityName") VALUES
+        (${x.city1}::uuid, 'Amhara', 'Gondar Z'), (${x.city2}::uuid, 'Amhara', 'Bahir Dar Z')`;
+    await prisma.$executeRaw`
+      INSERT INTO terminals (id, name, "isActive", "cityId") VALUES
+        (${x.term1}::uuid, 'Piazza Z', true, ${x.city1}::uuid), (${x.term2}::uuid, 'Main Z', true, ${x.city2}::uuid)`;
+    await prisma.$executeRaw`
+      INSERT INTO routes (id, "companyId", "originCityId", "originTerminalId", "destinationCityId",
+                          "destinationTerminalId", distance, price, "isActive", "estimatedDurationMinutes")
+      VALUES (${x.route}::uuid, ${x.company}::uuid, ${x.city1}::uuid, ${x.term1}::uuid, ${x.city2}::uuid,
+              ${x.term2}::uuid, 180, 400, true, 180)`;
+  });
+
+  it('overview: drivers and buses with who drives what, and the upcoming trips per bus', async () => {
+    await svc.assign(admin, x.b1, x.d1);
+    const dep = new Date(Date.now() + 2 * 86_400_000);
+    await prisma.$executeRaw`
+      INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
+                         "originTerminalId", "destinationCityId", "destinationTerminalId",
+                         "baseFare", "currentFare", status, "departureTime", "arrivalTime")
+      VALUES (${x.trip}::uuid, ${x.company}::uuid, ${x.route}::uuid, ${x.b1}::uuid, ${x.d1}::uuid,
+              ${x.city1}::uuid, ${x.term1}::uuid, ${x.city2}::uuid, ${x.term2}::uuid, 400, 400,
+              'scheduled', ${dep}, ${new Date(dep.getTime() + 3 * 3_600_000)})`;
+    const o = await svc.overview(admin);
+    expect(
+      o.drivers.map((d) => [d.name, d.bus?.busNumber ?? null, d.userId]),
+    ).toEqual([
+      ['Getachew Tester', null, x.u2],
+      ['Yonas Tester', '501', x.u1],
+    ]);
+    expect(
+      o.buses.map((b) => [
+        b.busNumber,
+        b.driver?.name ?? null,
+        b.upcomingTrips,
+      ]),
+    ).toEqual([
+      ['501', 'Yonas Tester', 1],
+      ['502', null, 0],
+    ]);
+    expect(
+      await errorOf(() => svc.overview({ ...admin, companyId: null })),
+    ).toMatchObject({ status: 403 });
+  });
+
+  it('assign: moves the driver off their old bus and the old driver off the bus; trips keep their driver', async () => {
+    // Getachew takes bus 501 (Yonas leaves it); then Yonas takes 502.
+    const r1 = await svc.assign(admin, x.b1, x.d2);
+    expect(r1).toMatchObject({
+      busId: x.b1,
+      driver: { id: x.d2, name: 'Getachew Tester' },
+      previousDriverId: x.d1,
+    });
+    // Getachew moves to 502: 501 is left without a driver.
+    const r2 = await svc.assign(admin, x.b2, x.d2);
+    expect(r2).toMatchObject({
+      previousDriverId: null,
+      driverPreviousBusId: x.b1,
+    });
+    const active = await prisma.driverBus.findMany({
+      where: { isActive: true, busId: { in: [x.b1, x.b2] } },
+      select: { busId: true, driverId: true },
+    });
+    expect(active).toEqual([{ busId: x.b2, driverId: x.d2 }]);
+    expect(
+      (await prisma.trip.findUniqueOrThrow({ where: { id: x.trip } })).driverId,
+    ).toBe(x.d1);
+    expect(await errorOf(() => svc.assign(admin, x.b2, x.d2))).toMatchObject({
+      status: 409,
+      message: 'Getachew Tester already drives bus 502.',
+    });
+  });
+
+  it('assign and remove stay in the company; remove needs a driver; every change is audited', async () => {
+    expect(
+      await errorOf(() => svc.assign(admin, ids.bus1, x.d1)),
+    ).toMatchObject({ status: 404, message: 'Bus not found.' });
+    expect(
+      await errorOf(() => svc.assign(admin, x.b1, ids.driver1)),
+    ).toMatchObject({ status: 404, message: 'Driver not found.' });
+    expect(await svc.remove(admin, x.b2)).toEqual({
+      busId: x.b2,
+      removedDriverId: x.d2,
+    });
+    expect(await errorOf(() => svc.remove(admin, x.b2))).toMatchObject({
+      status: 409,
+      message: 'Bus 502 has no driver assigned.',
+    });
+    expect(await errorOf(() => svc.remove(admin, ids.bus1))).toMatchObject({
+      status: 404,
+    });
+    expect(await audits()).toEqual([
+      {
+        action: 'bus.driver_assigned',
+        entityId: x.b1,
+        details: {
+          driverId: x.d1,
+          previousDriverId: null,
+          driverPreviousBusId: null,
+        },
+      },
+      {
+        action: 'bus.driver_assigned',
+        entityId: x.b1,
+        details: {
+          driverId: x.d2,
+          previousDriverId: x.d1,
+          driverPreviousBusId: null,
+        },
+      },
+      {
+        action: 'bus.driver_assigned',
+        entityId: x.b2,
+        details: {
+          driverId: x.d2,
+          previousDriverId: null,
+          driverPreviousBusId: x.b1,
+        },
+      },
+      {
+        action: 'bus.driver_removed',
+        entityId: x.b2,
+        details: { driverId: x.d2 },
+      },
+    ]);
+  });
+
+  it('the old POST /drivers/assign-bus/:id is audited too', async () => {
+    await s.driverController.assignBus(admin as unknown as AuthUser, x.d1, {
+      busId: x.b2,
+    });
+    expect((await audits()).at(-1)).toEqual({
+      action: 'bus.driver_assigned',
+      entityId: x.b2,
+      details: {
+        driverId: x.d1,
+        previousDriverId: null,
+        driverPreviousBusId: null,
+      },
+    });
+  });
+
+  it('access: company admin only, for reads and writes', () => {
+    const reflector = new Reflector();
+    const adminOnly = {
+      mode: 'AND',
+      realms: ['TRANSPORT_COMPANY'],
+      roles: ['COMPANY_ADMIN'],
+    };
+    for (const name of [
+      'assignmentOverview',
+      'assignBusDriver',
+      'removeBusDriver',
+      'assignBus',
+    ] as const) {
+      const handler = Object.getOwnPropertyDescriptor(
+        DriverController.prototype,
+        name,
+      )!.value as () => unknown;
+      expect(reflector.get<unknown>(ACCESS_KEY, handler)).toEqual(adminOnly);
     }
   });
 });

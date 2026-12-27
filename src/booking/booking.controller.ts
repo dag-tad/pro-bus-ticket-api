@@ -97,6 +97,20 @@ export class BookingController {
     return await this.service.getMyBookings(userId, options);
   }
 
+  @Get('mine/:id')
+  @UseGuards(AccessTokenJWTGuard, AccessGuard)
+  @RequireAccess([REALM.PASSANGER, REALM.PROXY_BOOKER], ['*'])
+  @ApiOperation({
+    summary:
+      "One of the signed-in passenger's bookings by id, with each passenger's ticket number and QR token (F28)",
+  })
+  async getMyBooking(
+    @CurrentUser('userId') userId: string,
+    @Param('id', new ParseUUIDPipe()) id: string,
+  ) {
+    return { data: await this.service.getMyBooking(userId, id) };
+  }
+
   @Post('mine/:reference/cancel')
   @UseGuards(AccessTokenJWTGuard, AccessGuard)
   @RequireAccess([REALM.PASSANGER, REALM.PROXY_BOOKER], ['*'])

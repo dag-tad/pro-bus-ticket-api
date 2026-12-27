@@ -1,12 +1,14 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   NotFoundException,
   Param,
   ParseUUIDPipe,
   Patch,
   Post,
+  Put,
   Query,
   UseGuards,
 } from '@nestjs/common';
@@ -36,13 +38,55 @@ import { AssignDriverToBusDTO } from 'src/dto/assign-driver-to-bus.dto';
 import { DriverStatus } from 'src/enums/driver-status.enum';
 import { UpdateDriverStatusSchema } from 'src/dto/update-driver-status.dto';
 import { companyScopeOf } from 'src/common/company-scope';
+import { DriverAssignmentService } from './driver-assignment.service';
+import { AssignBusDriverDto } from 'src/dto/assign-bus-driver.dto';
 
 @ApiTags('drivers')
 @ApiBearerAuth('accessToken')
 @UseGuards(AccessTokenJWTGuard, AccessGuard)
 @Controller('drivers')
 export class DriverController {
-  constructor(private service: DriverService) {}
+  constructor(
+    private service: DriverService,
+    private assignments: DriverAssignmentService,
+  ) {}
+
+  // User decisions 2026-12-27: only a company admin assigns, changes and removes
+  // a bus's driver, for their own company; every change is audited.
+  @ApiOperation({
+    summary: "Your company's drivers and buses, with who drives which bus",
+  })
+  @RequireAccess([REALM.TRANSPORT_COMPANY], [ROLE.COMPANY_ADMIN])
+  @Get('assignments')
+  async assignmentOverview(@CurrentUser() user: AuthUser) {
+    return { data: await this.assignments.overview(user) };
+  }
+
+  @ApiOperation({
+    summary:
+      "Put a driver on your bus (the driver's previous bus and the bus's previous driver are released; scheduled trips keep their driver)",
+  })
+  @RequireAccess([REALM.TRANSPORT_COMPANY], [ROLE.COMPANY_ADMIN])
+  @Put('assignments/bus/:busId')
+  async assignBusDriver(
+    @CurrentUser() user: AuthUser,
+    @Param('busId', ParseUUIDPipe) busId: string,
+    @Body() body: AssignBusDriverDto,
+  ) {
+    return {
+      data: await this.assignments.assign(user, busId, body.driverId),
+    };
+  }
+
+  @ApiOperation({ summary: "Remove your bus's driver" })
+  @RequireAccess([REALM.TRANSPORT_COMPANY], [ROLE.COMPANY_ADMIN])
+  @Delete('assignments/bus/:busId')
+  async removeBusDriver(
+    @CurrentUser() user: AuthUser,
+    @Param('busId', ParseUUIDPipe) busId: string,
+  ) {
+    return { data: await this.assignments.remove(user, busId) };
+  }
 
   @ApiOperation({ summary: 'fetch drivers' })
   @RequireAccess(
@@ -175,10 +219,8 @@ export class DriverController {
   }
 
   @Post('assign-bus/:id')
-  @RequireAccess(
-    [REALM.SYSTEM, REALM.TRANSPORT_COMPANY],
-    [ROLE.SUPER_ADMIN, ROLE.COMPANY_ADMIN],
-  )
+  // Decision 2026-12-27: company admin only (see PUT assignments/bus/:busId).
+  @RequireAccess([REALM.TRANSPORT_COMPANY], [ROLE.COMPANY_ADMIN])
   @ApiOperation({ summary: 'Assign a driver to a bus' })
   @ApiBody({
     type: AssignDriverToBusDTO,
@@ -195,6 +237,7 @@ export class DriverController {
       ...data,
       driverId: id,
       companyId: companyScopeOf(user),
+      actor: user,
     });
   }
 
@@ -208,7 +251,10 @@ export class DriverController {
     type: UpdateDriverStatusSchema,
     description: 'Update driver status',
   })
-  @ApiResponse({ status: 201, description: 'Driver status updated successfully' })
+  @ApiResponse({
+    status: 201,
+    description: 'Driver status updated successfully',
+  })
   @ApiResponse({ status: 400, description: 'Bad request' })
   async updateStatus(
     @CurrentUser() user: AuthUser,
@@ -218,6 +264,10 @@ export class DriverController {
     // Super admin: every company (an empty id means no filter in the service).
     const companyId = companyScopeOf(user) ?? '';
 
-    return await this.service.updateStatus({companyId, driverId: id, status: data.status as DriverStatus });
+    return await this.service.updateStatus({
+      companyId,
+      driverId: id,
+      status: data.status as DriverStatus,
+    });
   }
 }

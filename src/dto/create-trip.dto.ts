@@ -93,36 +93,44 @@ export class CreateTripDTO {
   busId: string;
 
   @ApiProperty({
-    description: 'Origin city',
-    example: 'Addis Ababa',
+    description:
+      'Origin city (optional): taken from the route; if sent, it must match the route',
+    required: false,
   })
+  @IsOptional()
   @IsString()
   @IsNotEmpty()
-  originCityId: string;
+  originCityId?: string;
 
   @ApiProperty({
-    description: 'Destination city',
-    example: 'Hawassa',
+    description:
+      'Destination city (optional): taken from the route; if sent, it must match the route',
+    required: false,
   })
+  @IsOptional()
   @IsString()
   @IsNotEmpty()
-  destinationCityId: string;
+  destinationCityId?: string;
 
   @ApiProperty({
-    description: 'Origin terminal id',
-    example: '123e4567-e89b-12d3-a456-426614174000',
+    description:
+      'Origin terminal id (optional): taken from the route; if sent, it must match the route',
+    required: false,
   })
+  @IsOptional()
   @IsString()
   @IsNotEmpty()
-  originTerminalId: string;
+  originTerminalId?: string;
 
   @ApiProperty({
-    description: 'Destination terminal id',
-    example: '123e4567-e89b-12d3-a456-426614174000',
+    description:
+      'Destination terminal id (optional): taken from the route; if sent, it must match the route',
+    required: false,
   })
+  @IsOptional()
   @IsString()
   @IsNotEmpty()
-  destinationTerminalId: string;
+  destinationTerminalId?: string;
 
   @ApiProperty({
     description:
@@ -161,6 +169,15 @@ export class CreateTripDTO {
   @IsNumber()
   @IsPositive()
   estimatedDuration: number
+
+  @ApiProperty({
+    description:
+      'The onboard conductor: an enabled conductor or checker of the company (optional)',
+    required: false,
+  })
+  @IsOptional()
+  @IsUUID()
+  conductorId?: string;
 
   @ApiProperty({
     description: 'Description',
