@@ -32,6 +32,9 @@ import {
   checkTiers,
 } from 'src/cancellation-policy/cancellation-policy.service';
 import { PaginationDto } from 'src/dto/pagination.dto';
+import { CancellationPolicyListQueryDto } from 'src/dto/cancellation-policy-list-query.dto';
+import { UpdateCancellationPolicyStatusDto } from 'src/dto/update-cancellation-policy-status.dto';
+import { CancellationPolicyController } from 'src/cancellation-policy/cancellation-policy.controller';
 import {
   CancellationPolicyTierDTO,
   CreateCancellationPolicyDTO,
@@ -1254,6 +1257,285 @@ describe('F52: cancellation policies are validated and edited as versions (TC10,
   });
 });
 
+describe('Cancellation policy pages: drafts, status, list filters, stats and access (2026-12-27)', () => {
+  const company = randomUUID();
+  const other = randomUUID();
+  const tier = (hoursBeforeDeparture: number, refundPercentage: number) => ({
+    hoursBeforeDeparture,
+    refundPercentage,
+    timeWindowLabel: `${hoursBeforeDeparture}hrs`,
+  });
+  const enabledIds = async (companyId: string) =>
+    (
+      await prisma.cancellationPolicy.findMany({
+        where: { companyId, enabled: true },
+        select: { id: true },
+      })
+    ).map((p) => p.id);
+  const failure = async (fn: () => Promise<unknown>) => {
+    const e = (await errorOf(fn)) as { status?: number; message?: string };
+    return { status: e.status, message: e.message };
+  };
+  const policy: Record<string, string> = {};
+
+  beforeAll(async () => {
+    for (const [id, lic] of [
+      [company, 'LIC-POL-1'],
+      [other, 'LIC-POL-2'],
+    ] as const) {
+      await prisma.$executeRaw`
+        INSERT INTO transport_companies (id, "licenseNumber", name, "phoneNumber", region, city,
+                                         status, "commissionValue", settings, "createdAt", "updatedAt")
+        VALUES (${id}::uuid, ${lic}, ${lic}, '0911111111', 'Addis Ababa', 'Addis Ababa',
+                'ACTIVE', 7.5, '{"maxSeats":10}'::json, now(), now())`;
+    }
+  });
+
+  it('the bodies: create takes an optional boolean enabled; status a boolean and a note; the list a status', async () => {
+    const errors = async (cls: new () => object, body: object) =>
+      (await validate(plainToInstance(cls, body), { whitelist: true })).map(
+        (e) => `${e.property}:${Object.keys(e.constraints ?? {}).join(',')}`,
+      );
+    expect(
+      await errors(CreateCancellationPolicyDTO, {
+        enabled: false,
+        tiers: [tier(24, 80)],
+      }),
+    ).toEqual([]);
+    expect(
+      await errors(CreateCancellationPolicyDTO, {
+        enabled: 'no',
+        tiers: [tier(24, 80)],
+      }),
+    ).toEqual(['enabled:isBoolean']);
+    expect(
+      await errors(UpdateCancellationPolicyStatusDto, { enabled: true }),
+    ).toEqual([]);
+    expect(
+      await errors(UpdateCancellationPolicyStatusDto, {
+        enabled: 'true',
+        note: '   ',
+      }),
+    ).toEqual(['enabled:isBoolean', 'note:isNotEmpty']);
+    expect(
+      await errors(CancellationPolicyListQueryDto, { status: 'inactive' }),
+    ).toEqual([]);
+    expect(
+      await errors(CancellationPolicyListQueryDto, { status: 'all' }),
+    ).toEqual(['status:isIn']);
+  });
+
+  it('a draft is saved inactive and leaves the active policy alone; only the active policy is edited', async () => {
+    const active = await s.policies.createCancellationPolicy({
+      companyId: company,
+      description: 'Standard schedule',
+      tiers: [tier(2, 0), tier(48, 95), tier(24, 80)],
+    });
+    policy.active = active.id;
+    const draft = await s.policies.createCancellationPolicy({
+      companyId: company,
+      description: 'Holiday draft',
+      enabled: false,
+      tiers: [tier(12, 50), tier(72, 100)],
+    });
+    policy.draft = draft.id;
+    expect(draft.enabled).toBe(false);
+    expect(draft.tiers.map((t) => t.hoursBeforeDeparture)).toEqual([
+      '72.00',
+      '12.00',
+    ]);
+    expect(await enabledIds(company)).toEqual([active.id]);
+    const audit = await prisma.auditLog.findFirstOrThrow({
+      where: { entityId: draft.id, action: 'cancellation_policy.created' },
+    });
+    expect(audit.details).toEqual({ tiers: 2, enabled: false });
+    expect(
+      await failure(() =>
+        s.policies.updateCancellationPolicy({
+          id: draft.id,
+          companyId: company,
+          tiers: [tier(24, 80)],
+        }),
+      ),
+    ).toEqual({
+      status: 409,
+      message:
+        "Only the company's current cancellation policy can be edited; this one has been replaced.",
+    });
+  });
+
+  it('activating a policy deactivates the current one; the same status is a 409; another company is a 404', async () => {
+    const activated = await s.policies.setPolicyStatus({
+      id: policy.draft,
+      enabled: true,
+      companyId: company,
+      note: '  Holiday season  '.trim(),
+    });
+    expect(activated.enabled).toBe(true);
+    expect(activated.tiers.map((t) => t.timeWindowLabel)).toEqual([
+      '72hrs',
+      '12hrs',
+    ]);
+    expect(await enabledIds(company)).toEqual([policy.draft]);
+    const entries = await prisma.auditLog.findMany({
+      where: {
+        action: 'cancellation_policy.status_changed',
+        entityId: { in: [policy.draft, policy.active] },
+      },
+      select: { entityId: true, companyId: true, details: true },
+    });
+    expect(entries).toEqual(
+      expect.arrayContaining([
+        {
+          entityId: policy.draft,
+          companyId: company,
+          details: { from: false, to: true, note: 'Holiday season' },
+        },
+        {
+          entityId: policy.active,
+          companyId: company,
+          details: { from: true, to: false, replacedBy: policy.draft },
+        },
+      ]),
+    );
+    expect(entries).toHaveLength(2);
+    expect(
+      await failure(() =>
+        s.policies.setPolicyStatus({
+          id: policy.draft,
+          enabled: true,
+          companyId: company,
+        }),
+      ),
+    ).toEqual({
+      status: 409,
+      message: 'The cancellation policy is already active.',
+    });
+    for (const id of [policy.draft, randomUUID()]) {
+      expect(
+        await failure(() =>
+          s.policies.setPolicyStatus({ id, enabled: false, companyId: other }),
+        ),
+      ).toEqual({ status: 404, message: 'Cancellation policy not found.' });
+    }
+    expect(await enabledIds(company)).toEqual([policy.draft]);
+  });
+
+  it('the list filters by status and searches the description, tier labels and the policy code', async () => {
+    const list = (q: Partial<CancellationPolicyListQueryDto>) =>
+      s.policies
+        .findAllCancellationPolicies(
+          { page: 1, limit: 20, ...q } as CancellationPolicyListQueryDto,
+          company,
+        )
+        .then((r) => r.data.map((p) => p.id).sort());
+    expect(await list({})).toEqual([policy.active, policy.draft].sort());
+    expect(await list({ status: 'active' })).toEqual([policy.draft]);
+    expect(await list({ status: 'inactive' })).toEqual([policy.active]);
+    expect(await list({ search: 'standard' })).toEqual([policy.active]);
+    expect(await list({ search: '72HRS' })).toEqual([policy.draft]);
+    expect(
+      await list({ search: `pol-${policy.active.slice(0, 4)}` }),
+    ).toContain(policy.active);
+    expect(await list({ search: '100%' })).toEqual([]);
+    expect(await list({ search: 'standard', status: 'active' })).toEqual([]);
+    const page = await s.policies.findAllCancellationPolicies(
+      { page: 1, limit: 20 } as CancellationPolicyListQueryDto,
+      company,
+    );
+    const standard = page.data.find((p) => p.id === policy.active);
+    expect(standard?.tiers.map((t) => t.hoursBeforeDeparture)).toEqual([
+      '48.00',
+      '24.00',
+      '2.00',
+    ]);
+    const detail = await s.policies.getCancellationPolicyById(
+      policy.active,
+      company,
+    );
+    expect(detail?.tiers.map((t) => t.refundPercentage)).toEqual([
+      '95.00',
+      '80.00',
+      '0.00',
+    ]);
+    expect(
+      await s.policies.getCancellationPolicyById(policy.active, other),
+    ).toBeNull();
+  });
+
+  it('the stats count the policies and read the active tiers; deactivating the only active one leaves none', async () => {
+    expect(await s.policies.policyStats(company)).toEqual({
+      total: 2,
+      active: 1,
+      inactive: 1,
+      highestRefund: { refundPercentage: '100.00', hoursBeforeDeparture: '72.00' },
+      minimumCutoff: { hoursBeforeDeparture: '12.00', refundPercentage: '50.00' },
+    });
+    await s.policies.setPolicyStatus({
+      id: policy.draft,
+      enabled: false,
+      companyId: company,
+    });
+    expect(await enabledIds(company)).toEqual([]);
+    expect(await s.policies.policyStats(company)).toEqual({
+      total: 2,
+      active: 0,
+      inactive: 2,
+      highestRefund: null,
+      minimumCutoff: null,
+    });
+    expect(await s.policies.policyStats(other)).toEqual({
+      total: 0,
+      active: 0,
+      inactive: 0,
+      highestRefund: null,
+      minimumCutoff: null,
+    });
+    const all = await s.policies.policyStats(null);
+    expect(all.total).toBeGreaterThanOrEqual(2);
+  });
+
+  it('sales staff read their company policies; the super admin only reads; company admins change them', () => {
+    expect(
+      Reflect.getMetadata(
+        GUARDS_METADATA,
+        CancellationPolicyController,
+      ) as unknown[],
+    ).toEqual([AccessTokenJWTGuard, AccessGuard]);
+    const reflector = new Reflector();
+    const proto = CancellationPolicyController.prototype as unknown as Record<
+      string,
+      unknown
+    >;
+    const rules = Object.fromEntries(
+      Object.getOwnPropertyNames(proto)
+        .filter((name) => name !== 'constructor')
+        .map((name) => {
+          const handler = Object.getOwnPropertyDescriptor(proto, name)
+            ?.value as (...args: never[]) => unknown;
+          const rule = reflector.get<{ realms: string[]; roles: string[] }>(
+            ACCESS_KEY,
+            handler,
+          );
+          return [name, { realms: rule.realms, roles: rule.roles }];
+        }),
+    );
+    const read = ['SUPER_ADMIN', 'COMPANY_ADMIN', 'SALES'];
+    // the super admin lists and views; only a company admin changes them
+    const write = ['COMPANY_ADMIN'];
+    const r = { realms: ['SYSTEM', 'TRANSPORT_COMPANY'], roles: read };
+    const w = { realms: ['TRANSPORT_COMPANY'], roles: write };
+    expect(rules).toEqual({
+      findAllCancellationPolicies: r,
+      policyStats: r,
+      getBusModelById: r,
+      createCancellationPolicy: w,
+      updateCancellationPolicy: w,
+      setPolicyStatus: w,
+    });
+  });
+});
+
 describe('F51: the cancellation policy changes in this file are in the audit log', () => {
   it('records each action under the changed row and its company', async () => {
     const rows = await prisma.$queryRaw<
@@ -1271,6 +1553,7 @@ describe('F51: the cancellation policy changes in this file are in the audit log
       expect.arrayContaining([
         'cancellation_policy.created',
         'cancellation_policy.updated',
+        'cancellation_policy.status_changed',
       ]),
     );
     for (const row of rows) {

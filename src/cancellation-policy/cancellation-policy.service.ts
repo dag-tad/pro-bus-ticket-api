@@ -10,7 +10,7 @@ import {
   MAX_POLICY_TIERS,
   MAX_TIER_HOURS,
 } from 'src/dto/cancellation-policy-tier.dto';
-import { PaginationDto } from 'src/dto/pagination.dto';
+import { CancellationPolicyListQueryDto } from 'src/dto/cancellation-policy-list-query.dto';
 import { PaginatedResponse } from 'src/interfaces/paginatedResponse.interface';
 import { Prisma } from 'src/generated/prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
@@ -22,6 +22,33 @@ import {
 import { buildPaginatedResponse, toSkipTake } from 'src/common/pagination';
 import { resolveSort } from 'src/common/sorting';
 import { auditActor, type ActorRef, recordAudit } from 'src/audit/audit-log';
+import { companyFilter } from 'src/common/company-scope';
+
+const likeEscaped = (text: string) => text.replace(/[\\%_]/g, (c) => `\\${c}`);
+
+/** Tiers furthest from departure first, as they are stored and applied. */
+const TIER_ORDER = { hoursBeforeDeparture: 'desc' } as const;
+const WITH_RELATIONS = {
+  company: true,
+  tiers: { orderBy: TIER_ORDER },
+} as const;
+
+/** The policies page's summary cards (user decisions 2026-12-27). */
+export type CancellationPolicyStats = {
+  total: number;
+  active: number;
+  inactive: number;
+  /** Over the active policies' tiers: the highest refund (closest to departure on a tie). */
+  highestRefund: {
+    refundPercentage: string;
+    hoursBeforeDeparture: string;
+  } | null;
+  /** Over the active policies' tiers: the tier closest to departure; inside it nothing is refunded. */
+  minimumCutoff: {
+    hoursBeforeDeparture: string;
+    refundPercentage: string;
+  } | null;
+};
 
 const POLICY_SORT_FIELDS = [
   'id',
@@ -145,19 +172,40 @@ export class CancellationPolicyService {
   constructor(private readonly prisma: PrismaService) {}
 
   async findAllCancellationPolicies(
-    options: PaginationDto,
-    companyId?: string,
+    options: CancellationPolicyListQueryDto,
+    companyId?: string | null,
   ): Promise<PaginatedResponse<CancellationPolicyResponse>> {
     const { page = 1, limit = 10, sortBy, sortOrder } = options;
+    const search = options.search?.trim();
 
-    const where: Prisma.CancellationPolicyWhereInput = companyId
-      ? { companyId }
-      : {};
+    const filters: Prisma.CancellationPolicyWhereInput[] = [
+      companyFilter(companyId ?? null),
+    ];
+    if (options.status) {
+      filters.push({ enabled: options.status === 'active' });
+    }
+    if (search) {
+      // the policy code the pages show: POL- and the first 4 characters of the id
+      const codeMatches = await this.prisma.$queryRaw<{ id: string }[]>`
+        SELECT id::text AS id FROM cancellation_policies
+        WHERE ('POL-' || left(id::text, 4)) ILIKE ${`%${likeEscaped(search)}%`}`;
+      const contains = { contains: search, mode: 'insensitive' as const };
+      filters.push({
+        OR: [
+          { description: contains },
+          { tiers: { some: { timeWindowLabel: contains } } },
+          ...(codeMatches.length
+            ? [{ id: { in: codeMatches.map((r) => r.id) } }]
+            : []),
+        ],
+      });
+    }
+    const where: Prisma.CancellationPolicyWhereInput = { AND: filters };
 
     const [rows, totalItems] = await this.prisma.$transaction([
       this.prisma.cancellationPolicy.findMany({
         where,
-        include: { company: true, tiers: true },
+        include: WITH_RELATIONS,
         orderBy: resolveSort(
           sortBy,
           sortOrder,
@@ -185,14 +233,131 @@ export class CancellationPolicyService {
     // Prisma would match `companyId IS NULL` for null, so both become undefined.
     const row = await this.prisma.cancellationPolicy.findFirst({
       where: { id, companyId: companyId ?? undefined },
-      include: { company: true, tiers: true },
+      include: WITH_RELATIONS,
     });
     return row ? toPolicyResponse(row) : null;
   }
 
+  /** The summary cards; `companyId` null is every company (the super admin). */
+  async policyStats(
+    companyId: string | null,
+  ): Promise<CancellationPolicyStats> {
+    const scope = companyFilter(companyId);
+    const activeTiers = { cancellationPolicy: { ...scope, enabled: true } };
+    const [total, active, highest, closest] = await this.prisma.$transaction([
+      this.prisma.cancellationPolicy.count({ where: scope }),
+      this.prisma.cancellationPolicy.count({
+        where: { ...scope, enabled: true },
+      }),
+      this.prisma.cancellationPolicyTier.findFirst({
+        where: activeTiers,
+        orderBy: [
+          { refundPercentage: 'desc' },
+          { hoursBeforeDeparture: 'asc' },
+        ],
+      }),
+      this.prisma.cancellationPolicyTier.findFirst({
+        where: activeTiers,
+        orderBy: [{ hoursBeforeDeparture: 'asc' }, { refundPercentage: 'asc' }],
+      }),
+    ]);
+    const tierFigures = (tier: TierRow | null) =>
+      tier
+        ? {
+            refundPercentage: formatDecimal(tier.refundPercentage),
+            hoursBeforeDeparture: formatDecimal(tier.hoursBeforeDeparture),
+          }
+        : null;
+    return {
+      total,
+      active,
+      inactive: total - active,
+      highestRefund: tierFigures(highest),
+      minimumCutoff: tierFigures(closest),
+    };
+  }
+
+  /**
+   * User decisions 2026-12-27: one active policy per company, so activating a
+   * policy deactivates the company's current one; deactivating the only active
+   * policy is allowed (new bookings then get none, and the BR02 bands apply).
+   * Bookings keep the policy they were made with. The same status is a 409.
+   */
+  async setPolicyStatus(data: {
+    id: string;
+    enabled: boolean;
+    companyId: string | null;
+    note?: string;
+    actor?: ActorRef;
+  }): Promise<CancellationPolicyResponse> {
+    return await this.prisma.$transaction(async (tx) => {
+      const found = await tx.cancellationPolicy.findFirst({
+        where: { id: data.id, ...companyFilter(data.companyId) },
+        select: { companyId: true },
+      });
+      if (!found) {
+        throw new NotFoundException('Cancellation policy not found.');
+      }
+      await this.lockCompany(tx, found.companyId);
+      // read again under the lock: a concurrent change may have switched it
+      const current = await tx.cancellationPolicy.findUniqueOrThrow({
+        where: { id: data.id },
+        select: { enabled: true },
+      });
+      if (current.enabled === data.enabled) {
+        throw new ConflictException(
+          `The cancellation policy is already ${data.enabled ? 'active' : 'inactive'}.`,
+        );
+      }
+      const actor = auditActor(data.actor);
+      if (data.enabled) {
+        const replaced = await tx.cancellationPolicy.findMany({
+          where: { companyId: found.companyId, enabled: true },
+          select: { id: true },
+        });
+        await tx.cancellationPolicy.updateMany({
+          where: { id: { in: replaced.map((p) => p.id) } },
+          data: { enabled: false },
+        });
+        for (const other of replaced) {
+          await recordAudit(tx, {
+            actor,
+            action: 'cancellation_policy.status_changed',
+            entityType: 'cancellation_policy',
+            entityId: other.id,
+            companyId: found.companyId,
+            details: { from: true, to: false, replacedBy: data.id },
+          });
+        }
+      }
+      await tx.cancellationPolicy.update({
+        where: { id: data.id },
+        data: { enabled: data.enabled },
+      });
+      await recordAudit(tx, {
+        actor,
+        action: 'cancellation_policy.status_changed',
+        entityType: 'cancellation_policy',
+        entityId: data.id,
+        companyId: found.companyId,
+        details: {
+          from: current.enabled,
+          to: data.enabled,
+          ...(data.note ? { note: data.note } : {}),
+        },
+      });
+      const row = await tx.cancellationPolicy.findUniqueOrThrow({
+        where: { id: data.id },
+        include: WITH_RELATIONS,
+      });
+      return toPolicyResponse(row);
+    });
+  }
+
   /**
    * F52: the company's new policy. It applies to bookings made from now on; the previous
-   * enabled policy is disabled (bookings already made keep theirs).
+   * enabled policy is disabled (bookings already made keep theirs). With `enabled: false`
+   * (user decision 2026-12-27) it is saved as an inactive draft and the active policy stays.
    */
   async createCancellationPolicy(
     data: CreateCancellationPolicyDTO & {
@@ -205,18 +370,22 @@ export class CancellationPolicyService {
       throw new BadRequestException('companyId is required.');
     }
     const sorted = checkTiers(tiers);
+    const enabled = data.enabled !== false;
 
     return await this.prisma.$transaction(async (tx) => {
       await this.lockCompany(tx, companyId);
-      await tx.cancellationPolicy.updateMany({
-        where: { companyId, enabled: true },
-        data: { enabled: false },
-      });
+      if (enabled) {
+        await tx.cancellationPolicy.updateMany({
+          where: { companyId, enabled: true },
+          data: { enabled: false },
+        });
+      }
       const policy = await this.createPolicy(
         tx,
         companyId,
         description || null,
         sorted,
+        enabled,
       );
       await recordAudit(tx, {
         actor: auditActor(data.actor),
@@ -224,7 +393,7 @@ export class CancellationPolicyService {
         entityType: 'cancellation_policy',
         entityId: policy.id,
         companyId,
-        details: { tiers: sorted.length },
+        details: { tiers: sorted.length, enabled },
       });
       return policy;
     });
@@ -303,16 +472,17 @@ export class CancellationPolicyService {
     companyId: string,
     description: string | null,
     tiers: CancellationPolicyTierDTO[],
+    enabled = true,
   ): Promise<CancellationPolicyResponse> {
     const policy = await tx.cancellationPolicy.create({
-      data: { companyId, description, enabled: true },
+      data: { companyId, description, enabled },
     });
     await tx.cancellationPolicyTier.createMany({
       data: tiers.map((tier) => tierData(tier, policy.id)),
     });
     const allTiers = await tx.cancellationPolicyTier.findMany({
       where: { policy_tier_id: policy.id },
-      orderBy: { hoursBeforeDeparture: 'desc' },
+      orderBy: TIER_ORDER,
     });
     return { ...policy, tiers: allTiers.map(toTierResponse) };
   }
