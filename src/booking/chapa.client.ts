@@ -55,8 +55,13 @@ export type ChapaPaymentStatus =
 /** Chapa's verify answer, as this app reads it. */
 export interface ChapaVerification {
   status: string;
-  /** In cents. */
+  /**
+   * In cents. Includes Chapa's service fee when the customer pays it
+   * (test mode, 2026-12-28: 251125 for a 245000 order with a 6125 fee).
+   */
   amount: number | null;
+  /** Chapa's fee in cents (service_fee). */
+  serviceFee: number | null;
   currency: string | null;
   merchantReference: string | null;
   chapaReference: string | null;
@@ -181,6 +186,7 @@ export class ChapaClient {
     return {
       status: (text(data.status) ?? '').toUpperCase(),
       amount: number(data.amount),
+      serviceFee: number(data.service_fee),
       currency: text(data.currency),
       merchantReference: text(data.merchant_reference),
       chapaReference: text(data.chapa_reference),

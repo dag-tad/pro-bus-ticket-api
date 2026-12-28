@@ -8421,6 +8421,7 @@ describe('Chapa (user decision 2026-12-28): hosted payment, confirmed only by it
   ): ChapaVerification => ({
     status: 'SUCCESS',
     amount: null,
+    serviceFee: null,
     currency: 'ETB',
     merchantReference: null,
     chapaReference: 'CHref',

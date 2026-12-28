@@ -144,10 +144,17 @@ export function chapaResult(
         reason: `Chapa payment in ${verification.currency ?? 'an unknown currency'}`,
       };
     }
-    if (verification.amount !== expected.amountCents) {
+    // Chapa's amount includes its service fee when the customer pays it, so
+    // our total is the amount with or without that fee.
+    const fee = verification.serviceFee ?? 0;
+    if (
+      verification.amount === null ||
+      (verification.amount !== expected.amountCents &&
+        verification.amount - fee !== expected.amountCents)
+    ) {
       return {
         kind: 'review',
-        reason: `Chapa payment of ${verification.amount ?? '?'} cents; ${expected.amountCents} expected`,
+        reason: `Chapa payment of ${verification.amount ?? '?'} cents (fee ${fee}); ${expected.amountCents} expected`,
       };
     }
     return { kind: 'paid' };
@@ -1634,7 +1641,7 @@ export class BookingService {
 
     if (outcome === 'review_required') {
       this.logger.warn(
-        `Chapa payment for booking ${bookingId} flagged for manual review`,
+        `Chapa payment for booking ${bookingId} flagged for manual review${result.kind === 'review' ? `: ${result.reason}` : ''}`,
       );
     }
     this.sendNotifications(outbox, `Chapa booking ${bookingId}`);

@@ -57,6 +57,7 @@ describe('Chapa verify answers', () => {
   const answer = (over: Partial<ChapaVerification>): ChapaVerification => ({
     status: 'SUCCESS',
     amount: 245050,
+    serviceFee: null,
     currency: 'ETB',
     merchantReference: 'BT-AAAA1111',
     chapaReference: 'CH1',
@@ -78,6 +79,23 @@ describe('Chapa verify answers', () => {
     );
     expect(
       chapaResult(answer({ merchantReference: 'BT-OTHER000' }), expected).kind,
+    ).toBe('review');
+  });
+
+  it("paid when the amount includes Chapa's fee (test mode 2026-12-28)", () => {
+    // 2450 ETB booked; Chapa answered amount 251125 with service_fee 6125.
+    const booked = { bookingReference: 'BT-AAAA1111', amountCents: 245000 };
+    expect(
+      chapaResult(answer({ amount: 251125, serviceFee: 6125 }), booked),
+    ).toEqual({ kind: 'paid' });
+    expect(
+      chapaResult(answer({ amount: 245000, serviceFee: 6125 }), booked),
+    ).toEqual({ kind: 'paid' });
+    expect(
+      chapaResult(answer({ amount: 251125, serviceFee: 6000 }), booked).kind,
+    ).toBe('review');
+    expect(
+      chapaResult(answer({ amount: 251125, serviceFee: null }), booked).kind,
     ).toBe('review');
   });
 
