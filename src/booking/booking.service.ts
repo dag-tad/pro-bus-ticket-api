@@ -943,6 +943,7 @@ export class BookingService {
     // sales included, goes through the configured gateway (user decision
     // 2026-12-28).
     const gateway = paymentGateway();
+    
     const redirectUrl = cash ? null : paymentReturnUrl(gateway);
     if (!cash && !redirectUrl) {
       this.logger.error(
@@ -953,7 +954,7 @@ export class BookingService {
       );
     }
     if (!cash && gateway === 'chapa' && !chapaSecretKey()) {
-      this.logger.error('CHAPA-API-KEY is missing; bookings are refused');
+      this.logger.error('CHAPA_API_KEY is missing; bookings are refused');
       throw new ServiceUnavailableException(
         'Online payment is not available right now. Please try again later.',
       );

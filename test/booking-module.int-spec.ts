@@ -8440,13 +8440,13 @@ describe('Chapa (user decision 2026-12-28): hosted payment, confirmed only by it
     for (const key of [
       'PAYMENT_GATEWAY',
       'CHAPA_RETURN_URL',
-      'CHAPA-API-KEY',
+      'CHAPA_API_KEY',
     ]) {
       saved[key] = process.env[key];
     }
     process.env.PAYMENT_GATEWAY = 'chapa';
     process.env.CHAPA_RETURN_URL = 'https://web.test/booking/return';
-    process.env['CHAPA-API-KEY'] = 'CHAPA_TEST_PRIV_test';
+    process.env['CHAPA_API_KEY'] = 'CHAPA_TEST_PRIV_test';
     service = new BookingService(
       prisma,
       new SeatInventoryService(),
@@ -8689,7 +8689,7 @@ describe('Chapa (user decision 2026-12-28): hosted payment, confirmed only by it
       }),
     ).toEqual({ status: 'AVAILABLE' });
 
-    for (const key of ['CHAPA-API-KEY', 'CHAPA_RETURN_URL']) {
+    for (const key of ['CHAPA_API_KEY', 'CHAPA_RETURN_URL']) {
       const value = process.env[key];
       delete process.env[key];
       const refused = (await errorOf(() => book('4'))) as { status?: number };

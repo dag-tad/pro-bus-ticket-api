@@ -11,11 +11,11 @@ export const CHAPA_API_URL = 'https://api.chapa.global/v2/payments';
 export const CHAPA_TIMEOUT_MS = 15_000;
 
 /**
- * The Chapa private key (CHAPA_TEST_… or CHAPA_LIVE_…), from the
- * CHAPA-API-KEY setting. Empty when not set.
+ * The Chapa private key (CHAPA_TEST_PRIV_… or CHAPA_LIVE_PRIV_…, never the
+ * public key), from the CHAPA_API_KEY setting. Empty when not set.
  */
 export function chapaSecretKey(): string {
-  return (process.env['CHAPA-API-KEY'] ?? '').trim();
+  return (process.env.CHAPA_API_KEY ?? '').trim();
 }
 
 /** One booking's hosted payment, in our terms. */
