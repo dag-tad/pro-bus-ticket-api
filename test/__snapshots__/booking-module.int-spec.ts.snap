@@ -149,6 +149,7 @@ exports[`Booking flow createBooking: stored amounts, passengers, seats and the S
   "data": {
     "order_id": "ORD-1",
   },
+  "gateway": "starpay",
 }
 `;
 

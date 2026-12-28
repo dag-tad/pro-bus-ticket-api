@@ -72,6 +72,13 @@ import { OutboxItem, deliverQueued, queueSms } from 'src/notification/outbox';
 import { MyBookingsQueryDto } from 'src/dto/saved-passenger.dto';
 import { StarPayClient, StarPayCreateOrderResponse } from './starpay.client';
 import {
+  ChapaClient,
+  ChapaHostedPayment,
+  ChapaVerification,
+  chapaErrorDetail,
+  chapaSecretKey,
+} from './chapa.client';
+import {
   assertNoPassengerOverlap,
   passengerIdentities,
 } from './passenger-overlap';
@@ -79,11 +86,89 @@ import { recordAudit } from 'src/audit/audit-log';
 import { ROLE } from 'src/enums/role.enum';
 
 /**
- * Where StarPay sends the passenger after payment (F08): STARPAY_REDIRECT_URL,
- * set per environment. Null when missing or not an http(s) URL.
+ * The gateway online payments go through (user decision 2026-12-28): Chapa
+ * while StarPay has the server blocked. PAYMENT_GATEWAY=chapa selects it;
+ * anything else, or unset, keeps StarPay.
  */
-function starPayRedirectUrl(): string | null {
-  const value = process.env.STARPAY_REDIRECT_URL?.trim();
+export type PaymentGateway = 'starpay' | 'chapa';
+
+export function paymentGateway(): PaymentGateway {
+  return process.env.PAYMENT_GATEWAY?.trim().toLowerCase() === 'chapa'
+    ? 'chapa'
+    : 'starpay';
+}
+
+/** The gateway a payment row was made through (paymentMetadata.gateway). */
+export function gatewayOf(metadata: unknown): PaymentGateway | 'cash' | null {
+  const value = (metadata as { gateway?: unknown } | null)?.gateway;
+  return value === 'starpay' || value === 'chapa' || value === 'cash'
+    ? value
+    : null;
+}
+
+/** At most one Chapa verification per booking this often, for polls. */
+export const CHAPA_POLL_INTERVAL_MS = 5_000;
+
+/** What asking Chapa about a booking did. */
+export type ChapaOutcome = PaymentCallbackOutcome | 'pending';
+
+/** Chapa statuses that end a payment without money taken. */
+const CHAPA_FAILED = new Set(['FAILED', 'CANCELLED', 'BLOCKED']);
+
+/**
+ * What Chapa's verify answer means for a booking: paid only when Chapa says
+ * SUCCESS for this booking's reference, in ETB, for exactly its amount;
+ * a SUCCESS that does not match goes to manual review.
+ */
+export function chapaResult(
+  verification: ChapaVerification,
+  expected: { bookingReference: string; amountCents: number },
+):
+  | { kind: 'paid' }
+  | { kind: 'failed' }
+  | { kind: 'pending' }
+  | { kind: 'review'; reason: string } {
+  if (verification.status === 'SUCCESS') {
+    if (
+      verification.merchantReference &&
+      verification.merchantReference !== expected.bookingReference
+    ) {
+      return {
+        kind: 'review',
+        reason: `Chapa reported a payment for ${verification.merchantReference}`,
+      };
+    }
+    if (verification.currency !== 'ETB') {
+      return {
+        kind: 'review',
+        reason: `Chapa payment in ${verification.currency ?? 'an unknown currency'}`,
+      };
+    }
+    if (verification.amount !== expected.amountCents) {
+      return {
+        kind: 'review',
+        reason: `Chapa payment of ${verification.amount ?? '?'} cents; ${expected.amountCents} expected`,
+      };
+    }
+    return { kind: 'paid' };
+  }
+  if (CHAPA_FAILED.has(verification.status)) return { kind: 'failed' };
+  return { kind: 'pending' };
+}
+
+/** The setting that holds each gateway's return address. */
+const RETURN_URL_SETTING: Record<PaymentGateway, string> = {
+  starpay: 'STARPAY_REDIRECT_URL',
+  chapa: 'CHAPA_RETURN_URL',
+};
+
+/**
+ * Where the gateway sends the passenger after payment (F08): the gateway's
+ * return-address setting, set per environment. Null when missing or not an
+ * http(s) URL.
+ */
+function paymentReturnUrl(gateway: PaymentGateway): string | null {
+  const value = process.env[RETURN_URL_SETTING[gateway]]?.trim();
   if (!value) return null;
   try {
     const url = new URL(value);
@@ -139,8 +224,13 @@ export type SalesContext = {
   payment: 'starpay' | 'cash';
 };
 
-/** A booking paid online: StarPay's order reply plus our booking (F25). */
+/**
+ * A booking paid online: the gateway's order reply plus our booking (F25).
+ * For Chapa the reply takes StarPay's shape (`data.payment_url`,
+ * `data.order_id`), so the apps read both the same way.
+ */
 export type OnlineBookingResult = StarPayCreateOrderResponse & {
+  gateway: PaymentGateway;
   booking: {
     id: string;
     bookingReference: string;
@@ -344,6 +434,7 @@ export class BookingService {
     private readonly lookupLimiter: BookingLookupLimiter,
     private readonly savedPassengers: SavedPassengersService,
     private readonly starPay: StarPayClient,
+    private readonly chapa: ChapaClient,
   ) {}
 
   /**
@@ -846,14 +937,23 @@ export class BookingService {
       );
     }
 
-    // Checked before anything is held: without it StarPay has nowhere to send
-    // the passenger back to.
-    // A cash sale (F31) has no online payment.
-    const redirectUrl = cash ? null : starPayRedirectUrl();
+    // Checked before anything is held: without it the gateway has nowhere to
+    // send the passenger back to (and Chapa cannot be called without its key).
+    // A cash sale (F31) has no online payment. Every online payment, counter
+    // sales included, goes through the configured gateway (user decision
+    // 2026-12-28).
+    const gateway = paymentGateway();
+    const redirectUrl = cash ? null : paymentReturnUrl(gateway);
     if (!cash && !redirectUrl) {
       this.logger.error(
-        'STARPAY_REDIRECT_URL is missing or not an http(s) URL; bookings are refused',
+        `${RETURN_URL_SETTING[gateway]} is missing or not an http(s) URL; bookings are refused`,
       );
+      throw new ServiceUnavailableException(
+        'Online payment is not available right now. Please try again later.',
+      );
+    }
+    if (!cash && gateway === 'chapa' && !chapaSecretKey()) {
+      this.logger.error('CHAPA-API-KEY is missing; bookings are refused');
       throw new ServiceUnavailableException(
         'Online payment is not available right now. Please try again later.',
       );
@@ -1064,7 +1164,7 @@ export class BookingService {
             platformFee: amounts.platformFee,
             netAmount: amounts.total.minus(amounts.platformFee),
             paymentInitiatedAt: now,
-            paymentMetadata: { gateway: cash ? 'cash' : 'starpay' },
+            paymentMetadata: { gateway: cash ? 'cash' : gateway },
             // F31: a counter sale
             ...(sale ? { paymentChannel: DbPaymentChannel.agent } : {}),
             ...(cash ? { paymentMethod: DbPaymentMethod.cash } : {}),
@@ -1106,6 +1206,55 @@ export class BookingService {
           totalAmount: formatDecimal(amounts.total),
           payment: 'cash' as const,
         },
+      };
+    }
+
+    const heldBooking = {
+      id: bookingId,
+      bookingReference,
+      status: BookingStatus.PENDING,
+      expiresAt,
+      totalAmount: formatDecimal(amounts.total),
+    };
+
+    // ---------------------------------------------------
+    // Chapa (user decision 2026-12-28): its hosted payment page, after the
+    // seats are committed as held. Its reply is answered in StarPay's shape.
+    // ---------------------------------------------------
+    if (gateway === 'chapa') {
+      let payment: ChapaHostedPayment;
+      try {
+        payment = await this.chapa.createHostedPayment({
+          amountCents: amounts.total.mul(100).toDecimalPlaces(0).toNumber(),
+          merchantReference: bookingReference,
+          customerName: contactName,
+          customerPhoneNumber: contactPhone,
+          title: `Pro-Bus booking ${bookingReference}`,
+          description: `${trip.originCity.cityName} to ${trip.destinationCity.cityName}, ${data.passengers.length} seat(s)`,
+          returnUrl: returnUrlFor(redirectUrl!, bookingId),
+          bookingId,
+        });
+      } catch (error) {
+        this.logger.error(
+          `Chapa payment creation failed for booking ${bookingId}: ${(error as Error)?.message}${chapaErrorDetail(error)}`,
+        );
+        await this.cancelPendingBooking(bookingId, 'Payment initiation failed');
+        throw new BadGatewayException(
+          'Unable to initiate payment. Please try again.',
+        );
+      }
+
+      await this.saveGatewayOrder(bookingId, payment.reference, 'Chapa');
+
+      return {
+        status: 'success',
+        data: {
+          order_id: payment.reference,
+          payment_url: payment.checkoutUrl,
+          expires_at: payment.expiresAt,
+        },
+        gateway,
+        booking: heldBooking,
       };
     }
 
@@ -1162,13 +1311,34 @@ export class BookingService {
       );
     }
 
+    await this.saveGatewayOrder(bookingId, String(orderId), 'StarPay');
+
+    // StarPay's reply as before (the app reads data.payment_url), plus our
+    // booking so the app can follow it after the payment (F25).
+    return {
+      ...order,
+      gateway,
+      booking: heldBooking,
+    };
+  }
+
+  /**
+   * Records the gateway's order id on the held booking and its payment row.
+   * If the booking left PENDING in the moments since the hold committed, the
+   * order exists, so a payment may still arrive: the booking is flagged.
+   */
+  private async saveGatewayOrder(
+    bookingId: string,
+    orderId: string,
+    gatewayName: string,
+  ): Promise<void> {
     const saved = await this.prisma.booking.updateMany({
       where: {
         id: bookingId,
         status: dbBookingStatus(BookingStatus.PENDING),
         orderNumber: null,
       },
-      data: { orderNumber: String(orderId) },
+      data: { orderNumber: orderId },
     });
 
     if (saved.count === 1) {
@@ -1178,35 +1348,21 @@ export class BookingService {
           status: DbPaymentStatus.pending,
           gatewayTransactionId: null,
         },
-        data: { gatewayTransactionId: String(orderId) },
+        data: { gatewayTransactionId: orderId },
       });
-    } else {
-      // The booking left PENDING in the moments since the hold committed. The
-      // StarPay order exists, so a payment may still arrive: flag it.
-      this.logger.error(
-        `StarPay order ${String(orderId)} created but booking ${bookingId} is no longer pending`,
-      );
-      await this.prisma.booking.updateMany({
-        where: { id: bookingId },
-        data: {
-          reviewRequired: true,
-          reviewReason: `StarPay order ${String(orderId)} created after the booking left pending`,
-        },
-      });
+      return;
     }
 
-    // StarPay's reply as before (the app reads data.payment_url), plus our
-    // booking so the app can follow it after the payment (F25).
-    return {
-      ...order,
-      booking: {
-        id: bookingId,
-        bookingReference,
-        status: BookingStatus.PENDING,
-        expiresAt,
-        totalAmount: formatDecimal(amounts.total),
+    this.logger.error(
+      `${gatewayName} order ${orderId} created but booking ${bookingId} is no longer pending`,
+    );
+    await this.prisma.booking.updateMany({
+      where: { id: bookingId },
+      data: {
+        reviewRequired: true,
+        reviewReason: `${gatewayName} order ${orderId} created after the booking left pending`,
       },
-    };
+    });
   }
 
   /**
@@ -1267,7 +1423,47 @@ export class BookingService {
    * numbers or ticket numbers (user decision).
    */
   async getBookingStatus(id: string) {
-    const booking = await this.prisma.booking.findUnique({
+    let booking = await this.readBookingStatus(id);
+
+    if (!booking) {
+      throw new NotFoundException('Booking not found.');
+    }
+
+    // Chapa: while the return page polls a pending booking, ask Chapa (not
+    // its webhook, which may not be set up) whether it was paid.
+    if (
+      booking.status === dbBookingStatus(BookingStatus.PENDING) &&
+      gatewayOf(booking.payments[0]?.paymentMetadata) === 'chapa' &&
+      (await this.refreshChapaPayment(id))
+    ) {
+      booking = (await this.readBookingStatus(id)) ?? booking;
+    }
+
+    return {
+      id: booking.id,
+      bookingReference: booking.bookingReference,
+      status: booking.status,
+      expiresAt: booking.expiresAt,
+      fare: formatDecimal(booking.fare),
+      platformFee: formatDecimal(booking.platformFee),
+      totalAmount: formatDecimal(booking.totalAmount),
+      tripId: booking.tripId,
+      paymentGateway: gatewayOf(booking.payments[0]?.paymentMetadata),
+      trip: {
+        company: booking.trip.company.name,
+        origin: booking.trip.originCity.cityName,
+        destination: booking.trip.destinationCity.cityName,
+        departureTime: booking.trip.departureTime,
+        arrivalTime: booking.trip.arrivalTime,
+      },
+      seats: booking.passengers
+        .map((p) => p.seatNumber)
+        .sort((a, b) => a.localeCompare(b, undefined, { numeric: true })),
+    };
+  }
+
+  private readBookingStatus(id: string) {
+    return this.prisma.booking.findUnique({
       where: { id },
       select: {
         id: true,
@@ -1288,33 +1484,160 @@ export class BookingService {
           },
         },
         passengers: { select: { seatNumber: true } },
+        payments: {
+          select: { paymentMetadata: true },
+          orderBy: { paymentInitiatedAt: 'desc' },
+          take: 1,
+        },
       },
     });
+  }
 
-    if (!booking) {
-      throw new NotFoundException('Booking not found.');
+  /**
+   * Polls only: when Chapa was last asked about each booking, so a page that
+   * polls every few seconds asks Chapa at most once per CHAPA_POLL_INTERVAL_MS.
+   */
+  private readonly chapaCheckedAt = new Map<string, number>();
+
+  /**
+   * Asks Chapa about a pending booking for the polling return page. True if
+   * the booking changed. Never throws: a Chapa outage leaves it pending, and
+   * the hold expires as usual.
+   */
+  private async refreshChapaPayment(bookingId: string): Promise<boolean> {
+    const now = Date.now();
+    const last = this.chapaCheckedAt.get(bookingId);
+    if (last !== undefined && now - last < CHAPA_POLL_INTERVAL_MS) {
+      return false;
+    }
+    if (this.chapaCheckedAt.size > 1000) {
+      for (const [id, at] of this.chapaCheckedAt) {
+        if (now - at >= CHAPA_POLL_INTERVAL_MS) this.chapaCheckedAt.delete(id);
+      }
+    }
+    this.chapaCheckedAt.set(bookingId, now);
+
+    try {
+      const outcome = await this.settleChapaPayment(bookingId);
+      return outcome !== 'pending' && outcome !== 'ignored';
+    } catch (error) {
+      this.logger.warn(
+        `Chapa verification failed for booking ${bookingId}: ${(error as Error)?.message}${chapaErrorDetail(error)}`,
+      );
+      return false;
+    }
+  }
+
+  /**
+   * Chapa's webhook (POST /booking/chapa-webhook, user decision 2026-12-28).
+   * Its body is not trusted: only merchant_reference (our booking reference)
+   * is read, and Chapa's verify API decides what happened. A failed
+   * verification is a 5xx, so Chapa sends the webhook again.
+   */
+  async chapaWebhook(
+    body: unknown,
+  ): Promise<{ received: true; outcome: ChapaOutcome }> {
+    const raw = (body as { merchant_reference?: unknown } | null)
+      ?.merchant_reference;
+    const reference = typeof raw === 'string' ? raw.trim() : '';
+
+    if (!reference || reference.length > 20) {
+      this.logger.warn(
+        'Chapa webhook without a usable merchant_reference; ignored',
+      );
+      return { received: true, outcome: 'unmatched' };
     }
 
-    return {
-      id: booking.id,
-      bookingReference: booking.bookingReference,
-      status: booking.status,
-      expiresAt: booking.expiresAt,
-      fare: formatDecimal(booking.fare),
-      platformFee: formatDecimal(booking.platformFee),
-      totalAmount: formatDecimal(booking.totalAmount),
-      tripId: booking.tripId,
-      trip: {
-        company: booking.trip.company.name,
-        origin: booking.trip.originCity.cityName,
-        destination: booking.trip.destinationCity.cityName,
-        departureTime: booking.trip.departureTime,
-        arrivalTime: booking.trip.arrivalTime,
+    const booking = await this.prisma.booking.findUnique({
+      where: { bookingReference: reference },
+      select: { id: true },
+    });
+    if (!booking) {
+      this.logger.warn(`Chapa webhook for unknown booking ${reference}`);
+      return { received: true, outcome: 'unmatched' };
+    }
+
+    try {
+      return {
+        received: true,
+        outcome: await this.settleChapaPayment(booking.id),
+      };
+    } catch (error) {
+      this.logger.error(
+        `Chapa webhook for booking ${booking.id} could not be verified: ${(error as Error)?.message}${chapaErrorDetail(error)}`,
+      );
+      throw new BadGatewayException('Payment could not be verified.');
+    }
+  }
+
+  /**
+   * Asks Chapa's verify API about a booking paid through Chapa and applies
+   * the answer, as a StarPay callback would: paid (amount, currency and
+   * reference must match the booking, else manual review), failed (seats
+   * released, decision Q2) or still pending (nothing changes). Idempotent.
+   * Throws when Chapa cannot be asked.
+   */
+  async settleChapaPayment(bookingId: string): Promise<ChapaOutcome> {
+    const booking = await this.prisma.booking.findUnique({
+      where: { id: bookingId },
+      select: {
+        bookingReference: true,
+        status: true,
+        totalAmount: true,
+        payments: {
+          select: { paymentMetadata: true },
+          orderBy: { paymentInitiatedAt: 'desc' },
+          take: 1,
+        },
       },
-      seats: booking.passengers
-        .map((p) => p.seatNumber)
-        .sort((a, b) => a.localeCompare(b, undefined, { numeric: true })),
-    };
+    });
+    if (!booking) return 'unmatched';
+    if (gatewayOf(booking.payments[0]?.paymentMetadata) !== 'chapa') {
+      return 'ignored';
+    }
+    if (
+      booking.status === dbBookingStatus(BookingStatus.CONFIRMED) ||
+      booking.status === dbBookingStatus(BookingStatus.COMPLETED)
+    ) {
+      return 'already_confirmed';
+    }
+
+    // Outside any transaction: never hold a row lock across a gateway call.
+    const verification = await this.chapa.verifyPayment(
+      booking.bookingReference,
+    );
+    const result = chapaResult(verification, {
+      bookingReference: booking.bookingReference,
+      amountCents: booking.totalAmount.mul(100).toDecimalPlaces(0).toNumber(),
+    });
+    if (result.kind === 'pending') return 'pending';
+
+    const outbox: OutboxItem[] = [];
+    const outcome = await this.prisma.$transaction(async (tx) => {
+      const [locked] = await tx.$queryRaw<LockedBooking[]>`
+        SELECT id, status::text AS status, "tripId"
+        FROM bookings
+        WHERE id = ${bookingId}::uuid
+        FOR UPDATE`;
+      if (!locked) return 'unmatched' as const;
+
+      if (result.kind === 'paid') {
+        return this.applyPaidCallback(tx, locked, outbox, undefined, 'chapa');
+      }
+      if (result.kind === 'failed') {
+        return this.applyFailedCallback(tx, locked, 'chapa');
+      }
+      await this.flagForReview(tx, locked.id, result.reason);
+      return 'review_required' as const;
+    }, TX_OPTIONS);
+
+    if (outcome === 'review_required') {
+      this.logger.warn(
+        `Chapa payment for booking ${bookingId} flagged for manual review`,
+      );
+    }
+    this.sendNotifications(outbox, `Chapa booking ${bookingId}`);
+    return outcome;
   }
 
   /**
@@ -1433,6 +1756,7 @@ export class BookingService {
     outbox: OutboxItem[],
     // F51: a cash sale is confirmed by the sales person, not the gateway
     cashSale?: SalesContext,
+    gateway: PaymentGateway = 'starpay',
   ): Promise<PaymentCallbackOutcome> {
     const notifications: PendingNotification[] = [];
     // Idempotent: a repeated PAID callback changes nothing and sends nothing.
@@ -1553,7 +1877,7 @@ export class BookingService {
             entityType: 'booking',
             entityId: booking.id,
             companyId: trip.companyId,
-            details: { gateway: 'starpay', seats: bookingPassengers.length },
+            details: { gateway, seats: bookingPassengers.length },
           },
     );
 
@@ -1659,6 +1983,7 @@ export class BookingService {
   private async applyFailedCallback(
     tx: Tx,
     booking: LockedBooking,
+    gateway: PaymentGateway = 'starpay',
   ): Promise<PaymentCallbackOutcome> {
     if (booking.status !== BookingStatus.PENDING) {
       return 'ignored';
@@ -1682,7 +2007,7 @@ export class BookingService {
       entityType: 'booking',
       entityId: booking.id,
       companyId: trip?.companyId,
-      details: { gateway: 'starpay' },
+      details: { gateway },
     });
 
     return 'payment_failed';

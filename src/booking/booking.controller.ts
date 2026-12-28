@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  HttpCode,
   NotFoundException,
   Param,
   ParseUUIDPipe,
@@ -236,5 +237,15 @@ export class BookingController {
   @Post('payment-callback')
   async paymentCallback(@Body() data: PaymentCallbackDTO) {
     return await this.service.starpayCallback(data);
+  }
+
+  @Post('chapa-webhook')
+  @HttpCode(200)
+  @ApiOperation({
+    summary:
+      "Chapa's payment webhook: only merchant_reference is read; Chapa's verify API decides the outcome",
+  })
+  async chapaWebhook(@Body() body: unknown) {
+    return await this.service.chapaWebhook(body);
   }
 }

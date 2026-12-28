@@ -10,7 +10,7 @@ export const STARPAY_TIMEOUT_MS = 15_000;
 
 /** StarPay's reply to an order; the app reads `data.payment_url` from it. */
 export type StarPayCreateOrderResponse = {
-  data?: { order_id?: unknown };
+  data?: { order_id?: unknown; [key: string]: unknown };
   [key: string]: unknown;
 };
 

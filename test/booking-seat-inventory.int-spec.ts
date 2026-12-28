@@ -18,6 +18,7 @@ import { BookingService } from 'src/booking/booking.service';
 import { HoldExpiryScheduler } from 'src/booking/hold-expiry.scheduler';
 import { SavedPassengersService } from 'src/booking/saved-passengers.service';
 import { StarPayClient } from 'src/booking/starpay.client';
+import { ChapaClient } from 'src/booking/chapa.client';
 import { SeatInventoryService, Tx } from 'src/booking/seat-inventory.service';
 import { BookingLookupLimiter } from 'src/booking/lookup-limiter';
 import Redis from 'ioredis';
@@ -79,6 +80,7 @@ function buildService(inventory: SeatInventoryService): BookingService {
     new BookingLookupLimiter(new FakeRedis() as unknown as Redis),
     new SavedPassengersService(prisma),
     new StarPayClient(),
+    new ChapaClient(),
   );
 }
 

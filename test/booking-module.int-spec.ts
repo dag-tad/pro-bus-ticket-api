@@ -56,6 +56,8 @@ import {
   StarPayClient,
   type StarPayCreateOrderResponse,
 } from 'src/booking/starpay.client';
+import { ChapaClient, type ChapaVerification } from 'src/booking/chapa.client';
+import { BookingStatus as AppBookingStatus } from 'src/enums/booking-status.enum';
 import { Reflector } from '@nestjs/core';
 import { ACCESS_KEY } from 'src/decorators/access.decorator';
 import { NotificationController } from 'src/notification/notification.controller';
@@ -127,6 +129,7 @@ function buildService(client: PrismaService): BookingService {
     new BookingLookupLimiter(redis as unknown as Redis),
     new SavedPassengersService(client),
     new StarPayClient(),
+    new ChapaClient(),
   );
 }
 
@@ -8280,6 +8283,7 @@ describe('F58: StarPay is called through a client that tests can replace', () =>
       new BookingLookupLimiter(redis as unknown as Redis),
       new SavedPassengersService(prisma),
       fake,
+      new ChapaClient(),
     );
   const book = (seatNumber: string, phone = '0978005801') =>
     service().createBooking(
@@ -8357,6 +8361,341 @@ describe('F58: StarPay is called through a client that tests can replace', () =>
         select: { status: true, bookingId: true },
       }),
     ).toEqual({ status: 'AVAILABLE', bookingId: null });
+  });
+});
+
+describe('Chapa (user decision 2026-12-28): hosted payment, confirmed only by its verify API', () => {
+  const hour = 3_600_000;
+  const trip = randomUUID();
+  const rider = randomUUID();
+  const created: Record<string, unknown>[] = [];
+  const verified: string[] = [];
+  let verifyNext: (reference: string) => Promise<ChapaVerification>;
+  let createNext: () => Promise<{
+    checkoutUrl: string;
+    reference: string;
+    expiresAt: string | null;
+  }>;
+  const starPayCalls: unknown[] = [];
+  const fakeStarPay = {
+    createOrder: (order: unknown) => {
+      starPayCalls.push(order);
+      return Promise.reject(new Error('StarPay must not be called'));
+    },
+  } as unknown as StarPayClient;
+  const fakeChapa = {
+    createHostedPayment: (payment: Record<string, unknown>) => {
+      created.push(payment);
+      return createNext();
+    },
+    verifyPayment: (reference: string) => {
+      verified.push(reference);
+      return verifyNext(reference);
+    },
+  } as unknown as ChapaClient;
+  // Built in beforeAll: `prisma` is set in the file's own beforeAll.
+  let service: BookingService;
+  const book = async (seatNumber: string) =>
+    (await service.createBooking(
+      {
+        tripId: trip,
+        // A guest per seat: one passenger may not hold overlapping bookings.
+        contactPersonName: `Hana Chapa${seatNumber}`,
+        contactPersonPhone: `097800590${seatNumber}`,
+        passengers: [
+          {
+            fullName: `Hana Chapa${seatNumber}`,
+            phone: `097800590${seatNumber}`,
+            seatNumber,
+          },
+        ],
+      } as CreateBookingDTO,
+      null,
+    )) as unknown as {
+      gateway: string;
+      data: { payment_url: string; order_id: string };
+      booking: { id: string; bookingReference: string; totalAmount: string };
+    };
+  const verification = (
+    over: Partial<ChapaVerification> = {},
+  ): ChapaVerification => ({
+    status: 'SUCCESS',
+    amount: null,
+    currency: 'ETB',
+    merchantReference: null,
+    chapaReference: 'CHref',
+    paymentMethod: 'telebirr',
+    ...over,
+  });
+  const cents = (total: string) => Math.round(Number(total) * 100);
+  const state = (bookingId: string) =>
+    prisma.booking.findUniqueOrThrow({
+      where: { id: bookingId },
+      select: { status: true, reviewRequired: true, orderNumber: true },
+    });
+  const saved: Record<string, string | undefined> = {};
+  let chapaOrders = 0;
+
+  beforeAll(async () => {
+    for (const key of [
+      'PAYMENT_GATEWAY',
+      'CHAPA_RETURN_URL',
+      'CHAPA-API-KEY',
+    ]) {
+      saved[key] = process.env[key];
+    }
+    process.env.PAYMENT_GATEWAY = 'chapa';
+    process.env.CHAPA_RETURN_URL = 'https://web.test/booking/return';
+    process.env['CHAPA-API-KEY'] = 'CHAPA_TEST_PRIV_test';
+    service = new BookingService(
+      prisma,
+      new SeatInventoryService(),
+      new BookingLookupLimiter(redis as unknown as Redis),
+      new SavedPassengersService(prisma),
+      fakeStarPay,
+      fakeChapa,
+    );
+
+    await prisma.user.create({
+      data: {
+        id: rider,
+        firstName: 'Hana',
+        lastName: 'Chapa',
+        phone: '0978005901',
+        role: 'PASSANGER' as never,
+        realm: 'PASSANGER' as never,
+      },
+    });
+    const dep = new Date(
+      Math.floor((Date.now() + 48 * hour) / 60_000) * 60_000,
+    );
+    await prisma.$executeRaw`
+      INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
+                         "originTerminalId", "destinationCityId", "destinationTerminalId",
+                         "estimatedDuration", "baseFare", "currentFare", "totalSeats",
+                         "availableSeats", "bookedSeats", status, "departureTime", "arrivalTime",
+                         "createdAt", "updatedAt")
+      VALUES (${trip}::uuid, ${ids.company1}::uuid, ${ids.route1}::uuid, ${ids.bus1}::uuid,
+              ${ids.driver1}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
+              ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid, 360, 500, 500, 6, 6, 0,
+              'scheduled'::trips_status_enum, ${dep}, ${new Date(dep.getTime() + 6 * hour)},
+              now(), now())`;
+    for (const n of ['1', '2', '3', '4', '5', '6']) {
+      await prisma.$executeRaw`
+        INSERT INTO trip_seats ("tripId", "seatNumber", "createdAt", "updatedAt")
+        VALUES (${trip}::uuid, ${n}, now(), now())`;
+    }
+  });
+
+  afterAll(() => {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  beforeEach(() => {
+    created.length = 0;
+    verified.length = 0;
+    createNext = () => {
+      const reference = `CH${(++chapaOrders).toString().padStart(3, '0')}`;
+      return Promise.resolve({
+        checkoutUrl: `https://checkout.chapa.global/${reference}`,
+        reference,
+        expiresAt: '2026-12-29T10:00:00Z',
+      });
+    };
+  });
+
+  it('creates a Chapa payment in cents for the booking reference and answers in StarPay shape', async () => {
+    const result = await book('1');
+    expect(starPayCalls).toHaveLength(0);
+    expect(result.gateway).toBe('chapa');
+    expect(result.data).toMatchObject({
+      payment_url: 'https://checkout.chapa.global/CH001',
+      order_id: 'CH001',
+    });
+    expect(created).toEqual([
+      {
+        amountCents: cents(result.booking.totalAmount),
+        merchantReference: result.booking.bookingReference,
+        customerName: 'Hana Chapa1',
+        customerPhoneNumber: '0978005901',
+        title: `Pro-Bus booking ${result.booking.bookingReference}`,
+        description: expect.stringMatching(
+          / to .*, 1 seat\(s\)$/,
+        ) as unknown as string,
+        returnUrl: `https://web.test/booking/return?bookingId=${result.booking.id}`,
+        bookingId: result.booking.id,
+      },
+    ]);
+    expect(await state(result.booking.id)).toMatchObject({
+      status: 'pending',
+      orderNumber: 'CH001',
+    });
+    const payment = await prisma.payment.findFirstOrThrow({
+      where: { bookingId: result.booking.id },
+      select: { gatewayTransactionId: true, paymentMetadata: true },
+    });
+    expect(payment).toEqual({
+      gatewayTransactionId: 'CH001',
+      paymentMetadata: { gateway: 'chapa' },
+    });
+  });
+
+  it('the status poll asks Chapa, confirms a matching SUCCESS once, and then stops asking', async () => {
+    const { booking } = await book('2');
+    verifyNext = () =>
+      Promise.resolve(
+        verification({
+          amount: cents(booking.totalAmount),
+          merchantReference: booking.bookingReference,
+        }),
+      );
+    const status = await service.getBookingStatus(booking.id);
+    expect(verified).toEqual([booking.bookingReference]);
+    expect(status).toMatchObject({
+      status: 'confirmed',
+      paymentGateway: 'chapa',
+    });
+    const seat = await prisma.bookingPassenger.findFirstOrThrow({
+      where: { bookingId: booking.id },
+      select: { ticketNumber: true },
+    });
+    expect(seat.ticketNumber).toMatch(/^\d{6}$/);
+    expect(
+      await prisma.payment.findFirstOrThrow({
+        where: { bookingId: booking.id },
+        select: { status: true },
+      }),
+    ).toEqual({ status: 'completed' });
+    expect(
+      await prisma.auditLog.findFirstOrThrow({
+        where: { entityId: booking.id, action: 'payment.confirmed' },
+        select: { details: true },
+      }),
+    ).toMatchObject({ details: { gateway: 'chapa' } });
+
+    // Confirmed: neither polls nor the webhook ask Chapa again.
+    await service.getBookingStatus(booking.id);
+    expect(
+      await service.chapaWebhook({
+        merchant_reference: booking.bookingReference,
+      }),
+    ).toEqual({ received: true, outcome: 'already_confirmed' });
+    expect(verified).toHaveLength(1);
+  });
+
+  it('a pending Chapa payment leaves the booking pending; polls ask at most every 5 seconds', async () => {
+    const { booking } = await book('3');
+    verifyNext = () => Promise.resolve(verification({ status: 'PENDING' }));
+    expect(await service.getBookingStatus(booking.id)).toMatchObject({
+      status: 'pending',
+    });
+    await service.getBookingStatus(booking.id);
+    expect(verified).toHaveLength(1);
+    // A Chapa outage on a poll is not an error for the page.
+    verifyNext = () => Promise.reject(new Error('timeout'));
+    await service
+      .chapaWebhook({
+        merchant_reference: booking.bookingReference,
+      })
+      .catch(() => undefined);
+    expect((await state(booking.id)).status).toBe('pending');
+  });
+
+  it('the webhook body is not trusted: a FAILED verify releases the seats, whatever the body says', async () => {
+    const { booking } = await book('4');
+    verifyNext = () => Promise.resolve(verification({ status: 'FAILED' }));
+    expect(
+      await service.chapaWebhook({
+        event: 'payment.success',
+        status: 'success',
+        merchant_reference: booking.bookingReference,
+      }),
+    ).toEqual({ received: true, outcome: 'payment_failed' });
+    expect((await state(booking.id)).status).toBe('cancelled');
+    expect(
+      await prisma.tripSeat.findFirstOrThrow({
+        where: { tripId: trip, seatNumber: '4' },
+        select: { status: true, bookingId: true },
+      }),
+    ).toEqual({ status: 'AVAILABLE', bookingId: null });
+  });
+
+  it('a SUCCESS for the wrong amount is not confirmed: manual review', async () => {
+    const { booking } = await book('5');
+    verifyNext = () =>
+      Promise.resolve(
+        verification({ amount: cents(booking.totalAmount) - 100 }),
+      );
+    expect(
+      await service.chapaWebhook({
+        merchant_reference: booking.bookingReference,
+      }),
+    ).toEqual({ received: true, outcome: 'review_required' });
+    expect(await state(booking.id)).toMatchObject({
+      status: 'pending',
+      reviewRequired: true,
+    });
+  });
+
+  it('an unknown or missing reference is acknowledged without asking Chapa', async () => {
+    expect(
+      await service.chapaWebhook({ merchant_reference: 'BT-NOPE0000' }),
+    ).toEqual({
+      received: true,
+      outcome: 'unmatched',
+    });
+    expect(await service.chapaWebhook({})).toEqual({
+      received: true,
+      outcome: 'unmatched',
+    });
+    expect(await service.chapaWebhook(null)).toEqual({
+      received: true,
+      outcome: 'unmatched',
+    });
+    expect(verified).toHaveLength(0);
+  });
+
+  it('the webhook answers 502 when Chapa cannot be asked, so Chapa sends it again', async () => {
+    const { booking } = await book('6');
+    verifyNext = () => Promise.reject(new Error('socket hang up'));
+    const e = (await errorOf(() =>
+      service.chapaWebhook({ merchant_reference: booking.bookingReference }),
+    )) as { status?: number };
+    expect(e.status).toBe(502);
+    expect((await state(booking.id)).status).toBe('pending');
+    await prisma.$transaction((tx) =>
+      service.releaseBookingHold(
+        tx,
+        { id: booking.id, status: AppBookingStatus.PENDING, tripId: trip },
+        AppBookingStatus.CANCELLED,
+        'test cleanup',
+        'cancelled',
+      ),
+    );
+  });
+
+  it('a failed Chapa call cancels the hold with a 502; a missing key or return address refuses before holding', async () => {
+    createNext = () =>
+      Promise.reject(new Error('Request failed with status code 403'));
+    const e = (await errorOf(() => book('4'))) as { status?: number };
+    expect(e.status).toBe(502);
+    expect(
+      await prisma.tripSeat.findFirstOrThrow({
+        where: { tripId: trip, seatNumber: '4' },
+        select: { status: true },
+      }),
+    ).toEqual({ status: 'AVAILABLE' });
+
+    for (const key of ['CHAPA-API-KEY', 'CHAPA_RETURN_URL']) {
+      const value = process.env[key];
+      delete process.env[key];
+      const refused = (await errorOf(() => book('4'))) as { status?: number };
+      process.env[key] = value;
+      expect(refused.status).toBe(503);
+    }
   });
 });
 
