@@ -29,6 +29,11 @@ import { CreateBookingDTO } from 'src/dto/create-booking.dto';
 import { PaymentCallbackDTO } from 'src/dto/payment-callback.dto';
 import { MyBookingsQueryDto } from 'src/dto/saved-passenger.dto';
 import { SearchTripsQueryDto } from 'src/dto/trip-search.dto';
+import {
+  OperatorsQueryDto,
+  PopularRoutesQueryDto,
+} from 'src/dto/discovery.dto';
+import { DiscoveryService } from './discovery.service';
 
 type ServiceResult<K extends keyof BookingService> = BookingService[K] extends (
   ...args: never[]
@@ -41,7 +46,26 @@ export class BookingController {
   constructor(
     private service: BookingService,
     private cancellations: BookingCancellationService,
+    private discovery: DiscoveryService,
   ) {}
+
+  @Get('popular-routes')
+  @ApiOperation({
+    summary:
+      'Public: routes with bookable trips in the next 7 days, most booked in the last 30 days first, with the trip count and lowest fare',
+  })
+  async popularRoutes(@Query() query: PopularRoutesQueryDto) {
+    return await this.discovery.popularRoutes(query.limit);
+  }
+
+  @Get('operators')
+  @ApiOperation({
+    summary:
+      'Public: active companies, best rated first, with their rating and bus classes',
+  })
+  async operators(@Query() query: OperatorsQueryDto) {
+    return await this.discovery.operators(query.limit);
+  }
 
   @Get('search')
   @ApiOperation({

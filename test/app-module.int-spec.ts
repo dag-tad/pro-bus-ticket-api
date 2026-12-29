@@ -96,6 +96,19 @@ describe('F63: the application as wired in AppModule', () => {
     expect(res.body).toMatchObject({ data: [] });
   });
 
+  it('serves the home discovery routes without a session', async () => {
+    const server = app.getHttpServer();
+    const routes = await request(server)
+      .get('/booking/popular-routes')
+      .expect(200);
+    expect(routes.body).toEqual({ data: [] });
+    const operators = await request(server)
+      .get('/booking/operators?limit=2')
+      .expect(200);
+    expect(operators.body).toEqual({ data: [] });
+    await request(server).get('/booking/operators?limit=50').expect(400);
+  });
+
   it('validates input with the global pipe', async () => {
     const res = await request(app.getHttpServer())
       .post('/auth/login')

@@ -5,6 +5,7 @@ import { SeatInventoryService } from './seat-inventory.service';
 import { HoldExpiryScheduler } from './hold-expiry.scheduler';
 import { BookingLookupLimiter } from './lookup-limiter';
 import { BookingCancellationService } from './booking-cancellation.service';
+import { DiscoveryService } from './discovery.service';
 import { RefundController } from './refund.controller';
 import { BoardingController } from './boarding.controller';
 import { BoardingService } from './boarding.service';
@@ -38,6 +39,7 @@ import { GuestSessionGuard, GuestSessions } from './guest-session';
     HoldExpiryScheduler,
     BookingLookupLimiter,
     BookingCancellationService,
+    DiscoveryService,
     BoardingService,
     SalesService,
     SalesShiftService,

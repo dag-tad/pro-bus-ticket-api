@@ -16,6 +16,11 @@
  */
 // Time zone: test/support/global-setup.ts sets TZ=UTC (production runs in UTC).
 import { randomUUID } from 'crypto';
+import { DiscoveryService } from 'src/booking/discovery.service';
+import {
+  OperatorsQueryDto,
+  PopularRoutesQueryDto,
+} from 'src/dto/discovery.dto';
 import { Agent } from 'https';
 import { STARPAY_INTERMEDIATE_CA } from 'src/booking/starpay-ca';
 import { ethiopianDayOf } from 'src/common/ethiopian-time';
@@ -9322,5 +9327,211 @@ describe('F51: the actions in this file left audit entries with the right compan
         },
       }),
     ).toBe(0);
+  });
+});
+
+describe('Home discovery: popular routes and verified operators (mobile Home, decisions 2026-12-29)', () => {
+  // A far-future "now", so only the trips seeded here are in its window.
+  const now = new Date('2098-03-01T06:00:00Z');
+  const hour = 3_600_000;
+  const cityHawassa = randomUUID();
+  const terminalHawassa = randomUUID();
+  const busy = randomUUID(); // ACTIVE, rated 5, sleeper + standard buses
+  const quiet = randomUUID(); // ACTIVE, no reviews
+  const pending = randomUUID(); // PENDING: never listed
+  const sleeperModel = randomUUID();
+  const sleeperBus = randomUUID();
+  const retiredBus = randomUUID();
+  let discovery: DiscoveryService;
+
+  const trip = async (
+    companyId: string,
+    from: string,
+    fromTerminal: string,
+    to: string,
+    toTerminal: string,
+    hoursFromNow: number,
+    fare: number,
+    status = 'scheduled',
+  ) => {
+    const id = randomUUID();
+    const fleet = await fleetOf(companyId);
+    const dep = new Date(now.getTime() + hoursFromNow * hour);
+    const arr = new Date(dep.getTime() + 4 * hour);
+    await prisma.$executeRaw`
+      INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
+                         "originTerminalId", "destinationCityId", "destinationTerminalId",
+                         "estimatedDuration", "baseFare", "currentFare", "totalSeats",
+                         "availableSeats", "bookedSeats", status, "departureTime", "arrivalTime",
+                         "createdAt", "updatedAt")
+      VALUES (${id}::uuid, ${companyId}::uuid, ${fleet.route}::uuid, ${fleet.bus}::uuid,
+              ${fleet.driver}::uuid, ${from}::uuid, ${fromTerminal}::uuid, ${to}::uuid,
+              ${toTerminal}::uuid, 240, ${fare}, ${fare + 100}, 4, 4, 0,
+              ${status}::trips_status_enum, ${dep}, ${arr}, ${now}, ${now})`;
+    return id;
+  };
+  const paidBooking = async (
+    tripId: string,
+    paidDaysAgo: number,
+    status = 'confirmed',
+  ) => {
+    await prisma.$executeRaw`
+      INSERT INTO bookings (id, "tripId", status, "bookingType", fare, "platformFee",
+                            "totalAmount", "bookingReference", "contactPhone", "contactName",
+                            "paymentTime")
+      VALUES (${randomUUID()}::uuid, ${tripId}::uuid, ${status}::bookings_status_enum, 'self',
+              500, 0, 500, ${`HD${randomUUID().slice(0, 8)}`}, '0978009901', 'Home Contact',
+              ${new Date(now.getTime() - paidDaysAgo * 24 * hour)})`;
+  };
+
+  beforeAll(async () => {
+    discovery = new DiscoveryService(prisma);
+    await prisma.$executeRaw`
+      INSERT INTO cities (id, region, "cityName", "createdAt", "updatedAt")
+      VALUES (${cityHawassa}::uuid, 'Sidama', 'Hawassa', ${now}, ${now})`;
+    await prisma.$executeRaw`
+      INSERT INTO terminals (id, name, coordinates, "isActive", "cityId", "createdAt", "updatedAt")
+      VALUES (${terminalHawassa}::uuid, 'Hawassa Main', NULL, true, ${cityHawassa}::uuid,
+              ${now}, ${now})`;
+    for (const [id, name, lic, status] of [
+      [busy, 'Home Busy Bus', 'LIC-HOME1', 'ACTIVE'],
+      [quiet, 'Home Quiet Bus', 'LIC-HOME2', 'ACTIVE'],
+      [pending, 'Home Pending Bus', 'LIC-HOME3', 'PENDING'],
+    ]) {
+      await prisma.$executeRaw`
+        INSERT INTO transport_companies (id, "licenseNumber", name, "phoneNumber", region, city,
+                                         status, "commissionValue", "createdAt", "updatedAt")
+        VALUES (${id}::uuid, ${lic}, ${name}, '0911119901', 'Addis Ababa', 'Addis Ababa',
+                ${status}::transport_companies_status_enum, 7.5, ${now}, ${now})`;
+    }
+    await prisma.$executeRaw`
+      INSERT INTO bus_models (id, model, manufacturer, "yearOfManufacture", "totalSeats", class,
+                              "seatLayout", enabled, "createdById", "createdAt", "updatedAt")
+      VALUES (${sleeperModel}::uuid, 'Home Sleeper', 'Yutong', 2024, 4, 'sleeper',
+              ${JSON.stringify(layout)}::json, true, ${ids.admin}::uuid, ${now}, ${now})`;
+    await prisma.$executeRaw`
+      INSERT INTO buses (id, "companyId", "busModelId", "plateNumber", "busNumber", status,
+                         "seatLayout", "createdById", "createdAt", "updatedAt")
+      VALUES (${sleeperBus}::uuid, ${busy}::uuid, ${sleeperModel}::uuid, 'HOME-SL', 'H1',
+              'active', ${JSON.stringify(layout)}::json, ${ids.admin}::uuid, ${now}, ${now}),
+             (${retiredBus}::uuid, ${quiet}::uuid, ${sleeperModel}::uuid, 'HOME-RT', 'H2',
+              'retired', ${JSON.stringify(layout)}::json, ${ids.admin}::uuid, ${now}, ${now})`;
+    await prisma.companyRating.create({
+      data: { companyId: busy, rating: 5, passengerPhone: '0978009902' },
+    });
+
+    const A = [ids.cityAddis, ids.terminalAddis] as const;
+    const D = [ids.cityAdama, ids.terminalAdama] as const;
+    const H = [cityHawassa, terminalHawassa] as const;
+    // Addis → Adama: 3 upcoming trips, cheapest 300; 1 paid booking
+    const ad = await trip(busy, ...A, ...D, 2, 450);
+    await trip(quiet, ...A, ...D, 30, 300);
+    await trip(busy, ...A, ...D, 100, 500);
+    await paidBooking(ad, 3);
+    // Addis → Hawassa: 1 upcoming trip but the most booked (2 paid, 1 pending, 1 too old)
+    const ah = await trip(quiet, ...A, ...H, 5, 320);
+    await paidBooking(ah, 1);
+    await paidBooking(ah, 2, 'completed');
+    await paidBooking(ah, 1, 'pending');
+    await paidBooking(ah, 40);
+    // Adama → Addis: 2 upcoming, no bookings
+    await trip(busy, ...D, ...A, 10, 400);
+    await trip(busy, ...D, ...A, 20, 380);
+    // never counted: cancelled, departed, beyond 7 days, a PENDING company
+    await trip(busy, ...H, ...A, 5, 100, 'cancelled');
+    await trip(busy, ...H, ...A, -1, 100);
+    await trip(busy, ...H, ...A, 24 * 8, 100);
+    await trip(pending, ...H, ...A, 5, 100);
+  });
+
+  it('popular routes: most booked first, then upcoming trips; the lowest seat fare', async () => {
+    const result = await discovery.popularRoutes(10, now);
+    expect(result).toEqual({
+      windowDays: 7,
+      data: [
+        {
+          originCity: { id: ids.cityAddis, cityName: 'Addis Ababa' },
+          destinationCity: { id: cityHawassa, cityName: 'Hawassa' },
+          upcomingTrips: 1,
+          lowestFare: '320.00',
+        },
+        {
+          originCity: { id: ids.cityAddis, cityName: 'Addis Ababa' },
+          destinationCity: { id: ids.cityAdama, cityName: 'Adama' },
+          upcomingTrips: 3,
+          lowestFare: '300.00',
+        },
+        {
+          originCity: { id: ids.cityAdama, cityName: 'Adama' },
+          destinationCity: { id: ids.cityAddis, cityName: 'Addis Ababa' },
+          upcomingTrips: 2,
+          lowestFare: '380.00',
+        },
+      ],
+    });
+    // no booking counts leave the service
+    expect(JSON.stringify(result)).not.toMatch(/recentBookings/);
+    expect((await discovery.popularRoutes(1, now)).data).toHaveLength(1);
+  });
+
+  it('popular routes: nothing upcoming is an empty list', async () => {
+    expect(
+      await discovery.popularRoutes(4, new Date('2099-12-31T00:00:00Z')),
+    ).toEqual({ data: [] });
+  });
+
+  it('operators: ACTIVE companies only, best rated first, with the classes of active buses', async () => {
+    const { data } = await discovery.operators(20);
+    const ids2 = data.map((c) => c.id);
+    expect(ids2).not.toContain(pending);
+    const busyRow = data.find((c) => c.id === busy);
+    expect(busyRow).toMatchObject({
+      name: 'Home Busy Bus',
+      rating: { average: 5, count: 1 },
+    });
+    // its own sleeper bus plus the fleet bus fleetOf gave it
+    expect(busyRow?.busClasses[0]).toBe('sleeper');
+    expect(Object.keys(busyRow ?? {}).sort()).toEqual(
+      ['busClasses', 'id', 'logoUrl', 'name', 'rating', 'tradeName'].sort(),
+    );
+    // a retired bus does not count
+    expect(data.find((c) => c.id === quiet)?.busClasses).not.toContain(
+      'sleeper',
+    );
+    // rated before unrated, higher before lower
+    const averages = data.map((c) => c.rating.average);
+    const firstUnrated = averages.indexOf(null);
+    if (firstUnrated >= 0) {
+      expect(averages.slice(firstUnrated).every((a) => a === null)).toBe(true);
+    }
+    const rated = averages.filter((a): a is number => a !== null);
+    expect(rated).toEqual([...rated].sort((x, y) => y - x));
+    expect((await discovery.operators(1)).data).toHaveLength(1);
+  });
+
+  it('query limits: 1 to 10 routes and 1 to 20 operators, 4 by default', async () => {
+    const check = async (
+      cls: typeof PopularRoutesQueryDto | typeof OperatorsQueryDto,
+      body: object,
+    ) => {
+      const value = plainToInstance(cls, body, {
+        enableImplicitConversion: true,
+      });
+      return { limit: value.limit, errors: (await validate(value)).length };
+    };
+    expect(await check(PopularRoutesQueryDto, {})).toEqual({
+      limit: 4,
+      errors: 0,
+    });
+    expect(await check(PopularRoutesQueryDto, { limit: '11' })).toMatchObject({
+      errors: 1,
+    });
+    expect(await check(OperatorsQueryDto, { limit: '20' })).toEqual({
+      limit: 20,
+      errors: 0,
+    });
+    expect(await check(OperatorsQueryDto, { limit: '0' })).toMatchObject({
+      errors: 1,
+    });
   });
 });

@@ -303,7 +303,7 @@ export function tripBookingProblem(
 }
 
 /** The trips search shows (F34): open, not departed, of an ACTIVE company. */
-function bookableTripsWhere(now: Date): Prisma.TripWhereInput {
+export function bookableTripsWhere(now: Date): Prisma.TripWhereInput {
   return {
     status: { notIn: [DbTripStatus.cancelled, DbTripStatus.completed] },
     departureTime: { gt: now },
