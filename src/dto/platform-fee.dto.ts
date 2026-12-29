@@ -85,4 +85,14 @@ export class UpdatePlatformFeeDTO {
   @IsBoolean()
   @IsOptional()
   enabled?: boolean;
+
+  @ApiPropertyOptional({
+    description:
+      'Why the fee is changed; kept in the audit log entry only (decision 2026-12-28)',
+    example: 'Paused during the holiday promotion',
+  })
+  @IsString()
+  @MaxLength(500)
+  @IsOptional()
+  note?: string;
 }

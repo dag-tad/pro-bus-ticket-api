@@ -282,6 +282,70 @@ describe('findAll', () => {
   });
 });
 
+describe('findEffective: the fee a company admin sees (user decision 2026-12-28)', () => {
+  it('no enabled fee anywhere is "none"', async () => {
+    await s.create({ type: CommissionType.FIXED, value: 9 }, ids.admin);
+    expect(await s.findEffective(ids.company1)).toEqual({
+      source: 'none',
+      fee: null,
+    });
+  });
+
+  it('the enabled platform fee applies when the company has none of its own', async () => {
+    await s.create(
+      { type: CommissionType.PERCENTAGE, value: 5, enabled: true },
+      ids.admin,
+    );
+    // Another company's fee and a disabled own fee do not count.
+    await s.create(
+      {
+        type: CommissionType.FIXED,
+        value: 30,
+        companyId: ids.company2,
+        enabled: true,
+      },
+      ids.admin,
+    );
+    await s.create(
+      { type: CommissionType.FIXED, value: 40, companyId: ids.company1 },
+      ids.admin,
+    );
+    expect(await s.findEffective(ids.company1)).toMatchObject({
+      source: 'platform',
+      fee: { type: 'percentage', value: '5.00' },
+    });
+  });
+
+  it("the company's own enabled fee wins over the platform fee", async () => {
+    await s.create(
+      { type: CommissionType.PERCENTAGE, value: 5, enabled: true },
+      ids.admin,
+    );
+    await s.create(
+      {
+        type: CommissionType.FIXED,
+        value: 25,
+        description: 'Selam rate',
+        companyId: ids.company1,
+        enabled: true,
+      },
+      ids.admin,
+    );
+    const effective = await s.findEffective(ids.company1);
+    expect(effective).toMatchObject({
+      source: 'company',
+      fee: { type: 'fixed', value: '25.00', description: 'Selam rate' },
+    });
+    // Only what the company needs: no ids or other companies' data.
+    expect(Object.keys(effective.fee ?? {}).sort()).toEqual([
+      'description',
+      'type',
+      'updatedAt',
+      'value',
+    ]);
+  });
+});
+
 describe('F51: platform fee changes are in the audit log', () => {
   it('records a create and an update with the actor, the fee and its company', async () => {
     const admin = { userId: ids.admin, role: 'SUPER_ADMIN' };
@@ -316,5 +380,72 @@ describe('F51: platform fee changes are in the audit log', () => {
         companyId: ids.company1,
       })),
     );
+  });
+
+  it('a note given with an update is kept in its audit entry only (decision 2026-12-28)', async () => {
+    const admin = { userId: ids.admin, role: 'SUPER_ADMIN' };
+    const fee = await s.create(
+      { type: CommissionType.FIXED, value: 20, enabled: true },
+      admin,
+    );
+    await s.update(
+      fee.id,
+      { enabled: false, note: '  Paused for the holiday promotion ' },
+      admin,
+    );
+    await s.update(fee.id, { enabled: true, note: '   ' }, admin);
+    const updates = await prisma.auditLog.findMany({
+      where: { entityId: fee.id, action: 'platform_fee.updated' },
+      orderBy: { createdAt: 'asc' },
+      select: { details: true },
+    });
+    expect(updates.map((u) => u.details)).toEqual([
+      {
+        type: 'fixed',
+        value: '20.00',
+        enabled: false,
+        note: 'Paused for the holiday promotion',
+      },
+      { type: 'fixed', value: '20.00', enabled: true },
+    ]);
+  });
+
+  it('a fee switched off because another was enabled gets its own entry naming the new one', async () => {
+    const admin = { userId: ids.admin, role: 'SUPER_ADMIN' };
+    const first = await s.create(
+      { type: CommissionType.PERCENTAGE, value: 5, enabled: true },
+      admin,
+    );
+    const second = await s.create(
+      { type: CommissionType.FIXED, value: 15, enabled: true },
+      admin,
+    );
+    // Enabling the first again switches the second off, through update this time.
+    await s.update(first.id, { enabled: true }, admin);
+    const entries = (id: string) =>
+      prisma.auditLog.findMany({
+        where: { entityId: id },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        select: { action: true, actorId: true, companyId: true, details: true },
+      });
+    expect(await entries(first.id)).toEqual([
+      expect.objectContaining({ action: 'platform_fee.created' }),
+      {
+        action: 'platform_fee.updated',
+        actorId: ids.admin,
+        companyId: null,
+        details: {
+          type: 'percentage',
+          value: '5.00',
+          enabled: false,
+          replacedBy: second.id,
+        },
+      },
+      expect.objectContaining({ action: 'platform_fee.updated' }),
+    ]);
+    expect((await entries(second.id)).map((e) => e.details)).toEqual([
+      { type: 'fixed', value: '15.00', enabled: true },
+      { type: 'fixed', value: '15.00', enabled: false, replacedBy: first.id },
+    ]);
   });
 });

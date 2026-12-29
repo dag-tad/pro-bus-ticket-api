@@ -457,6 +457,7 @@ exports[`Booking reads getTripDetail: trip with relations and seat states; not f
   "originTerminalId": "<terminalAddis>",
   "pricing": {
     "fare": "300.00",
+    "gateway": "starpay",
     "platformFee": "0.00",
     "total": "300.00",
   },

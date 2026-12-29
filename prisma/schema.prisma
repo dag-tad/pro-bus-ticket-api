@@ -458,6 +458,30 @@ model PlatformFee {
   @@map("platform_fees")
 }
 
+/// Payment gateway processing fees, managed by the platform admin
+/// (decision 2026-12-29). At most one fee per gateway is enabled (partial
+/// unique index in migration 20261229100000_gateway_fees). The fee is shown to
+/// the payer at checkout only; it is not part of the booking total, commission
+/// or payout. percentage: percent of the amount paid; fixed: ETB per payment.
+model GatewayFee {
+  id          String             @id(map: "PK_gateway_fees") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  gateway     PaymentGatewayName
+  type        CommissionType
+  value       Decimal            @db.Decimal(10, 2)
+  description String?            @db.VarChar(500)
+  enabled     Boolean            @default(false)
+  /// Null only for the row the migration seeded.
+  createdById String?            @db.Uuid
+  updatedById String?            @db.Uuid
+  createdAt   DateTime           @default(now()) @db.Timestamptz(6)
+  updatedAt   DateTime           @default(now()) @updatedAt @db.Timestamptz(6)
+  createdBy   User?              @relation("GatewayFeeCreatedBy", fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_gateway_fees_createdById")
+  updatedBy   User?              @relation("GatewayFeeUpdatedBy", fields: [updatedById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_gateway_fees_updatedById")
+
+  @@index([gateway, enabled], map: "IDX_gateway_fees_gateway_enabled")
+  @@map("gateway_fees")
+}
+
 /// Table created outside TypeORM (no entity, not used by the code). Kept as is.
 model PlatformSetting {
   key         String   @id @db.VarChar
@@ -548,12 +572,12 @@ model Route {
   originCity               City             @relation("RouteOriginCity", fields: [originCityId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_ce7884f211069a99a4384eee6f1")
   trips                    Trip[]
 
+  @@unique([id, companyId], map: "UQ_routes_id_company")
   @@index([originTerminalId], map: "IDX_034259e2e09c483d4c28aba875")
   @@index([originCityId, destinationCityId], map: "IDX_0e445a64b0dfc6deb0e994b61d")
   @@index([destinationTerminalId], map: "IDX_98ff7ec0eb2a11892b256e6d83")
   @@index([destinationCityId], map: "IDX_bfc50e825a9f05056cedc38976")
   @@index([originCityId], map: "IDX_ce7884f211069a99a4384eee6f")
-  @@unique([id, companyId], map: "UQ_routes_id_company")
   @@map("routes")
 }
 
@@ -766,6 +790,8 @@ model User {
   createdDrivers      Driver[]           @relation("DriverCreatedBy")
   createdPlatformFees PlatformFee[]      @relation("PlatformFeeCreatedBy")
   updatedPlatformFees PlatformFee[]      @relation("PlatformFeeUpdatedBy")
+  createdGatewayFees  GatewayFee[]       @relation("GatewayFeeCreatedBy")
+  updatedGatewayFees  GatewayFee[]       @relation("GatewayFeeUpdatedBy")
   platformSettings    PlatformSetting[]
   refundRequests      Refund[]
   payments            Payment[]          @relation("PaymentPayer")
@@ -951,6 +977,14 @@ enum CommissionType {
   @@map("transport_companies_commissiontype_enum")
 }
 
+/// The online payment gateways (env PAYMENT_GATEWAY).
+enum PaymentGatewayName {
+  starpay
+  chapa
+
+  @@map("payment_gateway_enum")
+}
+
 enum CompanyStatus {
   PENDING
   ACTIVE
@@ -1024,30 +1058,30 @@ enum Role {
 /// passwords are recorded without their text and never retried. "sent" means the provider
 /// accepted the message (there are no delivery reports).
 model Notification {
-  id            String             @id(map: "PK_notifications") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  id            String              @id(map: "PK_notifications") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
   kind          NotificationKind
   /// SMS (to `phone`) or email (to `email`; `phone` is then the recipient's own number).
   channel       NotificationChannel @default(sms)
   /// Stored as 09… / 07… where it is an Ethiopian mobile number.
-  phone         String             @db.VarChar
+  phone         String              @db.VarChar
   /// The address of an email notification; null for SMS.
-  email         String?            @db.VarChar(254)
+  email         String?             @db.VarChar(254)
   /// Null for one-time codes and passwords: their text is never stored.
   message       String?
-  status        NotificationStatus @default(pending)
-  attempts      Int                @default(0)
+  status        NotificationStatus  @default(pending)
+  attempts      Int                 @default(0)
   /// When the next attempt is due (also a short lease while one is in progress); null once sent or failed.
-  nextAttemptAt DateTime?          @db.Timestamptz(6)
-  lastError     String?            @db.VarChar(200)
-  sentAt        DateTime?          @db.Timestamptz(6)
-  bookingId     String?            @db.Uuid
-  tripId        String?            @db.Uuid
-  broadcastId   String?            @db.Uuid
-  createdAt     DateTime           @default(now()) @db.Timestamptz(6)
-  updatedAt     DateTime           @default(now()) @updatedAt @db.Timestamptz(6)
-  booking       Booking?           @relation(fields: [bookingId], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "FK_notifications_bookingId")
-  trip          Trip?              @relation(fields: [tripId], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "FK_notifications_tripId")
-  broadcast     Broadcast?         @relation(fields: [broadcastId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "FK_notifications_broadcastId")
+  nextAttemptAt DateTime?           @db.Timestamptz(6)
+  lastError     String?             @db.VarChar(200)
+  sentAt        DateTime?           @db.Timestamptz(6)
+  bookingId     String?             @db.Uuid
+  tripId        String?             @db.Uuid
+  broadcastId   String?             @db.Uuid
+  createdAt     DateTime            @default(now()) @db.Timestamptz(6)
+  updatedAt     DateTime            @default(now()) @updatedAt @db.Timestamptz(6)
+  booking       Booking?            @relation(fields: [bookingId], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "FK_notifications_bookingId")
+  trip          Trip?               @relation(fields: [tripId], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "FK_notifications_tripId")
+  broadcast     Broadcast?          @relation(fields: [broadcastId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "FK_notifications_broadcastId")
 
   @@index([status, nextAttemptAt], map: "IDX_notifications_status_nextAttemptAt")
   @@index([bookingId], map: "IDX_notifications_bookingId")

@@ -2329,6 +2329,8 @@ describe('F51: the user changes in this file are in the audit log', () => {
                                 AND a."companyId" IS DISTINCT FROM e."companyId")::int AS wrong
       FROM audit_logs a
       LEFT JOIN users e ON e.id = a."entityId"
+      -- the Chapa fee seeded by the gateway_fees migration is not this file's
+      WHERE a."entityType" <> 'gateway_fee'
       GROUP BY a.action ORDER BY a.action`;
     expect(rows.map((r) => r.action)).toEqual(
       expect.arrayContaining([

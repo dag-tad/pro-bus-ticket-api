@@ -1,6 +1,11 @@
 import { Prisma } from 'src/generated/prisma/client';
 import { CommissionType } from 'src/generated/prisma/enums';
-import { bookingAmounts, seatAmounts, seatCommission } from './booking-amounts';
+import {
+  bookingAmounts,
+  seatAmounts,
+  seatCommission,
+  gatewayCharge,
+} from './booking-amounts';
 
 const d = (v: string) => new Prisma.Decimal(v);
 const fixed = (v: string) => ({ type: CommissionType.fixed, value: d(v) });
@@ -82,5 +87,32 @@ describe('seatCommission (F43)', () => {
     expect(amount('500', fixed('25'))).toBe('25.00');
     expect(amount('20', fixed('25'))).toBe('20.00');
     expect(amount('500', percent('100'))).toBe('500.00');
+  });
+});
+
+describe('gatewayCharge: the estimated gateway fee shown at checkout (decisions 2026-12-28/29)', () => {
+  it('at Chapa 2.5 % matches the fees Chapa took on real test payments, rounded half up to cents', () => {
+    const a = gatewayCharge(d('2584.70'), percent('2.5'));
+    expect([a.fee.toFixed(2), a.charged.toFixed(2)]).toEqual([
+      '64.62',
+      '2649.32',
+    ]);
+    const b = gatewayCharge(d('2450'), percent('2.5'));
+    expect([b.fee.toFixed(2), b.charged.toFixed(2)]).toEqual([
+      '61.25',
+      '2511.25',
+    ]);
+  });
+
+  it('charges a fixed fee once per payment, whatever the total', () => {
+    const a = gatewayCharge(d('2584.70'), fixed('15'));
+    expect([a.fee.toFixed(2), a.charged.toFixed(2)]).toEqual([
+      '15.00',
+      '2599.70',
+    ]);
+  });
+
+  it('is zero at 0 %', () => {
+    expect(gatewayCharge(d('900'), percent('0')).fee.toFixed(2)).toBe('0.00');
   });
 });

@@ -20,6 +20,7 @@ import { BookingModule } from './booking/booking.module';
 import { CancellationPolicyModule } from './cancellation-policy/cancellation-policy.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { PlatformFeeModule } from './platform-fee/platform-fee.module';
+import { GatewayFeeModule } from './gateway-fee/gateway-fee.module';
 import { NotificationModule } from './notification/notification.module';
 import { RatingModule } from './rating/rating.module';
 import { ReportModule } from './report/report.module';
@@ -49,6 +50,7 @@ import { PrismaExceptionFilter } from './common/prisma-exception.filter';
     BookingModule,
     CancellationPolicyModule,
     PlatformFeeModule,
+    GatewayFeeModule,
     // SMS records, retries and broadcasts (F44).
     NotificationModule,
     RatingModule,

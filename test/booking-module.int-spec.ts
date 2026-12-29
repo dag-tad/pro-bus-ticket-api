@@ -1007,7 +1007,36 @@ describe('F05: one booking amount, base fare per seat plus the configured servic
       fare: '250.00',
       platformFee: '18.75',
       total: '268.75',
+      gateway: 'starpay',
+      // StarPay has no gateway fee row: none shown.
+      gatewayFeeType: null,
+      gatewayFeeValue: null,
     });
+    // Chapa adds its own fee on top: its enabled gateway_fees row (seeded at
+    // 2.5 %) is sent for the seat page's estimate (decisions 2026-12-29).
+    const gatewayBefore = process.env.PAYMENT_GATEWAY;
+    process.env.PAYMENT_GATEWAY = 'chapa';
+    try {
+      expect((await s.getTripDetail(ids.tripD)).pricing).toMatchObject({
+        gateway: 'chapa',
+        gatewayFeeType: 'percentage',
+        gatewayFeeValue: '2.50',
+      });
+      // A disabled fee is not shown; an enabled StarPay fee would be.
+      await prisma.gatewayFee.updateMany({ data: { enabled: false } });
+      expect((await s.getTripDetail(ids.tripD)).pricing).toMatchObject({
+        gateway: 'chapa',
+        gatewayFeeType: null,
+        gatewayFeeValue: null,
+      });
+    } finally {
+      await prisma.gatewayFee.updateMany({
+        where: { gateway: 'chapa' },
+        data: { enabled: true },
+      });
+      if (gatewayBefore === undefined) delete process.env.PAYMENT_GATEWAY;
+      else process.env.PAYMENT_GATEWAY = gatewayBefore;
+    }
 
     // 250 × 7.5% = 18.75 per seat.
     expect(await amountsOf('1')).toEqual({
@@ -2041,26 +2070,7 @@ describe('F28: guests book for themselves; signed-in passengers book for themsel
     });
   });
 
-  it('a guest may book several seats when every passenger has the contact phone or none', async () => {
-    const before = await counts();
-    expect(
-      await errorOf(() =>
-        s.createBooking(
-          dto([
-            { fullName: 'Guest', phone: '0977000009', seatNumber: '1' },
-            { fullName: 'Friend', phone: '0977000010', seatNumber: '2' },
-          ]),
-        ),
-      ),
-    ).toEqual({
-      error: 'BadRequestException',
-      status: 400,
-      message:
-        "Sign in to book for other people. Without an account, each passenger's phone must be the contact phone or left empty.",
-    });
-    expect(await counts()).toEqual(before);
-    expect(mockedPost).not.toHaveBeenCalled();
-
+  it('a guest books several seats: self when every passenger has the contact phone or none', async () => {
     order('ORD-F28-1');
     const result = await s.createBooking(
       dto([
@@ -2075,6 +2085,36 @@ describe('F28: guests book for themselves; signed-in passengers book for themsel
     });
   });
 
+  it("a guest may give another passenger's own phone (user decision 2026-12-28): proxy, phones kept", async () => {
+    order('ORD-F28-1B');
+    const result = await s.createBooking(
+      dto(
+        [
+          { fullName: 'Guest', phone: '0977000020', seatNumber: '7' },
+          { fullName: 'Friend', phone: '+251977000021', seatNumber: '8' },
+        ],
+        '0977000020',
+      ),
+    );
+    const booking = await prisma.booking.findUniqueOrThrow({
+      where: { id: result.booking.id },
+      include: { passengers: { include: { passenger: true } } },
+    });
+    expect(booking).toMatchObject({
+      bookingType: 'proxy',
+      contactName: 'Guest Contact',
+      contactPhone: '0977000020',
+    });
+    expect(
+      booking.passengers
+        .map((p) => [p.seatNumber, p.passenger.phoneNumber])
+        .sort(),
+    ).toEqual([
+      ['7', '0977000020'],
+      ['8', '0977000021'],
+    ]);
+  });
+
   it('a staff token books as a guest (until the sales flow, F31)', async () => {
     const staff = { userId: ids.userDriver, realm: 'TRANSPORT_COMPANY' };
     expect(
@@ -2085,14 +2125,6 @@ describe('F28: guests book for themselves; signed-in passengers book for themsel
       status: 400,
       message: 'The contact name and phone number are required.',
     });
-    expect(
-      await errorOf(() =>
-        s.createBooking(
-          dto([{ fullName: 'X', phone: '0977000011', seatNumber: '3' }]),
-          staff,
-        ),
-      ),
-    ).toMatchObject({ status: 400 });
   });
 
   it('a signed-in passenger is booker, payer and contact: self for themselves, proxy for anyone else', async () => {
@@ -8546,19 +8578,39 @@ describe('Chapa (user decision 2026-12-28): hosted payment, confirmed only by it
 
   it('the status poll asks Chapa, confirms a matching SUCCESS once, and then stops asking', async () => {
     const { booking } = await book('2');
+    // The customer paid Chapa's fee on top: amount = total + fee.
+    const fee = Math.round(cents(booking.totalAmount) * 0.025);
     verifyNext = () =>
       Promise.resolve(
         verification({
-          amount: cents(booking.totalAmount),
+          amount: cents(booking.totalAmount) + fee,
+          serviceFee: fee,
           merchantReference: booking.bookingReference,
         }),
       );
     const status = await service.getBookingStatus(booking.id);
     expect(verified).toEqual([booking.bookingReference]);
+    // The estimate comes from the enabled Chapa fee (seeded 2.5 %).
+    const estimate = new Prisma.Decimal(booking.totalAmount)
+      .mul('0.025')
+      .toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
     expect(status).toMatchObject({
       status: 'confirmed',
       paymentGateway: 'chapa',
+      gatewayFeeType: 'percentage',
+      gatewayFeeValue: '2.50',
+      gatewayFee: estimate.toFixed(2),
+      gatewayTotal: estimate.add(booking.totalAmount).toFixed(2),
     });
+    // What Chapa reported it took is kept on the payment.
+    expect(
+      (
+        await prisma.payment.findFirstOrThrow({
+          where: { bookingId: booking.id },
+          select: { gatewayFee: true },
+        })
+      ).gatewayFee.toFixed(2),
+    ).toBe((fee / 100).toFixed(2));
     const seat = await prisma.bookingPassenger.findFirstOrThrow({
       where: { bookingId: booking.id },
       select: { ticketNumber: true },
@@ -8754,12 +8806,14 @@ describe('F51: the actions in this file left audit entries with the right compan
       SELECT action, count(*)::int AS missing FROM audit_logs
       WHERE "actorId" IS NULL
       GROUP BY action ORDER BY action`;
-    // Gateway callbacks have no user; a cancellation by SMS code has none either.
+    // Gateway callbacks have no user; a cancellation by SMS code has none
+    // either, nor the Chapa fee the gateway_fees migration seeded.
     for (const row of rows) {
       expect([
         'payment.confirmed',
         'payment.failed',
         'booking.cancelled',
+        'gateway_fee.created',
       ]).toContain(row.action);
     }
     expect(

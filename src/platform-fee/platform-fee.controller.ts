@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  ForbiddenException,
   Get,
   Param,
   ParseUUIDPipe,
@@ -29,7 +30,9 @@ import {
 } from 'src/dto/platform-fee.dto';
 import { REALM } from 'src/enums/realm.enum';
 import { ROLE } from 'src/enums/role.enum';
+import { companyScopeOf } from 'src/common/company-scope';
 import {
+  EffectiveFeeResponse,
   PlatformFeeResponse,
   PlatformFeeService,
 } from './platform-fee.service';
@@ -53,6 +56,22 @@ export class PlatformFeeController {
     companyId?: string,
   ): Promise<{ data: PlatformFeeResponse[] }> {
     return { data: await this.service.findAll(companyId) };
+  }
+
+  /** A company admin sees only the fee in effect for their own company. */
+  @Get('mine')
+  @RequireAccess([REALM.TRANSPORT_COMPANY], [ROLE.COMPANY_ADMIN])
+  @ApiOperation({
+    summary: "The service fee in effect for the caller's company",
+  })
+  async findMine(
+    @CurrentUser() user: AuthUser,
+  ): Promise<{ data: EffectiveFeeResponse }> {
+    const companyId = companyScopeOf(user);
+    if (!companyId) {
+      throw new ForbiddenException('Your account is not linked to a company.');
+    }
+    return { data: await this.service.findEffective(companyId) };
   }
 
   @Post('create')

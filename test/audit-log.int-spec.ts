@@ -119,7 +119,8 @@ describe('F51: the audit log', () => {
     expect(
       await errorOf(() => prisma.$executeRaw`DELETE FROM audit_logs`),
     ).toContain('audit_logs is append-only: DELETE is not allowed');
-    expect(await prisma.auditLog.count()).toBe(3);
+    // the three above and the Chapa fee the gateway_fees migration seeded
+    expect(await prisma.auditLog.count()).toBe(4);
   });
 
   it('an entry is written with its action or not at all', async () => {
@@ -143,11 +144,13 @@ describe('F51: the audit log', () => {
 
   it('the super admin reads every company, newest first, or one company', async () => {
     const all = await service.list(superAdmin, query({}));
-    expect(all.meta.totalItems).toBe(3);
+    expect(all.meta.totalItems).toBe(4);
     expect(all.data.map((r) => r.action)).toEqual([
       'payment.confirmed',
       'trip.cancelled',
       'company.status_changed',
+      // seeded by the gateway_fees migration, before the entries above
+      'gateway_fee.created',
     ]);
     const onlyB = await service.list(
       superAdmin,

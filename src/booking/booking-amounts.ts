@@ -79,3 +79,30 @@ export function seatCommission(
       : money(setting.value);
   return Prisma.Decimal.min(amount, money(fare));
 }
+
+/** A gateway's processing fee (gateway_fees): percent of the amount paid, or ETB per payment. */
+export interface GatewayFeeSetting {
+  type: CommissionType;
+  value: Prisma.Decimal;
+}
+
+/**
+ * The payment gateway's processing fee, which the gateway adds on top of the
+ * booking total when the customer pays it (Chapa's merchant setting in use).
+ * Decisions 2026-12-28/29: shown at checkout from the gateway's enabled
+ * gateway_fees row (Chapa seeded at 2.5 %, the rate seen on real payments);
+ * no gateway quotes it before payment. A percentage is of the booking total,
+ * rounded to 0.01 ETB half-up; a fixed fee is ETB per payment, not per seat.
+ * Display only: the booking total, commission and payout do not include it,
+ * and the fee Chapa actually took is in its verify answer (service_fee).
+ */
+export function gatewayCharge(
+  total: Prisma.Decimal,
+  setting: GatewayFeeSetting,
+) {
+  const fee =
+    setting.type === CommissionType.percentage
+      ? money(total.mul(setting.value).div(100))
+      : money(setting.value);
+  return { fee, charged: total.add(fee) };
+}

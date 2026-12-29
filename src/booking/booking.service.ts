@@ -55,9 +55,11 @@ import { toTierResponse } from 'src/cancellation-policy/cancellation-policy.serv
 import { LockedSeat, SeatInventoryService, Tx } from './seat-inventory.service';
 import { drawTicketNumber, pickTicketNumbers } from './ticket-number';
 import { activeQrToken, drawBoardingToken } from './boarding-token';
+import { enabledGatewayFee } from 'src/gateway-fee/gateway-fee-rate';
 import {
   ServiceFee,
   bookingAmounts,
+  gatewayCharge,
   seatAmounts,
   seatCommission,
   type CommissionSetting,
@@ -161,6 +163,23 @@ export function chapaResult(
   }
   if (CHAPA_FAILED.has(verification.status)) return { kind: 'failed' };
   return { kind: 'pending' };
+}
+
+/**
+ * Chapa's service fee (cents) in ETB for payments.gatewayFee. None, not
+ * positive, or too large for the decimal(10,2) column: undefined, so a strange
+ * answer never stops the confirmation.
+ */
+export function chapaServiceFee(
+  cents: number | null | undefined,
+): Prisma.Decimal | undefined {
+  if (typeof cents !== 'number' || !Number.isFinite(cents) || cents <= 0) {
+    return undefined;
+  }
+  const fee = new Prisma.Decimal(cents)
+    .div(100)
+    .toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
+  return fee.isZero() || fee.greaterThan('99999999.99') ? undefined : fee;
 }
 
 /** The setting that holds each gateway's return address. */
@@ -601,6 +620,8 @@ export class BookingService {
       trip.baseFare,
       await this.findServiceFee(trip.companyId),
     );
+    const gateway = paymentGateway();
+    const gatewayFee = await enabledGatewayFee(this.prisma, gateway);
     return {
       ...formatPublicTrip(trip),
       bookable: problem === null,
@@ -609,6 +630,14 @@ export class BookingService {
         fare: formatDecimal(seat.fare),
         platformFee: formatDecimal(seat.platformFee),
         total: formatDecimal(seat.total),
+        // The gateway a booking would pay through now, and the processing fee
+        // it adds on top (its enabled gateway_fees row; none: null), so the
+        // seat page can estimate it for the seats chosen (decisions
+        // 2026-12-29). percentage: of the booking total; fixed: ETB per
+        // payment. Display only.
+        gateway,
+        gatewayFeeType: gatewayFee?.type ?? null,
+        gatewayFeeValue: gatewayFee ? formatDecimal(gatewayFee.value) : null,
       },
     };
   }
@@ -838,10 +867,10 @@ export class BookingService {
    * F28 (user decisions): a signed-in passenger is the booker and payer, with
    * the account's name and phone as the contact; the booking is `self` when its
    * only passenger is that user (their phone, or none), otherwise `proxy`. A
-   * guest books with the contact details given; every passenger must have the
-   * contact phone or none, since only registered users may book for other
-   * people (BR08, PB01). A sale (F31) books for the customer given, on the
-   * sales person's own company's trips, and passengers may have their own phones.
+   * guest books with the contact details given; a passenger may have their own
+   * phone or none (user decision 2026-12-28, relaxing BR08). A sale (F31)
+   * books for the customer given, on the sales person's own company's trips,
+   * and passengers may have their own phones.
    */
   async createBooking(
     data: CreateBookingDTO,
@@ -922,13 +951,12 @@ export class BookingService {
     const forOthers = passengerPhones.some(
       (phone) => phone !== null && phone !== contactPhone,
     );
-    if (!account && !sale && forOthers) {
-      throw new BadRequestException(
-        "Sign in to book for other people. Without an account, each passenger's phone must be the contact phone or left empty.",
-      );
-    }
+    // User decision 2026-12-28 (relaxes BR08 for guests): a guest may give
+    // each passenger's own phone; a passenger without one is told through the
+    // contact phone. A guest booking is proxy only when some passenger has a
+    // phone of their own, so they are told who booked for them (PB07).
     const bookingType =
-      (account || sale) && (data.passengers.length > 1 || forOthers)
+      forOthers || ((account || sale) && data.passengers.length > 1)
         ? BookingType.PROXY
         : BookingType.SELF;
 
@@ -950,7 +978,7 @@ export class BookingService {
     // sales included, goes through the configured gateway (user decision
     // 2026-12-28).
     const gateway = paymentGateway();
-    
+
     const redirectUrl = cash ? null : paymentReturnUrl(gateway);
     if (!cash && !redirectUrl) {
       this.logger.error(
@@ -1447,6 +1475,15 @@ export class BookingService {
       booking = (await this.readBookingStatus(id)) ?? booking;
     }
 
+    const gateway = gatewayOf(booking.payments[0]?.paymentMetadata);
+    // Estimated from the gateway's enabled fee (gateway_fees): the gateway
+    // adds it on top; shown before paying. No enabled fee, or cash: none.
+    const rate =
+      gateway === 'chapa' || gateway === 'starpay'
+        ? await enabledGatewayFee(this.prisma, gateway)
+        : null;
+    const charge = rate ? gatewayCharge(booking.totalAmount, rate) : null;
+
     return {
       id: booking.id,
       bookingReference: booking.bookingReference,
@@ -1456,7 +1493,11 @@ export class BookingService {
       platformFee: formatDecimal(booking.platformFee),
       totalAmount: formatDecimal(booking.totalAmount),
       tripId: booking.tripId,
-      paymentGateway: gatewayOf(booking.payments[0]?.paymentMetadata),
+      paymentGateway: gateway,
+      gatewayFee: charge ? formatDecimal(charge.fee) : null,
+      gatewayTotal: charge ? formatDecimal(charge.charged) : null,
+      gatewayFeeType: rate?.type ?? null,
+      gatewayFeeValue: rate ? formatDecimal(rate.value) : null,
       trip: {
         company: booking.trip.company.name,
         origin: booking.trip.originCity.cityName,
@@ -1630,7 +1671,14 @@ export class BookingService {
       if (!locked) return 'unmatched' as const;
 
       if (result.kind === 'paid') {
-        return this.applyPaidCallback(tx, locked, outbox, undefined, 'chapa');
+        return this.applyPaidCallback(
+          tx,
+          locked,
+          outbox,
+          undefined,
+          'chapa',
+          chapaServiceFee(verification.serviceFee),
+        );
       }
       if (result.kind === 'failed') {
         return this.applyFailedCallback(tx, locked, 'chapa');
@@ -1765,6 +1813,9 @@ export class BookingService {
     // F51: a cash sale is confirmed by the sales person, not the gateway
     cashSale?: SalesContext,
     gateway: PaymentGateway = 'starpay',
+    // The fee the gateway reports it took (Chapa verify `service_fee`), kept
+    // on the payment for reconciliation; not part of any booking amount.
+    gatewayFee?: Prisma.Decimal,
   ): Promise<PaymentCallbackOutcome> {
     const notifications: PendingNotification[] = [];
     // Idempotent: a repeated PAID callback changes nothing and sends nothing.
@@ -1855,6 +1906,7 @@ export class BookingService {
 
     await this.closePayment(tx, booking.id, DbPaymentStatus.completed, {
       paymentCompletedAt: new Date(),
+      ...(gatewayFee ? { gatewayFee } : {}),
     });
 
     await this.recordCommission(
