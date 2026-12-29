@@ -738,6 +738,7 @@ export class AuthService {
     firstName: string;
     lastName: string;
     password: string;
+    email?: string;
   }): Promise<{ accessToken: string; refreshToken: string }> {
     const phone = normalizeEthiopianPhone(String(input.phone ?? ''));
     const otpKey = registerOtpKey(phone);
@@ -769,12 +770,15 @@ export class AuthService {
       input.password,
       await bcrypt.genSalt(),
     );
+    // Optional (FR01): only when given, so a claimed user keeps any email it has.
+    const email = input.email?.trim().toLowerCase();
     const data = {
       firstName: input.firstName.trim(),
       lastName: input.lastName.trim(),
       password: hashedPassword,
       passwordHistory: [hashedPassword],
       passwordSet: true,
+      ...(email ? { email } : {}),
     };
 
     const claim = async (): Promise<User> => {

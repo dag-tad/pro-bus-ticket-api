@@ -2027,6 +2027,36 @@ describe('F28: passenger sign-up with an SMS code; claims the passwordless user 
     expect(mockedSendSMS.mock.calls).toEqual([['0988000001', ALREADY]]);
   });
 
+  it('an optional email is kept (trimmed, lower case); none keeps what the user had', async () => {
+    await s.auth.registerRequest('0988000011');
+    await confirm('0988000011', redis.store.get(codeKey('0988000011'))!, {
+      email: '  Abebe.K@Example.COM ',
+    });
+    expect(
+      (
+        await prisma.user.findUniqueOrThrow({
+          where: { phone: '0988000011' },
+        })
+      ).email,
+    ).toBe('abebe.k@example.com');
+
+    const guest = await prisma.user.create({
+      data: {
+        firstName: 'Guest',
+        lastName: 'Mail',
+        phone: '0988000012',
+        email: 'kept@example.com',
+        role: 'PASSANGER',
+        realm: 'PASSANGER',
+      },
+    });
+    await s.auth.registerRequest('0988000012');
+    await confirm('0988000012', redis.store.get(codeKey('0988000012'))!);
+    expect(
+      (await prisma.user.findUniqueOrThrow({ where: { id: guest.id } })).email,
+    ).toBe('kept@example.com');
+  });
+
   it('the passwordless passenger user made at booking (F26) is taken over, keeping its id', async () => {
     const guest = await prisma.user.create({
       data: {

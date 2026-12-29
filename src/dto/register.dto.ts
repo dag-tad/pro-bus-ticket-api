@@ -1,6 +1,8 @@
 import { ApiProperty } from '@nestjs/swagger';
 import {
+  IsEmail,
   IsNotEmpty,
+  IsOptional,
   IsString,
   Matches,
   MaxLength,
@@ -38,6 +40,16 @@ export class RegisterConfirmDto extends RegisterRequestDto {
   @IsNotEmpty()
   @MaxLength(100)
   lastName: string;
+
+  @ApiProperty({
+    description: 'Optional (FR01); kept only when given',
+    example: 'abebe@example.com',
+    required: false,
+  })
+  @IsOptional()
+  @IsEmail()
+  @MaxLength(254)
+  email?: string;
 
   @ApiProperty({ example: 'password' })
   @IsString()
