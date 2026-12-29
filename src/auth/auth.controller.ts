@@ -23,8 +23,23 @@ import { RegisterConfirmDto, RegisterRequestDto } from '../dto/register.dto';
 import { ApiBody, ApiOperation, ApiResponse } from '@nestjs/swagger';
 import type { Response } from 'express';
 import { RequireAccess } from 'src/decorators/access.decorator';
-import { type AuthUser, CurrentUser } from 'src/decorators/current-user.decorator';
+import {
+  type AuthUser,
+  CurrentUser,
+} from 'src/decorators/current-user.decorator';
 import type { User } from 'src/generated/prisma/client';
+
+/** A mobile sign-in that started a session. */
+type MobileTokens = {
+  status: 'signed-in';
+  accessToken: string;
+  refreshToken: string;
+};
+
+/** A mobile sign-in: a session, or a code to send to /auth/mobile/verify-otp. */
+type MobileSignIn =
+  | MobileTokens
+  | { status: 'code-required'; otpToken: string };
 
 const sameSite: 'lax' | 'none' =
   process.env.NODE_ENV === 'development' ? 'lax' : 'none';
@@ -162,10 +177,82 @@ export class AuthController {
   @AllowPendingPassword()
   @RequireAccess(['*'], ['*'])
   async logout(
-    @CurrentUser('userId') userId: string,
+    @CurrentUser() user: AuthUser,
   ): Promise<{ message: string } | HttpException> {
+    // Ends only this device's session (sessions.ts).
+    return await this.authService.logout(user.userId, user.sid);
+  }
 
-    return await this.authService.logout(userId);
+  /*
+   * The mobile app's sign-in routes. They do what the routes above do, but
+   * return the tokens in the body instead of cookies: the app keeps them in
+   * the device's secure storage and sends them as Authorization: Bearer.
+   * It renews with POST /auth/refresh-token (Bearer refresh token) and signs
+   * out with POST /auth/logout (Bearer access token).
+   */
+
+  @Post('mobile/login')
+  @ApiOperation({
+    summary:
+      'Mobile sign-in: tokens in the body, or an OTP token when a code is required',
+  })
+  async mobileLogin(@Body() loginDTO: LoginDTO): Promise<MobileSignIn> {
+    // Refusals are thrown (401/429/503); a returned result is a success.
+    const result = await this.authService.login(loginDTO);
+
+    // 2FA (F17): the OTP token is accepted only by /auth/mobile/verify-otp.
+    if ('otpToken' in result) {
+      return { status: 'code-required', otpToken: result.otpToken };
+    }
+    return {
+      status: 'signed-in',
+      accessToken: result.accessToken,
+      refreshToken: result.refreshToken,
+    };
+  }
+
+  @Post('mobile/verify-otp')
+  @UseGuards(OTPVerifyJWTGuard)
+  @ApiOperation({
+    summary: 'Mobile 2FA code (Bearer OTP token): tokens in the body',
+  })
+  async mobileVerifyOTP(
+    @Body() otpDto: VerifyOtpDTO,
+    @CurrentUser('userId') userId: string,
+  ): Promise<MobileTokens> {
+    const tokens = await this.authService.verifyOTP(userId, otpDto.otp);
+    return { status: 'signed-in', ...tokens };
+  }
+
+  @Post('mobile/register/confirm')
+  @ApiOperation({
+    summary: 'Mobile passenger sign-up, step 2: tokens in the body (F28)',
+  })
+  async mobileRegisterConfirm(
+    @Body() body: RegisterConfirmDto,
+  ): Promise<MobileTokens> {
+    const tokens = await this.authService.registerConfirm(body);
+    return { status: 'signed-in', ...tokens };
+  }
+
+  @Post('mobile/change-password')
+  @UseGuards(AccessTokenJWTGuard)
+  @AllowPendingPassword()
+  @RequireAccess(['*'], ['*'])
+  @ApiOperation({
+    summary:
+      'Mobile password change: ends every session; tokens for a new one in the body',
+  })
+  async mobileChangePassword(
+    @Body() changePasswordDTO: ChangePasswordDto,
+    @CurrentUser('userId') userId: string,
+  ): Promise<MobileTokens & { message: string }> {
+    const result = await this.authService.changePassword(
+      userId,
+      changePasswordDTO.currentPassword,
+      changePasswordDTO.newPassword,
+    );
+    return { status: 'signed-in', message: result.message, ...result.tokens };
   }
 
   @Post('register/request')

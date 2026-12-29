@@ -38,6 +38,7 @@ import { ExecutionContext } from '@nestjs/common';
 import { VerifyOtpDTO } from 'src/dto/verify-otp.dto';
 import { JwtStrategy } from 'src/auth/jwt-strategy';
 import { RefreshJwtStrategy } from 'src/auth/refresh-token-jwt-strategy';
+import { sessionEpochKey, sessionKey } from 'src/auth/sessions';
 import { AccessTokenJWTGuard } from 'src/auth/guard/access-token-jwt.guard';
 import { AccessGuard } from 'src/auth/guard/access.guard';
 import { ACCESS_KEY } from 'src/decorators/access.decorator';
@@ -90,6 +91,18 @@ const jwt = new JwtService({
   signOptions: { expiresIn: '1d' },
 });
 const redis = new FakeRedis();
+
+/** The user's current session epoch (sessions.ts). */
+const epochOf = (userId: string) =>
+  Number(redis.store.get(sessionEpochKey(userId)) ?? 0);
+
+/** A refresh token as AuthService signs it, for a session the test names. */
+function refreshTokenFor(sub: string, sid: string, epoch = epochOf(sub)) {
+  return jwt.sign(
+    { sub, sid, epoch, jti: randomUUID(), purpose: 'refreshToken' },
+    { secret: process.env.JWT_REFRESH_SECRET, expiresIn: '7d' },
+  );
+}
 
 // The snapshots were recorded with the TypeORM services (same scenarios, same
 // normalization); since step 4d the services run on Prisma.
@@ -204,7 +217,23 @@ function token(raw: unknown) {
   const payload = jwt.decode<Record<string, unknown>>(String(raw));
   const { iat, exp, ...rest } = payload;
   if (rest.jti) rest.jti = '<jti>';
+  if (rest.sid) rest.sid = '<sid>';
   return { ...(norm(rest) as Row), lifetime: Number(exp) - Number(iat) };
+}
+
+/** The redis key of the session (device) a refresh or access token belongs to. */
+function sessionKeyOf(raw: string): string {
+  const { sub, sid } = jwt.decode<{ sub: string; sid: string }>(raw);
+  return sessionKey(sub, sid);
+}
+
+/** The redis keys of a user's sessions (one per device). */
+function sessionKeysOf(
+  redis: { store: Map<string, unknown> },
+  userId: string,
+): string[] {
+  const prefix = `auth:refreshToken:user:${userId}:session:`;
+  return [...redis.store.keys()].filter((k) => k.startsWith(prefix));
 }
 
 function page(over: Partial<PaginationDto> = {}): PaginationDto {
@@ -742,14 +771,18 @@ describe('AuthService login', () => {
       accessToken: token(result.accessToken),
       refreshToken: token(result.refreshToken),
     }).toMatchSnapshot();
-    expect(redis.store.get(`auth:refreshToken:user:${ids.companyAdmin}`)).toBe(
+    expect(redis.store.get(sessionKeyOf(result.refreshToken))).toBe(
       result.refreshToken,
+    );
+    // both tokens name the same session
+    expect(sessionKeyOf(result.accessToken)).toBe(
+      sessionKeyOf(result.refreshToken),
     );
     expect(redis.store.has('auth:login-failures:phone:0911000001')).toBe(false);
   });
 
   it('success with 2FA: only an OTP token, no session (F17)', async () => {
-    redis.store.delete(`auth:refreshToken:user:${ids.twofa}`);
+    for (const k of sessionKeysOf(redis, ids.twofa)) redis.store.delete(k);
     mockedSendSMS.mockClear();
     const result = (await s.auth.login({
       phone: '0911000006',
@@ -769,8 +802,7 @@ describe('AuthService login', () => {
     });
     // the code is in the message and in redis; no refresh token yet
     expect(message).toContain(redis.store.get(`auth:otp:user:${ids.twofa}`));
-    expect(redis.store.has(`auth:refreshToken:user:${ids.twofa}`)).toBe(false);
-    expect(redis.store.has(`auth:accessToken:user:${ids.twofa}`)).toBe(false);
+    expect(sessionKeysOf(redis, ids.twofa)).toEqual([]);
   });
 
   it('2FA: the SMS fails, the login fails and no code is kept (F17)', async () => {
@@ -813,7 +845,7 @@ describe('AuthService login', () => {
       purpose: 'refreshToken',
       lifetime: 604800,
     });
-    expect(redis.store.get(`auth:refreshToken:user:${ids.twofa}`)).toBe(
+    expect(redis.store.get(sessionKeyOf(tokens.refreshToken))).toBe(
       tokens.refreshToken,
     );
     for (const key of [
@@ -945,8 +977,9 @@ describe('AuthService tokens and passwords', () => {
     expect(
       await settle(() => s.auth.refreshToken(randomUUID(), 'any')),
     ).toMatchSnapshot();
-    redis.store.set(`auth:refreshToken:user:${ids.admin}`, 'current-admin');
-    const result = (await s.auth.refreshToken(ids.admin, 'current-admin')) as {
+    const current = refreshTokenFor(ids.admin, 'admin-device');
+    redis.store.set(sessionKey(ids.admin, 'admin-device'), current);
+    const result = (await s.auth.refreshToken(ids.admin, current)) as {
       accessToken: string;
       refreshToken: string;
     };
@@ -954,8 +987,12 @@ describe('AuthService tokens and passwords', () => {
       accessToken: token(result.accessToken),
       refreshToken: token(result.refreshToken),
     }).toMatchSnapshot();
-    expect(redis.store.get(`auth:refreshToken:user:${ids.admin}`)).toBe(
+    // rotated within the same session
+    expect(redis.store.get(sessionKey(ids.admin, 'admin-device'))).toBe(
       result.refreshToken,
+    );
+    expect(jwt.decode<{ sid: string }>(result.accessToken).sid).toBe(
+      'admin-device',
     );
   });
 
@@ -1034,7 +1071,9 @@ describe('AuthService tokens and passwords', () => {
       status: 400,
       message: 'You cannot reuse an old password',
     });
-    redis.store.set(`auth:refreshToken:user:${ids.resetuser}`, 'session');
+    const device = refreshTokenFor(ids.resetuser, 'reset-device');
+    redis.store.set(sessionKey(ids.resetuser, 'reset-device'), device);
+    redis.store.set(`auth:refreshToken:user:${ids.resetuser}`, 'legacy');
     expect(
       await s.auth.VerifyResetPasswordRequest('New#2', '0911000009', otp),
     ).toEqual({ message: 'your password is successfully changed' });
@@ -1050,11 +1089,24 @@ describe('AuthService tokens and passwords', () => {
     expect(redis.store.has(`auth:refreshToken:user:${ids.resetuser}`)).toBe(
       false,
     );
+    // the device's refresh token is refused: its epoch has passed
+    expect(
+      await errorOf(() => s.auth.refreshToken(ids.resetuser, device)),
+    ).toMatchObject({ error: 'UnauthorizedException', status: 401 });
   });
 
   it('logout removes the refresh token', async () => {
+    redis.store.set(sessionKey(ids.admin, 'phone'), 'x');
+    redis.store.set(sessionKey(ids.admin, 'laptop'), 'y');
+    expect(await s.auth.logout(ids.admin, 'phone')).toMatchSnapshot();
+    expect(redis.store.has(sessionKey(ids.admin, 'phone'))).toBe(false);
+    // the user's other device stays signed in
+    expect(redis.store.get(sessionKey(ids.admin, 'laptop'))).toBe('y');
+    redis.store.delete(sessionKey(ids.admin, 'laptop'));
+
+    // a token from before sessions were per device ends the legacy session
     redis.store.set(`auth:refreshToken:user:${ids.admin}`, 'x');
-    expect(await s.auth.logout(ids.admin)).toMatchSnapshot();
+    await s.auth.logout(ids.admin);
     expect(redis.store.has(`auth:refreshToken:user:${ids.admin}`)).toBe(false);
   });
 });
@@ -1661,14 +1713,16 @@ describe('F16a: user status and detail stay within the admin company', () => {
       await s.users.updateUserStatus(superAdmin, ids.sales2);
     }
     for (const key of keys) await redis.set(key, 'live');
+    const before = epochOf(ids.sales2);
     await s.users.updateUserStatus(superAdmin, ids.sales2);
     expect(await enabledOf(ids.sales2)).toBe(false);
     for (const key of keys) expect(await redis.get(key)).toBeNull();
+    // every device's refresh token is from an ended epoch
+    expect(epochOf(ids.sales2)).toBe(before + 1);
 
-    await redis.set(keys[0], 'new-login');
     await s.users.updateUserStatus(superAdmin, ids.sales2);
     expect(await enabledOf(ids.sales2)).toBe(true);
-    expect(await redis.get(keys[0])).toBe('new-login');
+    expect(epochOf(ids.sales2)).toBe(before + 1);
   });
 
   it('a company admin sees users of their own company only; others are not found', async () => {
@@ -1711,6 +1765,9 @@ describe('2FA tokens and guards (F17)', () => {
       companyId: 'c1',
       purpose: 'otp',
     });
+    await expect(
+      strategy.validate({ sub: 'u1', sid: 's1', purpose: 'accessToken' }),
+    ).resolves.toMatchObject({ userId: 'u1', sid: 's1' });
   });
 
   it('an OTP token is not an access token, and the reverse', () => {
@@ -1758,7 +1815,6 @@ describe('2FA tokens and guards (F17)', () => {
 
 describe('refresh token rotation and session revocation (F18)', () => {
   type Tokens = { accessToken: string; refreshToken: string };
-  const key = (id: string) => `auth:refreshToken:user:${id}`;
   const refused = {
     thrown: {
       error: 'UnauthorizedException',
@@ -1779,7 +1835,9 @@ describe('refresh token rotation and session revocation (F18)', () => {
       first.refreshToken,
     )) as Tokens;
     expect(second.refreshToken).not.toBe(first.refreshToken);
-    expect(redis.store.get(key(ids.companyAdmin))).toBe(second.refreshToken);
+    const session = sessionKeyOf(first.refreshToken);
+    expect(sessionKeyOf(second.refreshToken)).toBe(session);
+    expect(redis.store.get(session)).toBe(second.refreshToken);
     expect(token(second.accessToken)).toMatchObject({
       sub: '<companyAdmin>',
       purpose: 'accessToken',
@@ -1792,7 +1850,7 @@ describe('refresh token rotation and session revocation (F18)', () => {
       first.refreshToken,
     )) as Tokens;
     expect(parallel.refreshToken).toBe(second.refreshToken);
-    expect(redis.store.get(key(ids.companyAdmin))).toBe(second.refreshToken);
+    expect(redis.store.get(session)).toBe(second.refreshToken);
 
     // the next rotation: the first token is now two generations old
     const third = (await s.auth.refreshToken(
@@ -1834,23 +1892,65 @@ describe('refresh token rotation and session revocation (F18)', () => {
     )) as Tokens[];
     const issued = new Set(results.map((r) => r.refreshToken));
     expect(issued.size).toBe(1);
-    expect(redis.store.get(key(ids.companyAdmin))).toBe(
+    expect(redis.store.get(sessionKeyOf(first.refreshToken))).toBe(
       results[0].refreshToken,
     );
   });
 
-  it('after logout, a new login or a disabled account, refresh is refused', async () => {
-    const a = await login();
-    await s.auth.logout(ids.companyAdmin);
+  it('refuses a token that is forged, for another user, or without a session', async () => {
+    const first = await login();
+    // signed with the access secret instead of the refresh secret
+    const { sub, sid, epoch } = jwt.decode<{
+      sub: string;
+      sid: string;
+      epoch: number;
+    }>(first.refreshToken);
+    const forged = jwt.sign({ sub, sid, epoch, purpose: 'refreshToken' });
+    // a token issued before sessions were per device: no sid
+    const legacy = jwt.sign(
+      { sub, jti: 'j', purpose: 'refreshToken' },
+      { secret: process.env.JWT_REFRESH_SECRET },
+    );
+    redis.store.set(`auth:refreshToken:user:${sub}`, legacy);
+    for (const presented of [forged, legacy, first.accessToken]) {
+      expect(
+        await settle(() => s.auth.refreshToken(ids.companyAdmin, presented)),
+      ).toEqual(refused);
+    }
+    redis.store.delete(`auth:refreshToken:user:${sub}`);
+    // the right token presented for another user
     expect(
-      await settle(() => s.auth.refreshToken(ids.companyAdmin, a.refreshToken)),
+      await settle(() => s.auth.refreshToken(ids.admin, first.refreshToken)),
     ).toEqual(refused);
+    // the session itself is untouched
+    await expect(
+      s.auth.refreshToken(ids.companyAdmin, first.refreshToken),
+    ).resolves.toHaveProperty('accessToken');
+  });
 
-    const b = await login();
-    const c = await login();
+  it('each login is its own session: logout ends only that device', async () => {
+    const phone = await login();
+    const laptop = await login();
+    expect(sessionKeyOf(phone.refreshToken)).not.toBe(
+      sessionKeyOf(laptop.refreshToken),
+    );
+    // a new login leaves the other device signed in
+    await expect(
+      s.auth.refreshToken(ids.companyAdmin, phone.refreshToken),
+    ).resolves.toHaveProperty('accessToken');
+
+    const sid = jwt.decode<{ sid: string }>(laptop.accessToken).sid;
+    await s.auth.logout(ids.companyAdmin, sid);
     expect(
-      await settle(() => s.auth.refreshToken(ids.companyAdmin, b.refreshToken)),
+      await settle(() =>
+        s.auth.refreshToken(ids.companyAdmin, laptop.refreshToken),
+      ),
     ).toEqual(refused);
+    expect(redis.store.has(sessionKeyOf(phone.refreshToken))).toBe(true);
+  });
+
+  it('after a disabled account, refresh is refused', async () => {
+    const c = await login();
 
     await prisma.user.update({
       where: { id: ids.companyAdmin },
@@ -1862,7 +1962,7 @@ describe('refresh token rotation and session revocation (F18)', () => {
           s.auth.refreshToken(ids.companyAdmin, c.refreshToken),
         ),
       ).toEqual(refused);
-      expect(redis.store.has(key(ids.companyAdmin))).toBe(false);
+      expect(redis.store.has(sessionKeyOf(c.refreshToken))).toBe(false);
     } finally {
       await prisma.user.update({
         where: { id: ids.companyAdmin },
@@ -1871,8 +1971,9 @@ describe('refresh token rotation and session revocation (F18)', () => {
     }
   });
 
-  it('changePassword ends the old session and starts a new one', async () => {
+  it('changePassword ends every session and starts a new one', async () => {
     const before = await login();
+    const otherDevice = await login();
     redis.store.set(`auth:otp:user:${ids.companyAdmin}`, '123456');
     const result = (await s.auth.changePassword(
       ids.companyAdmin,
@@ -1885,15 +1986,17 @@ describe('refresh token rotation and session revocation (F18)', () => {
       purpose: 'accessToken',
       passwordSet: true,
     });
-    expect(redis.store.get(key(ids.companyAdmin))).toBe(
+    expect(redis.store.get(sessionKeyOf(result.tokens.refreshToken))).toBe(
       result.tokens.refreshToken,
     );
     expect(redis.store.has(`auth:otp:user:${ids.companyAdmin}`)).toBe(false);
-    expect(
-      await settle(() =>
-        s.auth.refreshToken(ids.companyAdmin, before.refreshToken),
-      ),
-    ).toEqual(refused);
+    for (const old of [before, otherDevice]) {
+      expect(
+        await settle(() =>
+          s.auth.refreshToken(ids.companyAdmin, old.refreshToken),
+        ),
+      ).toEqual(refused);
+    }
     await expect(
       s.auth.refreshToken(ids.companyAdmin, result.tokens.refreshToken),
     ).resolves.toHaveProperty('accessToken');
@@ -2015,7 +2118,7 @@ describe('F28: passenger sign-up with an SMS code; claims the passwordless user 
     });
     expect(await bcrypt.compare('secret-1', user.password!)).toBe(true);
     expect(user.passwordHistory).toEqual([user.password]);
-    expect(redis.store.get(`auth:refreshToken:user:${user.id}`)).toBe(
+    expect(redis.store.get(sessionKeyOf(tokens.refreshToken))).toBe(
       tokens.refreshToken,
     );
 
@@ -2181,6 +2284,7 @@ describe('F53: minimal token claims and the first password change enforced by th
         'purpose',
         'realm',
         'role',
+        'sid',
         'sub',
       ]);
     }
@@ -2403,12 +2507,14 @@ describe('AuthService login: phone spellings', () => {
     const failures = 'auth:login-failures:phone:0922000777';
     try {
       for (const phone of ['0922000777', '+251922000777', ' 0922000777 ']) {
-        redis.store.delete(`auth:refreshToken:user:${plusId}`);
         const result = (await s.auth.login({
           phone,
           password: PASSWORDS.current,
         })) as { refreshToken: string };
-        expect(redis.store.get(`auth:refreshToken:user:${plusId}`)).toBe(
+        expect(jwt.decode<{ sub: string }>(result.refreshToken).sub).toBe(
+          plusId,
+        );
+        expect(redis.store.get(sessionKeyOf(result.refreshToken))).toBe(
           result.refreshToken,
         );
       }
@@ -2417,7 +2523,10 @@ describe('AuthService login: phone spellings', () => {
         phone: '+251922000778',
         password: PASSWORDS.current,
       })) as { refreshToken: string };
-      expect(redis.store.get(`auth:refreshToken:user:${localId}`)).toBe(
+      expect(jwt.decode<{ sub: string }>(result.refreshToken).sub).toBe(
+        localId,
+      );
+      expect(redis.store.get(sessionKeyOf(result.refreshToken))).toBe(
         result.refreshToken,
       );
 
@@ -2433,10 +2542,9 @@ describe('AuthService login: phone spellings', () => {
       );
     } finally {
       redis.store.delete(failures);
-      redis.store.delete(`auth:refreshToken:user:${plusId}`);
-      redis.store.delete(`auth:refreshToken:user:${localId}`);
-      redis.store.delete(`auth:accessToken:user:${plusId}`);
-      redis.store.delete(`auth:accessToken:user:${localId}`);
+      for (const id of [plusId, localId]) {
+        for (const k of sessionKeysOf(redis, id)) redis.store.delete(k);
+      }
       await prisma.user.deleteMany({
         where: { id: { in: [plusId, localId] } },
       });
@@ -2555,7 +2663,7 @@ describe('AuthService getMe: the profile page extras', () => {
     });
     await prisma.city.deleteMany({ where: { id: { in: [p.cityA, p.cityB] } } });
     for (const id of [p.driver, p.conductor, p.idle]) {
-      redis.store.delete(`auth:refreshToken:user:${id}`);
+      for (const k of sessionKeysOf(redis, id)) redis.store.delete(k);
     }
     await prisma.user.deleteMany({
       where: { id: { in: [p.driver, p.conductor, p.idle] } },
@@ -2820,6 +2928,7 @@ describe('Users pages: list, cards, detail, status, duty and licence (2026-12-26
   it('account status: off ends sessions; unchanged is 409; a note alone is recorded; never your own', async () => {
     const id = await userId(p.sales);
     redis.store.set(`auth:refreshToken:user:${id}`, 'r');
+    const epoch = epochOf(id);
     const off = await s.users.setStaffStatus(
       company3Admin,
       id,
@@ -2828,6 +2937,7 @@ describe('Users pages: list, cards, detail, status, duty and licence (2026-12-26
     );
     expect(off).toMatchObject({ enabled: false, status: 'INACTIVE' });
     expect(redis.store.has(`auth:refreshToken:user:${id}`)).toBe(false);
+    expect(epochOf(id)).toBe(epoch + 1);
     expect(
       await errorOf(() => s.users.setStaffStatus(company3Admin, id, false)),
     ).toEqual({

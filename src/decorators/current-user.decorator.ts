@@ -12,6 +12,8 @@ export interface AuthUser {
   purpose: string;
   /** false until a first password is changed (F53); absent in older tokens */
   passwordSet?: boolean;
+  /** the session (device) the token belongs to (auth/sessions.ts); absent in older tokens */
+  sid?: string;
 }
 
 /**

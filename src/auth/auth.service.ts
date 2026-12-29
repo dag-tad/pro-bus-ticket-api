@@ -31,6 +31,21 @@ import {
   userCompanySelect,
   userPublicSelect,
 } from '../prisma/selects';
+import {
+  REFRESH_TTL_S,
+  currentSessionEpoch,
+  endAllSessions,
+  loginOtpKey,
+  sessionKey,
+} from './sessions';
+
+/** The claims of a refresh token (signRefreshToken). */
+type RefreshClaims = {
+  sub?: string;
+  sid?: string;
+  epoch?: number;
+  purpose?: string;
+};
 
 /**
  * The access-token claims (F53, user decision): only what authorization and the web app's
@@ -117,20 +132,17 @@ const LOGIN_OTP_TTL_S = 300;
 const LOGIN_OTP_MAX_ATTEMPTS = 5;
 const LOGIN_INVALID_CODE = 'The code is invalid or has expired.';
 
-/** Redis keys of a pending 2FA login. */
-const loginOtpKey = (userId: string) => `auth:otp:user:${userId}`;
+/** Redis keys of a pending 2FA login (the code itself: sessions.ts loginOtpKey). */
 const loginOtpAttemptsKey = (userId: string) =>
   `auth:otp-attempts:user:${userId}`;
 
 /**
- * Refresh token rotation (audit F18). Only the latest refresh token is
- * accepted. The one it replaced still works for REFRESH_GRACE_S seconds, and
- * only to get the same replacement again, so parallel refreshes with one
- * token all end with the same latest token.
+ * Refresh token rotation (audit F18), per session (sessions.ts). Only a
+ * session's latest refresh token is accepted. The one it replaced still works
+ * for REFRESH_GRACE_S seconds, and only to get the same replacement again, so
+ * parallel refreshes with one token all end with the same latest token.
  */
-const REFRESH_TTL_S = 604800;
 const REFRESH_GRACE_S = 30;
-const refreshKey = (userId: string) => `auth:refreshToken:user:${userId}`;
 const successorKey = (token: string) =>
   `auth:refreshToken:next:${createHash('sha256').update(token).digest('hex')}`;
 const REFRESH_REFUSED = 'Refresh token revoked or expired';
@@ -331,27 +343,44 @@ export class AuthService {
   }
 
   /**
-   * Issues an access and a refresh token and keeps the refresh token in Redis.
+   * Starts a new session (one device, sessions.ts): issues an access and a
+   * refresh token for a new session id and keeps the refresh token in Redis.
+   * The user's other sessions are left as they are.
    */
   private async startSession(
     user: User,
   ): Promise<{ accessToken: string; refreshToken: string }> {
     const sub = user.id;
+    const sid = randomBytes(16).toString('hex');
+    const epoch = await currentSessionEpoch(this.redis, sub);
 
-    const refreshToken = this.signRefreshToken(sub);
+    const refreshToken = this.signRefreshToken(sub, sid, epoch);
+    const accessToken = this.signAccessToken(user, sid, '10m');
 
-    const accessToken = this.jwtService.sign(
+    await this.redis.set(
+      sessionKey(sub, sid),
+      refreshToken,
+      'EX',
+      REFRESH_TTL_S,
+    );
+
+    return { accessToken, refreshToken };
+  }
+
+  private signAccessToken(
+    user: User,
+    sid: string,
+    expiresIn: '5m' | '10m',
+  ): string {
+    return this.jwtService.sign(
       {
-        sub,
+        sub: user.id,
+        sid,
         ...accessTokenClaims(user),
         purpose: 'accessToken',
       },
-      { expiresIn: '10m' },
+      { expiresIn },
     );
-
-    await this.redis.set(refreshKey(sub), refreshToken, 'EX', REFRESH_TTL_S);
-
-    return { accessToken, refreshToken };
   }
 
   async findOne(email: string): Promise<UserPublicRow> {
@@ -367,32 +396,61 @@ export class AuthService {
     return user;
   }
 
+  /** The claims of a refresh token with a valid signature, or null. */
+  private readRefreshToken(token: string): RefreshClaims | null {
+    try {
+      return this.jwtService.verify<RefreshClaims>(token, {
+        secret: process.env.JWT_REFRESH_SECRET,
+      });
+    } catch {
+      return null;
+    }
+  }
+
   /**
-   * Issues a new access token for the refresh token presented (F18). The
-   * latest token is rotated; the token it replaced gets the same replacement
-   * for REFRESH_GRACE_S seconds; any other token, or a disabled account, is
-   * refused.
+   * Issues a new access token for the refresh token presented (F18), within
+   * its session. The session's latest token is rotated; the token it replaced
+   * gets the same replacement for REFRESH_GRACE_S seconds. Any other token, a
+   * token from before the user's sessions were all ended, a token without a
+   * session (issued before 2026-12-29), or a disabled account is refused.
    */
   async refreshToken(
     id: string,
     presented: string,
   ): Promise<{ accessToken: string; refreshToken: string }> {
-    const user = await this.prisma.user.findUnique({ where: { id } });
-
-    if (!user || !user.enabled) {
-      await this.redis.del(refreshKey(id));
+    const claims = presented ? this.readRefreshToken(presented) : null;
+    const sid = claims?.sid;
+    if (
+      !claims ||
+      claims.purpose !== 'refreshToken' ||
+      claims.sub !== id ||
+      !sid ||
+      typeof claims.epoch !== 'number'
+    ) {
       throw new UnauthorizedException(REFRESH_REFUSED);
     }
 
-    const current = await this.redis.get(refreshKey(id));
-    if (!current || !presented) {
+    const user = await this.prisma.user.findUnique({ where: { id } });
+
+    if (!user || !user.enabled) {
+      await this.redis.del(sessionKey(id, sid));
+      throw new UnauthorizedException(REFRESH_REFUSED);
+    }
+
+    if (claims.epoch !== (await currentSessionEpoch(this.redis, id))) {
+      await this.redis.del(sessionKey(id, sid));
+      throw new UnauthorizedException(REFRESH_REFUSED);
+    }
+
+    const current = await this.redis.get(sessionKey(id, sid));
+    if (!current) {
       throw new UnauthorizedException(REFRESH_REFUSED);
     }
 
     let refreshToken: string | null = null;
     if (current === presented) {
       // The first request to replace this token wins; the others reuse its result.
-      const candidate = this.signRefreshToken(user.id);
+      const candidate = this.signRefreshToken(user.id, sid, claims.epoch);
       const won = await this.redis.set(
         successorKey(presented),
         candidate,
@@ -402,7 +460,7 @@ export class AuthService {
       );
       if (won) {
         await this.redis.set(
-          refreshKey(user.id),
+          sessionKey(user.id, sid),
           candidate,
           'EX',
           REFRESH_TTL_S,
@@ -421,22 +479,17 @@ export class AuthService {
       throw new UnauthorizedException(REFRESH_REFUSED);
     }
 
-    const accessToken = this.jwtService.sign(
-      {
-        sub: user.id,
-        ...accessTokenClaims(user),
-        purpose: 'accessToken',
-      },
-      { expiresIn: '5m' },
-    );
+    const accessToken = this.signAccessToken(user, sid, '5m');
 
     return { refreshToken, accessToken };
   }
 
-  private signRefreshToken(sub: string): string {
+  private signRefreshToken(sub: string, sid: string, epoch: number): string {
     return this.jwtService.sign(
       {
         sub,
+        sid,
+        epoch,
         jti: randomBytes(64).toString('hex'),
         purpose: 'refreshToken',
       },
@@ -505,12 +558,9 @@ export class AuthService {
       },
     });
 
-    // End the old session (and any pending 2FA login); start a new one.
-    await this.redis.del(
-      refreshKey(id),
-      `auth:accessToken:user:${id}`,
-      loginOtpKey(id),
-    );
+    // End every session of the user (all devices, and any pending 2FA
+    // login); start a new one for this device.
+    await endAllSessions(this.redis, id);
     const tokens = await this.startSession(updated);
 
     return { message: 'your password is successfully changed', tokens };
@@ -654,13 +704,9 @@ export class AuthService {
       },
     });
 
-    // End the user's sessions: refresh token and pending login codes. Access
-    // tokens already issued expire within 5 minutes.
-    await this.redis.del(
-      `auth:refreshToken:user:${user.id}`,
-      `auth:accessToken:user:${user.id}`,
-      `auth:otp:user:${user.id}`,
-    );
+    // End the user's sessions on every device and pending login codes. Access
+    // tokens already issued expire within 10 minutes.
+    await endAllSessions(this.redis, user.id);
 
     return { message: 'your password is successfully changed' };
   }
@@ -825,8 +871,15 @@ export class AuthService {
     return this.startSession(user);
   }
 
-  async logout(id: string): Promise<{ message: string }> {
-    await this.redis.del(`auth:refreshToken:user:${id}`);
+  /**
+   * Ends the session (device) the access token belongs to; the user's other
+   * sessions stay. A token without a session (issued before sessions were
+   * per device) ends the legacy single session.
+   */
+  async logout(id: string, sid?: string): Promise<{ message: string }> {
+    await this.redis.del(
+      sid ? sessionKey(id, sid) : `auth:refreshToken:user:${id}`,
+    );
 
     return { message: 'signed out successfully.' };
   }

@@ -3,6 +3,17 @@ import { ExtractJwt, Strategy } from 'passport-jwt';
 import { PassportStrategy } from '@nestjs/passport';
 import { ConfigService } from '@nestjs/config';
 
+/** The claims of an access or OTP token (AuthService); OTP tokens carry only sub and purpose. */
+type TokenPayload = {
+  sub: string;
+  role?: string;
+  realm?: string;
+  companyId?: string | null;
+  passwordSet?: boolean;
+  purpose?: string;
+  sid?: string;
+};
+
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy) {
   constructor(config: ConfigService) {
@@ -13,24 +24,29 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     }
 
     super({
+      // The web sends the access_token cookie; the mobile app, which keeps its
+      // tokens in the device's secure storage, sends Authorization: Bearer.
+      // The cookie is read first.
       jwtFromRequest: ExtractJwt.fromExtractors([
-        (req) => {
-          return req?.cookies?.access_token;
-        },
+        (req: { cookies?: Record<string, string> } | undefined) =>
+          req?.cookies?.access_token ?? null,
+        ExtractJwt.fromAuthHeaderAsBearerToken(),
       ]),
       secretOrKey: jwtSecret,
     });
   }
-  async validate(payload: any) {
-    return {
+  validate(payload: TokenPayload) {
+    return Promise.resolve({
       userId: payload.sub,
       role: payload.role,
       realm: payload.realm,
       companyId: payload.companyId,
       // F53: false until a first password is changed (checked by the access guards)
-      passwordSet: (payload as { passwordSet?: boolean }).passwordSet,
+      passwordSet: payload.passwordSet,
       // checked by AccessTokenJWTGuard and OTPVerifyJWTGuard (F17)
       purpose: payload.purpose,
-    };
+      // the session (device) the token belongs to (sessions.ts); ended by logout
+      sid: payload.sid,
+    });
   }
 }

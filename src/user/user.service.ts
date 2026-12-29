@@ -13,6 +13,7 @@ import { CreateUserDTO } from '../dto/create-user.dto';
 import { PaginationDto } from 'src/dto/pagination.dto';
 import { PaginatedResponse } from 'src/interfaces/paginatedResponse.interface';
 import { generateOtp } from 'src/auth/auth.service';
+import { endAllSessions } from 'src/auth/sessions';
 import { sendAndLog } from 'src/notification/outbox';
 import { UpdateUserDTO } from 'src/dto/update-user.dto';
 import { ROLE } from 'src/enums/role.enum';
@@ -259,13 +260,6 @@ function userInReach(
         target.role !== (ROLE.SUPER_ADMIN as string)))
   );
 }
-
-/** Redis keys of a user's session (see AuthService). */
-const sessionKeys = (userId: string) => [
-  `auth:refreshToken:user:${userId}`,
-  `auth:accessToken:user:${userId}`,
-  `auth:otp:user:${userId}`,
-];
 
 /**
  * A role changes only within its realm (F11): company roles among themselves;
@@ -560,7 +554,7 @@ export class UserService {
     });
 
     if (count > 0 && user.enabled) {
-      await this.redis.del(...sessionKeys(userId));
+      await endAllSessions(this.redis, userId);
     }
 
     return { generatedMaps: [], raw: [], affected: count };
@@ -817,7 +811,7 @@ export class UserService {
       return previous !== enabled;
     });
     if (changed && !enabled) {
-      await this.redis.del(...sessionKeys(id));
+      await endAllSessions(this.redis, id);
     }
     return this.staffDetail(actor, id);
   }
