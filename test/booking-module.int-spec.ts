@@ -30,6 +30,7 @@ import { SeatInventoryService } from 'src/booking/seat-inventory.service';
 import {
   BookingLookupLimiter,
   LOOKUP_LOCKED,
+  LOOKUP_MAX_FAILURES,
 } from 'src/booking/lookup-limiter';
 import Redis from 'ioredis';
 import { FakeRedis } from './support/fake-redis';
@@ -48,8 +49,15 @@ import {
   drawBookingReference,
 } from 'src/booking/booking-reference';
 import { CreateBookingDTO } from 'src/dto/create-booking.dto';
-import { SalesBookingDto } from 'src/dto/sales.dto';
-import { SalesService } from 'src/booking/sales.service';
+import { SalesBookingDto, SalesShiftCloseDto } from 'src/dto/sales.dto';
+import {
+  SalesShiftService,
+  SHIFT_ALREADY_CLOSED,
+} from 'src/booking/sales-shift.service';
+import {
+  SALES_LOOKUP_NOT_FOUND,
+  SalesService,
+} from 'src/booking/sales.service';
 import { TripChangesService } from 'src/booking/trip-changes.service';
 import { SavedPassengersService } from 'src/booking/saved-passengers.service';
 import {
@@ -3581,6 +3589,7 @@ describe('F31: sales staff sell their company trips, by StarPay or cash', () => 
         s,
         redis as unknown as Redis,
       ),
+      new BookingLookupLimiter(redis as unknown as Redis),
     );
     const now = Date.now();
     for (const [id, companyId, offset] of [
@@ -3851,6 +3860,149 @@ describe('F31: sales staff sell their company trips, by StarPay or cash', () => 
     expect((await sales.listMyBookings(asSeller2, {})).data).toEqual([]);
   });
 
+  it('my bookings carry the gateway; one booking shows its full ticket numbers, to its seller only', async () => {
+    const mine = await sales.listMyBookings(asSeller, {});
+    expect(mine.data.map((b) => b.paymentGateway)).toEqual(['cash', 'starpay']);
+    expect(mine.data[0].trip).toMatchObject({
+      origin: 'Addis Ababa',
+      destination: 'Adama',
+      busNumber: expect.any(String) as unknown as string,
+    });
+
+    const ref = mine.data[1].bookingReference;
+    const one = await sales.getMyBooking(asSeller, ref.toLowerCase());
+    expect(one).toEqual(mine.data[1]);
+    expect(one.passengers.map((p) => p.ticketNumber)).toEqual([
+      expect.stringMatching(/^\d{6}$/),
+      expect.stringMatching(/^\d{6}$/),
+    ]);
+    for (const [actor, reference] of [
+      [asSeller2, ref],
+      [{ ...asSeller, userId: seller2 }, ref],
+      [asSeller, 'BT-ZZZZZZZZ'],
+      [asSeller, 'nonsense'],
+    ] as const) {
+      expect(await failure(() => sales.getMyBooking(actor, reference))).toEqual(
+        { status: 404, message: 'Booking not found.' },
+      );
+    }
+  });
+
+  it("ticket lookup: the company's bookings by reference or number with a matching phone; numbers masked; failures limited", async () => {
+    redis.store.clear();
+    const [, sold] = (await sales.listMyBookings(asSeller, {})).data;
+    const ref = sold.bookingReference;
+    const [seat1, seat2] = sold.passengers;
+    const ending = (n: string | null) => n!.slice(-3);
+
+    // the booker's phone: every seat; masked numbers only
+    expect(
+      await sales.lookupTicket(asSeller, {
+        query: ref.toLowerCase(),
+        phone: '+251978000401',
+      }),
+    ).toEqual([
+      {
+        bookingReference: ref,
+        status: 'confirmed',
+        bookedBy: 'Counter Customer',
+        soldByYou: true,
+        trip: {
+          origin: 'Addis Ababa',
+          destination: 'Adama',
+          departureTime: expect.any(Date) as unknown as Date,
+          busNumber: expect.any(String) as unknown as string,
+        },
+        passengers: [
+          {
+            passengerName: 'Walk In 1',
+            seat: '1',
+            ticketEnding: ending(seat1.ticketNumber),
+            cancelled: false,
+            boarded: false,
+          },
+          {
+            passengerName: 'Walk In 2',
+            seat: '2',
+            ticketEnding: ending(seat2.ticketNumber),
+            cancelled: false,
+            boarded: false,
+          },
+        ],
+      },
+    ]);
+    // a passenger's own phone: their seat only; another seller of the same company sees it too
+    const colleague = { ...asSeller, userId: seller2 };
+    const own = await sales.lookupTicket(colleague, {
+      query: ref,
+      phone: '0978000411',
+    });
+    expect(
+      own.map((m) => [m.soldByYou, m.passengers.map((p) => p.seat)]),
+    ).toEqual([[false, ['2']]]);
+    // by ticket number, typed with a space
+    const number = seat2.ticketNumber!;
+    expect(
+      (
+        await sales.lookupTicket(asSeller, {
+          query: `${number.slice(0, 3)} ${number.slice(3)}`,
+          phone: '0978000411',
+        })
+      ).map((m) => [m.bookingReference, m.passengers.map((p) => p.seat)]),
+    ).toEqual([[ref, ['2']]]);
+    expect(JSON.stringify(own)).not.toContain(number);
+
+    // another company, a wrong phone, an unknown number: the same 404
+    for (const [actor, query, phone] of [
+      [asSeller2, ref, '0978000401'],
+      [asSeller, ref, '0911111111'],
+      [
+        asSeller,
+        seat1.ticketNumber === '000000' ? '000001' : '000000',
+        '0978000401',
+      ],
+    ] as const) {
+      expect(
+        await failure(() => sales.lookupTicket(actor, { query, phone })),
+      ).toEqual({ status: 404, message: SALES_LOOKUP_NOT_FOUND });
+    }
+    expect(
+      await failure(() =>
+        sales.lookupTicket(asSeller, { query: 'BT-1', phone: '0978000401' }),
+      ),
+    ).toEqual({
+      status: 400,
+      message: 'Enter a booking reference or a 6-digit ticket number.',
+    });
+    expect(
+      await failure(() =>
+        sales.lookupTicket(asSeller, {
+          query: [ref, ref],
+          phone: '0978000401',
+        }),
+      ),
+    ).toMatchObject({ status: 400 });
+
+    // F27 limits: repeated failures for one phone lock it, even for a right reference
+    redis.store.clear();
+    let last: { status?: number } = {};
+    for (let i = 0; i < LOOKUP_MAX_FAILURES; i++) {
+      last = await failure(() =>
+        sales.lookupTicket(asSeller, {
+          query: 'BT-ZZZZZZZZ',
+          phone: '0978000401',
+        }),
+      );
+    }
+    expect(last).toEqual({ status: 429, message: LOOKUP_LOCKED });
+    expect(
+      await failure(() =>
+        sales.lookupTicket(asSeller, { query: ref, phone: '0978000401' }),
+      ),
+    ).toEqual({ status: 429, message: LOOKUP_LOCKED });
+    redis.store.clear();
+  });
+
   it('dashboard: tickets sold and their fare (no service fee) by payment, for the period', async () => {
     // F36: the Ethiopian day
     const today = ethiopianDayOf(new Date());
@@ -4022,6 +4174,350 @@ describe('F31: sales staff sell their company trips, by StarPay or cash', () => 
   });
 });
 
+describe('Sales shift summary and handover; sales cancellation preview (decisions 2026-12-29)', () => {
+  const hour = 3_600_000;
+  const trip = randomUUID();
+  const sellerA = randomUUID();
+  const sellerB = randomUUID();
+  const sellerC = randomUUID();
+  const actor = (userId: string, companyId: string) => ({
+    userId,
+    role: 'SALES',
+    realm: 'TRANSPORT_COMPANY',
+    companyId,
+  });
+  const asA = actor(sellerA, ids.company1);
+  const asB = actor(sellerB, ids.company1);
+  const asC = actor(sellerC, ids.company2);
+  let cancellations: BookingCancellationService;
+  let sales: SalesService;
+  let shifts: SalesShiftService;
+  const totals = { cash: '', online: '' };
+  let cashRef = '';
+  let refund = { refundReference: '', refundAmount: '' };
+
+  const sale = (
+    payment: 'starpay' | 'cash',
+    seats: string[],
+  ): SalesBookingDto => ({
+    tripId: trip,
+    payment,
+    contactPersonName: 'Shift Customer',
+    contactPersonPhone: '0978000561',
+    passengers: seats.map((seatNumber) => ({
+      fullName: `Shift Rider ${seatNumber}`,
+      seatNumber,
+      idNumber: '',
+    })),
+  });
+  const money = (v: Prisma.Decimal | string) =>
+    new Prisma.Decimal(v).toFixed(2);
+
+  beforeAll(async () => {
+    cancellations = new BookingCancellationService(
+      prisma,
+      new SeatInventoryService(),
+      s,
+      redis as unknown as Redis,
+    );
+    sales = new SalesService(
+      prisma,
+      s,
+      cancellations,
+      new BookingLookupLimiter(redis as unknown as Redis),
+    );
+    shifts = new SalesShiftService(prisma);
+    const dep = new Date(Date.now() + 24 * hour);
+    const arr = new Date(Date.now() + 30 * hour);
+    const fleet = await fleetOf(ids.company1);
+    await prisma.$executeRaw`
+      INSERT INTO trips (id, "companyId", "routeId", "busId", "driverId", "originCityId",
+                         "originTerminalId", "destinationCityId", "destinationTerminalId",
+                         "estimatedDuration", "baseFare", "currentFare", "totalSeats",
+                         "availableSeats", "bookedSeats", status, "departureTime", "arrivalTime",
+                         "createdAt", "updatedAt")
+      VALUES (${trip}::uuid, ${ids.company1}::uuid, ${fleet.route}::uuid, ${fleet.bus}::uuid,
+              ${fleet.driver}::uuid, ${ids.cityAddis}::uuid, ${ids.terminalAddis}::uuid,
+              ${ids.cityAdama}::uuid, ${ids.terminalAdama}::uuid, 360, 500, 500, 6, 6, 0,
+              'scheduled'::trips_status_enum, ${dep}::timestamp, ${arr}::timestamp,
+              ${day(5)}::timestamp, ${day(5)}::timestamp)`;
+    for (const seatNumber of ['1', '2', '3', '4', '5', '6']) {
+      await prisma.$executeRaw`
+        INSERT INTO trip_seats ("tripId", "seatNumber", "createdAt", "updatedAt")
+        VALUES (${trip}::uuid, ${seatNumber}, ${day(5)}, ${day(5)})`;
+    }
+    await prisma.user.createMany({
+      data: [
+        [sellerA, '0978000571', ids.company1],
+        [sellerB, '0978000572', ids.company1],
+        [sellerC, '0978000573', ids.company2],
+      ].map(([id, phone, companyId]) => ({
+        id,
+        firstName: 'Shift',
+        lastName: 'Seller',
+        phone,
+        role: 'SALES' as const,
+        realm: 'TRANSPORT_COMPANY' as const,
+        companyId,
+      })),
+    });
+  });
+
+  it('starts the day empty, with no handover; a seller without a company is refused', async () => {
+    expect(await shifts.summary(asA)).toEqual({
+      date: ethiopianDayOf(new Date()),
+      tickets: 0,
+      bookings: 0,
+      cancellations: { seats: 0, refundTotal: '0.00' },
+      grossSales: '0.00',
+      netRevenue: '0.00',
+      cash: { bookings: 0, amount: '0.00' },
+      online: [],
+      cashRefunds: { count: 0, amount: '0.00' },
+      netCash: '0.00',
+      handover: null,
+    });
+    expect(
+      await errorOf(() => shifts.summary({ ...asA, companyId: null })),
+    ).toMatchObject({ status: 403 });
+  });
+
+  it("counts the seller's own cash and online sales of today, not a colleague's", async () => {
+    const cash = await sales.createBooking(asA, sale('cash', ['1', '2']));
+    cashRef = cash.booking.bookingReference;
+    mockedPost.mockImplementationOnce(() =>
+      Promise.resolve({ data: { data: { order_id: 'ORD-SHIFT-1' } } }),
+    );
+    const online = await sales.createBooking(asA, sale('starpay', ['3']));
+    await s.starpayCallback({ billRefNo: 'ORD-SHIFT-1', status: 'PAID' });
+    await sales.createBooking(asB, sale('cash', ['4']));
+    // a sale still waiting for payment is not counted
+    mockedPost.mockImplementationOnce(() =>
+      Promise.resolve({ data: { data: { order_id: 'ORD-SHIFT-2' } } }),
+    );
+    await sales.createBooking(asA, sale('starpay', ['5']));
+
+    totals.cash = money(cash.booking.totalAmount);
+    totals.online = money(online.booking.totalAmount);
+    const gross = money(new Prisma.Decimal(totals.cash).plus(totals.online));
+    expect(await shifts.summary(asA)).toMatchObject({
+      tickets: 3,
+      bookings: 2,
+      grossSales: gross,
+      netRevenue: gross,
+      cash: { bookings: 1, amount: totals.cash },
+      online: [{ gateway: 'starpay', bookings: 1, amount: totals.online }],
+      cashRefunds: { count: 0, amount: '0.00' },
+      netCash: totals.cash,
+    });
+    expect(await shifts.summary(asB)).toMatchObject({
+      tickets: 1,
+      bookings: 1,
+      online: [],
+    });
+    expect(await shifts.summary(asC)).toMatchObject({ tickets: 0 });
+  });
+
+  it('previews a cancellation: own company only, seats with names, phone ending, refund now', async () => {
+    const preview = await sales.quoteCancellation(asB, cashRef.toLowerCase());
+    expect(preview).toMatchObject({
+      bookingReference: cashRef,
+      cancellable: true,
+      reason: null,
+      paid: true,
+      status: 'confirmed',
+      customerName: 'Shift Customer',
+      contactPhoneEnding: '561',
+      seats: ['1', '2'],
+      trip: { origin: expect.any(String) as unknown as string },
+      passengers: [
+        {
+          seat: '1',
+          passengerName: 'Shift Rider 1',
+          fare: '500.00',
+          cancelled: false,
+          boarded: false,
+        },
+        {
+          seat: '2',
+          passengerName: 'Shift Rider 2',
+          fare: '500.00',
+          cancelled: false,
+          boarded: false,
+        },
+      ],
+    });
+    expect(Number(preview.refundAmount)).toBeGreaterThan(0);
+    expect(
+      await errorOf(() => sales.quoteCancellation(asC, cashRef)),
+    ).toMatchObject({ status: 404 });
+    expect(
+      await errorOf(() => sales.quoteCancellation(asA, 'BT-NOPE2345')),
+    ).toMatchObject({ status: 404 });
+
+    // an unpaid booking: shown, but not cancellable here
+    const pending = await prisma.booking.findFirstOrThrow({
+      where: { tripId: trip, status: 'pending' },
+      select: { bookingReference: true },
+    });
+    expect(
+      await sales.quoteCancellation(asA, pending.bookingReference),
+    ).toMatchObject({
+      cancellable: false,
+      paid: false,
+      reason:
+        'This booking is not paid yet. An unpaid booking is released when its payment time ends.',
+    });
+  });
+
+  it('counts the seats the seller cancelled today and the cash refunds they paid out', async () => {
+    redis.store.clear();
+    mockedSendSMS.mockClear();
+    await sales.requestCancellationCode(asA, cashRef);
+    const code = /code: (\d{6})\./.exec(
+      String(mockedSendSMS.mock.calls[0][1]),
+    )![1];
+    const result = await sales.confirmCancellation(asA, cashRef, code, ['2']);
+    refund = {
+      refundReference: result.refund!.refundReference,
+      refundAmount: result.refund!.refundAmount,
+    };
+    const gross = new Prisma.Decimal(totals.cash).plus(totals.online);
+    expect(await shifts.summary(asA)).toMatchObject({
+      // issued today: the cancelled ticket was still issued
+      tickets: 3,
+      cancellations: { seats: 1, refundTotal: refund.refundAmount },
+      grossSales: money(gross),
+      netRevenue: money(gross.minus(refund.refundAmount)),
+      cashRefunds: { count: 0, amount: '0.00' },
+    });
+    // a colleague's cancellations are not theirs
+    expect(await shifts.summary(asB)).toMatchObject({
+      cancellations: { seats: 0, refundTotal: '0.00' },
+    });
+
+    // seller B pays the refund out: it is B's cash refund
+    redis.store.clear();
+    mockedSendSMS.mockClear();
+    await cancellations.requestCollectionCode(
+      asB,
+      refund.refundReference,
+      '0978000561',
+    );
+    const payCode = /is (\d{6})\./.exec(
+      String(mockedSendSMS.mock.calls[0][1]),
+    )![1];
+    await cancellations.markRefundPaid(
+      asB,
+      refund.refundReference,
+      '0978000561',
+      payCode,
+    );
+    expect(await shifts.summary(asB)).toMatchObject({
+      cashRefunds: { count: 1, amount: refund.refundAmount },
+      netCash: money(
+        new Prisma.Decimal((await shifts.summary(asB)).cash.amount).minus(
+          refund.refundAmount,
+        ),
+      ),
+    });
+    expect(await shifts.summary(asA)).toMatchObject({
+      cashRefunds: { count: 0, amount: '0.00' },
+      netCash: totals.cash,
+    });
+  });
+
+  it('closes the day once: expected cash, variance and note saved and audited', async () => {
+    const expected = new Prisma.Decimal('2000.00').plus(totals.cash);
+    const counted = expected.minus('10.50');
+    const handover = await shifts.close(asA, {
+      openingFloat: '2000',
+      countedCash: counted.toFixed(2),
+      note: '  Handed to the afternoon desk  ',
+    });
+    expect(handover).toEqual({
+      reference: expect.stringMatching(
+        /^SHF-[A-HJKMNP-Z2-9]{8}$/,
+      ) as unknown as string,
+      date: ethiopianDayOf(new Date()),
+      openingFloat: '2000.00',
+      cashSales: totals.cash,
+      cashRefunds: '0.00',
+      expectedCash: money(expected),
+      countedCash: money(counted),
+      variance: '-10.50',
+      note: 'Handed to the afternoon desk',
+      closedAt: expect.any(Date) as unknown as Date,
+    });
+    expect((await shifts.summary(asA)).handover).toEqual(handover);
+    expect((await shifts.summary(asB)).handover).toBeNull();
+
+    expect(
+      await errorOf(() =>
+        shifts.close(asA, { openingFloat: '0', countedCash: '0' }),
+      ),
+    ).toMatchObject({ status: 409, message: SHIFT_ALREADY_CLOSED });
+    expect(
+      await prisma.salesShiftHandover.count({ where: { sellerId: sellerA } }),
+    ).toBe(1);
+
+    const audit = await prisma.auditLog.findFirstOrThrow({
+      where: { action: 'sales_shift.closed', actorId: sellerA },
+    });
+    expect(audit).toMatchObject({
+      actorRole: 'SALES',
+      entityType: 'sales_shift',
+      companyId: ids.company1,
+      details: {
+        date: ethiopianDayOf(new Date()),
+        openingFloat: '2000.00',
+        cashSales: totals.cash,
+        cashRefunds: '0.00',
+        expectedCash: money(expected),
+        countedCash: money(counted),
+        variance: '-10.50',
+        withNote: true,
+      },
+    });
+
+    // B, with a refund paid out, no note: a cash shortage of the refund
+    const b = await shifts.close(asB, {
+      openingFloat: '0.00',
+      countedCash: '0',
+    });
+    expect(b.note).toBeNull();
+    expect(b.cashRefunds).toBe(refund.refundAmount);
+    expect(b.variance).toBe(
+      money(
+        new Prisma.Decimal(0).minus(
+          new Prisma.Decimal(b.cashSales).minus(refund.refundAmount),
+        ),
+      ),
+    );
+  });
+
+  it('validates the close form: amounts in ETB with at most two decimals, a short note', async () => {
+    const check = async (body: Record<string, unknown>) =>
+      (await validate(plainToInstance(SalesShiftCloseDto, body))).map(
+        (e) => e.property,
+      );
+    expect(await check({ openingFloat: '2000.50', countedCash: '0' })).toEqual(
+      [],
+    );
+    expect(
+      await check({ openingFloat: '-1', countedCash: '1.234', note: 'x' }),
+    ).toEqual(['openingFloat', 'countedCash']);
+    expect(
+      await check({
+        openingFloat: '100000000',
+        countedCash: '01',
+        note: 'n'.repeat(201),
+      }),
+    ).toEqual(['openingFloat', 'countedCash', 'note']);
+    expect(await check({})).toEqual(['openingFloat', 'countedCash']);
+  });
+});
+
 describe('F34: only open trips of ACTIVE companies, before departure, are found and booked', () => {
   const hour = 3_600_000;
   const company3 = randomUUID();
@@ -4182,6 +4678,7 @@ describe('F34: only open trips of ACTIVE companies, before departure, are found 
         s,
         redis as unknown as Redis,
       ),
+      new BookingLookupLimiter(redis as unknown as Redis),
     );
     expect((await sales.listTrips(seller, {})).data).toEqual([]);
     expect(
@@ -8774,6 +9271,7 @@ describe('F51: the actions in this file left audit entries with the right compan
         'rating.hidden',
         'rating.unhidden',
         'refund.paid',
+        'sales_shift.closed',
         'trip.cancelled',
         'trip.completed',
         'trip.conductor_assigned',

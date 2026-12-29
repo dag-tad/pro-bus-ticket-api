@@ -11,6 +11,7 @@ import {
   IsUUID,
   Matches,
   Max,
+  MaxLength,
   Min,
 } from 'class-validator';
 import {
@@ -122,6 +123,70 @@ export class SalesDashboardQueryDto {
   @IsOptional()
   @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'to must be YYYY-MM-DD' })
   to?: string;
+}
+
+/** Quick ticket lookup (user decision 2026-12-29): reference or number, and a phone. */
+export class SalesTicketLookupQueryDto {
+  @ApiProperty({
+    description: 'A booking reference or a 6-digit ticket number',
+    example: 'BT-7KQ2M9XA',
+  })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(20)
+  query: string;
+
+  @ApiProperty({
+    description: "The passenger's or the booker's phone",
+    example: '0911687411',
+  })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(20)
+  phone: string;
+}
+
+/** ETB with at most two decimals, up to 10,000,000. */
+const CASH_AMOUNT = /^(?:0|[1-9]\d{0,7})(?:\.\d{1,2})?$/;
+
+/** Closing the day at the counter (decisions 2026-12-29). */
+export class SalesShiftCloseDto {
+  @ApiProperty({
+    description: 'Cash in the drawer when the day started (ETB)',
+    example: '2000.00',
+  })
+  @IsString()
+  @Matches(CASH_AMOUNT, {
+    message: 'openingFloat must be an amount in ETB, with at most 2 decimals',
+  })
+  openingFloat: string;
+
+  @ApiProperty({
+    description: 'Cash counted in the drawer now (ETB)',
+    example: '11430.00',
+  })
+  @IsString()
+  @Matches(CASH_AMOUNT, {
+    message: 'countedCash must be an amount in ETB, with at most 2 decimals',
+  })
+  countedCash: string;
+
+  @ApiProperty({
+    required: false,
+    example: 'Handed over to the afternoon desk',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  note?: string;
+}
+
+export class SalesCancelQuoteQueryDto {
+  @ApiProperty({ example: 'BT-7KQ2M9XA' })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(20)
+  reference: string;
 }
 
 export class SalesPageQueryDto {

@@ -205,6 +205,26 @@ export type CancellationQuote = {
   collectFrom: string;
 };
 
+/** The sales cancellation preview: the quote, with what the seller needs to see. */
+export type SalesCancellationPreview = CancellationQuote & {
+  status: string;
+  customerName: string | null;
+  contactPhoneEnding: string | null;
+  trip: {
+    origin: string;
+    destination: string;
+    departureTime: Date;
+    busNumber: string;
+  };
+  passengers: {
+    seat: string;
+    passengerName: string | null;
+    fare: string;
+    cancelled: boolean;
+    boarded: boolean;
+  }[];
+};
+
 /**
  * Cancellation by the booker and refunds collected at the company (audit F29,
  * user decisions):
@@ -544,6 +564,81 @@ export class BookingCancellationService {
       `${booking.trip.company.name} staff asked to cancel your booking ${ref}. If you agree, give them this code: ${code}. It expires in 5 minutes.`,
     );
     return { message: SALES_CANCEL_CODE_SENT };
+  }
+
+  /**
+   * What the sales person sees before asking for the code (decisions
+   * 2026-12-29): the booking on one of their company's trips, its active seats
+   * with the passenger names, the refund of cancelling it whole now, and the
+   * last digits of the contact phone the code goes to. Nothing is changed.
+   */
+  async quoteSalesCancellation(
+    seller: { companyId: string },
+    reference: string,
+  ): Promise<SalesCancellationPreview> {
+    const ref = normalizeReference(reference);
+    const booking = await this.prisma.booking.findFirst({
+      where: { bookingReference: ref, trip: { companyId: seller.companyId } },
+      select: {
+        id: true,
+        status: true,
+        contactName: true,
+        contactPhone: true,
+        trip: {
+          select: {
+            departureTime: true,
+            originCity: { select: { cityName: true } },
+            destinationCity: { select: { cityName: true } },
+            bus: { select: { busNumber: true } },
+          },
+        },
+        passengers: {
+          select: {
+            seatNumber: true,
+            cancelledAt: true,
+            isBoarded: true,
+            totalAmount: true,
+            platformFee: true,
+            passenger: { select: { fullName: true } },
+          },
+        },
+      },
+    });
+    if (!booking) {
+      throw new NotFoundException('Booking not found.');
+    }
+    const quote = await this.quote(booking.id);
+    // Only a paid booking can be cancelled here (findSellerBooking).
+    const notPaid =
+      booking.status === DbBookingStatus.pending
+        ? 'This booking is not paid yet. An unpaid booking is released when its payment time ends.'
+        : null;
+    return {
+      ...quote,
+      cancellable: quote.cancellable && !notPaid && !!booking.contactPhone,
+      reason:
+        quote.reason ??
+        notPaid ??
+        (booking.contactPhone ? null : 'This booking has no contact phone.'),
+      status: booking.status,
+      customerName: booking.contactName,
+      contactPhoneEnding: booking.contactPhone?.slice(-3) ?? null,
+      trip: {
+        origin: booking.trip.originCity.cityName,
+        destination: booking.trip.destinationCity.cityName,
+        departureTime: booking.trip.departureTime,
+        busNumber: booking.trip.bus.busNumber,
+      },
+      passengers: booking.passengers
+        .map((p) => ({
+          seat: p.seatNumber,
+          passengerName: p.passenger.fullName,
+          fare: formatDecimal(p.totalAmount.minus(p.platformFee)),
+          cancelled: p.cancelledAt !== null,
+          boarded: p.isBoarded,
+        }))
+        .sort((a, b) => bySeat(a.seat, b.seat)),
+    };
   }
 
   /** Step 2: the booker's code, then the cancellation and its refund. */

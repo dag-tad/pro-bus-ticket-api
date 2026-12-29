@@ -1,4 +1,12 @@
-import { Body, Controller, Get, Post, Query, UseGuards } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Param,
+  Post,
+  Query,
+  UseGuards,
+} from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AccessTokenJWTGuard } from 'src/auth/guard/access-token-jwt.guard';
 import { AccessGuard } from 'src/auth/guard/access.guard';
@@ -9,12 +17,16 @@ import { ROLE } from 'src/enums/role.enum';
 import {
   SalesBookingDto,
   SalesCancelConfirmDto,
+  SalesCancelQuoteQueryDto,
   SalesCancelRequestDto,
   SalesDashboardQueryDto,
   SalesPageQueryDto,
+  SalesShiftCloseDto,
+  SalesTicketLookupQueryDto,
   SalesTripQueryDto,
 } from 'src/dto/sales.dto';
 import { SalesService } from './sales.service';
+import { SalesShiftService } from './sales-shift.service';
 import type { SalesActor } from './sales.service';
 
 /** Company sales staff (audit F31): their own company only. */
@@ -24,7 +36,10 @@ import type { SalesActor } from './sales.service';
 @UseGuards(AccessTokenJWTGuard, AccessGuard)
 @RequireAccess([REALM.TRANSPORT_COMPANY], [ROLE.SALES])
 export class SalesController {
-  constructor(private readonly sales: SalesService) {}
+  constructor(
+    private readonly sales: SalesService,
+    private readonly shifts: SalesShiftService,
+  ) {}
 
   @Get('trips')
   @ApiOperation({ summary: "The company's open trips that have not departed" })
@@ -45,6 +60,39 @@ export class SalesController {
     @Body() body: SalesBookingDto,
   ) {
     return await this.sales.createBooking(actor, body);
+  }
+
+  @Get('bookings/cancel/quote')
+  @ApiOperation({
+    summary:
+      "Before cancelling: a company booking's seats and the refund now; nothing is changed",
+  })
+  async cancelQuote(
+    @CurrentUser() actor: SalesActor,
+    @Query() query: SalesCancelQuoteQueryDto,
+  ) {
+    return { data: await this.sales.quoteCancellation(actor, query.reference) };
+  }
+
+  @Get('shift')
+  @ApiOperation({
+    summary:
+      "Today's shift: sales, cancellations, cash refunds paid and the handover once closed",
+  })
+  async shift(@CurrentUser() actor: SalesActor) {
+    return { data: await this.shifts.summary(actor) };
+  }
+
+  @Post('shift/close')
+  @ApiOperation({
+    summary:
+      'Close today and hand over the cash drawer (once a day): counted vs expected cash',
+  })
+  async closeShift(
+    @CurrentUser() actor: SalesActor,
+    @Body() body: SalesShiftCloseDto,
+  ) {
+    return { data: await this.shifts.close(actor, body) };
   }
 
   @Post('bookings/cancel/request')
@@ -95,5 +143,29 @@ export class SalesController {
     @Query() query: SalesPageQueryDto,
   ) {
     return await this.sales.listMyBookings(actor, query);
+  }
+
+  @Get('bookings/:reference')
+  @ApiOperation({
+    summary:
+      'One booking the sales person made, with its full ticket numbers (issued-ticket page)',
+  })
+  async myBooking(
+    @CurrentUser() actor: SalesActor,
+    @Param('reference') reference: string,
+  ) {
+    return { data: await this.sales.getMyBooking(actor, reference) };
+  }
+
+  @Get('tickets/lookup')
+  @ApiOperation({
+    summary:
+      'Find a ticket of the company by reference or 6-digit number and a phone; numbers masked',
+  })
+  async lookupTicket(
+    @CurrentUser() actor: SalesActor,
+    @Query() query: SalesTicketLookupQueryDto,
+  ) {
+    return { data: await this.sales.lookupTicket(actor, query) };
   }
 }

@@ -482,6 +482,34 @@ model GatewayFee {
   @@map("gateway_fees")
 }
 
+/// A sales person's end-of-day cash handover (decisions 2026-12-29): the shift
+/// is the Ethiopian calendar day, one handover per seller per day. The totals
+/// are a snapshot taken when the seller closes the day; sales made after it are
+/// not in it. expectedCash = openingFloat + cashSales - cashRefunds and
+/// variance = countedCash - expectedCash (CHK_sales_shift_handovers_math).
+model SalesShiftHandover {
+  id           String           @id(map: "PK_sales_shift_handovers") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  reference    String           @unique(map: "UQ_sales_shift_handovers_reference") @db.VarChar(16)
+  sellerId     String           @db.Uuid
+  companyId    String           @db.Uuid
+  /// The Ethiopian calendar day of the shift.
+  shiftDate    DateTime         @db.Date
+  openingFloat Decimal          @db.Decimal(10, 2)
+  cashSales    Decimal          @db.Decimal(10, 2)
+  cashRefunds  Decimal          @db.Decimal(10, 2)
+  expectedCash Decimal          @db.Decimal(10, 2)
+  countedCash  Decimal          @db.Decimal(10, 2)
+  variance     Decimal          @db.Decimal(10, 2)
+  note         String?          @db.VarChar(200)
+  closedAt     DateTime         @default(now()) @db.Timestamptz(6)
+  seller       User             @relation(fields: [sellerId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_sales_shift_handovers_sellerId")
+  company      TransportCompany @relation(fields: [companyId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_sales_shift_handovers_companyId")
+
+  @@unique([sellerId, shiftDate], map: "UQ_sales_shift_handovers_seller_day")
+  @@index([companyId, shiftDate], map: "IDX_sales_shift_handovers_company_day")
+  @@map("sales_shift_handovers")
+}
+
 /// Table created outside TypeORM (no entity, not used by the code). Kept as is.
 model PlatformSetting {
   key         String   @id @db.VarChar
@@ -653,6 +681,7 @@ model TransportCompany {
   trips                   Trip[]
   users                   User[]               @relation("UserCompany")
   payments                Payment[]
+  salesShiftHandovers     SalesShiftHandover[]
 
   @@map("transport_companies")
 }
@@ -754,64 +783,65 @@ model Trip {
 }
 
 model User {
-  id                  String             @id(map: "PK_a3ffb1c0c8416b9fc6f907b7433") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
-  firstName           String             @db.VarChar
-  lastName            String             @db.VarChar
-  email               String?            @db.VarChar
-  phone               String             @unique(map: "UQ_a000cca60bcf04454e727699490") @db.VarChar
-  password            String?            @db.VarChar
-  passwordHistory     String[]           @default([])
-  passwordSet         Boolean            @default(false)
-  fanNumber           String?            @db.VarChar
-  enabled             Boolean            @default(true)
+  id                  String               @id(map: "PK_a3ffb1c0c8416b9fc6f907b7433") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  firstName           String               @db.VarChar
+  lastName            String               @db.VarChar
+  email               String?              @db.VarChar
+  phone               String               @unique(map: "UQ_a000cca60bcf04454e727699490") @db.VarChar
+  password            String?              @db.VarChar
+  passwordHistory     String[]             @default([])
+  passwordSet         Boolean              @default(false)
+  fanNumber           String?              @db.VarChar
+  enabled             Boolean              @default(true)
   lockedReason        String?
-  enable2FA           Boolean            @default(false)
-  notificationMethod  NotificationMethod @default(SMS)
+  enable2FA           Boolean              @default(false)
+  notificationMethod  NotificationMethod   @default(SMS)
   gender              Gender?
   realm               Realm
   role                Role
   profilePictureUrl   String?
-  lastLogin           DateTime?          @db.Timestamptz(6)
-  createdAt           DateTime           @default(now()) @db.Timestamptz(6)
-  updatedAt           DateTime           @default(now()) @db.Timestamptz(6)
-  createdById         String?            @db.Uuid
-  companyId           String?            @db.Uuid
+  lastLogin           DateTime?            @db.Timestamptz(6)
+  createdAt           DateTime             @default(now()) @db.Timestamptz(6)
+  updatedAt           DateTime             @default(now()) @db.Timestamptz(6)
+  createdById         String?              @db.Uuid
+  companyId           String?              @db.Uuid
   bookings            Booking[]
-  createdBookings     Booking[]          @relation("BookingCreatedBy")
-  busModels           BusModel[]         @relation("BusModelCreatedBy")
-  updatedBusModels    BusModel[]         @relation("BusModelUpdatedBy")
-  updatedBusses       Bus[]              @relation("BusUpdatedBy")
-  createdBusses       Bus[]              @relation("BusCreatedBy")
-  createdCities       City[]             @relation("CityCreatedBy")
-  updatedCities       City[]             @relation("CityUpdatedBy")
+  createdBookings     Booking[]            @relation("BookingCreatedBy")
+  busModels           BusModel[]           @relation("BusModelCreatedBy")
+  updatedBusModels    BusModel[]           @relation("BusModelUpdatedBy")
+  updatedBusses       Bus[]                @relation("BusUpdatedBy")
+  createdBusses       Bus[]                @relation("BusCreatedBy")
+  createdCities       City[]               @relation("CityCreatedBy")
+  updatedCities       City[]               @relation("CityUpdatedBy")
   uploadedDocuments   CompanyDocument[]
-  driver              Driver?            @relation("DriverUser")
-  updatedDrivers      Driver[]           @relation("DriverUpdatedBy")
-  createdDrivers      Driver[]           @relation("DriverCreatedBy")
-  createdPlatformFees PlatformFee[]      @relation("PlatformFeeCreatedBy")
-  updatedPlatformFees PlatformFee[]      @relation("PlatformFeeUpdatedBy")
-  createdGatewayFees  GatewayFee[]       @relation("GatewayFeeCreatedBy")
-  updatedGatewayFees  GatewayFee[]       @relation("GatewayFeeUpdatedBy")
+  driver              Driver?              @relation("DriverUser")
+  updatedDrivers      Driver[]             @relation("DriverUpdatedBy")
+  createdDrivers      Driver[]             @relation("DriverCreatedBy")
+  createdPlatformFees PlatformFee[]        @relation("PlatformFeeCreatedBy")
+  updatedPlatformFees PlatformFee[]        @relation("PlatformFeeUpdatedBy")
+  createdGatewayFees  GatewayFee[]         @relation("GatewayFeeCreatedBy")
+  updatedGatewayFees  GatewayFee[]         @relation("GatewayFeeUpdatedBy")
+  salesShiftHandovers SalesShiftHandover[]
   platformSettings    PlatformSetting[]
   refundRequests      Refund[]
-  payments            Payment[]          @relation("PaymentPayer")
-  savedPassengers     SavedPassenger[]   @relation("SavedPassengerOwner")
-  respondedRatings    CompanyRating[]    @relation("RatingRespondedBy")
-  hiddenRatings       CompanyRating[]    @relation("RatingHiddenBy")
-  blockedSeats        TripSeat[]         @relation("TripSeatBlockedBy")
-  broadcasts          Broadcast[]        @relation("BroadcastCreatedBy")
-  updatedRoutes       Route[]            @relation("RouteUpdatedBy")
-  createdRoutes       Route[]            @relation("RouteCreatedBy")
-  approvedCompanies   TransportCompany[] @relation("CompanyApprovedBy")
-  updatedCompanies    TransportCompany[] @relation("CompanyUpdatedBy")
-  createdCompanies    TransportCompany[] @relation("CompanyCreatedBy")
-  createdBy           User?              @relation("UserCreatedBy", fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_51d635f1d983d505fb5a2f44c52")
-  createdUsers        User[]             @relation("UserCreatedBy")
-  boardedPassengers   BookingPassenger[] @relation("BookingPassengerBoardedBy")
-  conductedTrips      Trip[]             @relation("TripConductor")
-  completedTrips      Trip[]             @relation("TripCompletedBy")
-  cancelledTrips      Trip[]             @relation("TripCancelledBy")
-  company             TransportCompany?  @relation("UserCompany", fields: [companyId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_6f9395c9037632a31107c8a9e58")
+  payments            Payment[]            @relation("PaymentPayer")
+  savedPassengers     SavedPassenger[]     @relation("SavedPassengerOwner")
+  respondedRatings    CompanyRating[]      @relation("RatingRespondedBy")
+  hiddenRatings       CompanyRating[]      @relation("RatingHiddenBy")
+  blockedSeats        TripSeat[]           @relation("TripSeatBlockedBy")
+  broadcasts          Broadcast[]          @relation("BroadcastCreatedBy")
+  updatedRoutes       Route[]              @relation("RouteUpdatedBy")
+  createdRoutes       Route[]              @relation("RouteCreatedBy")
+  approvedCompanies   TransportCompany[]   @relation("CompanyApprovedBy")
+  updatedCompanies    TransportCompany[]   @relation("CompanyUpdatedBy")
+  createdCompanies    TransportCompany[]   @relation("CompanyCreatedBy")
+  createdBy           User?                @relation("UserCreatedBy", fields: [createdById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_51d635f1d983d505fb5a2f44c52")
+  createdUsers        User[]               @relation("UserCreatedBy")
+  boardedPassengers   BookingPassenger[]   @relation("BookingPassengerBoardedBy")
+  conductedTrips      Trip[]               @relation("TripConductor")
+  completedTrips      Trip[]               @relation("TripCompletedBy")
+  cancelledTrips      Trip[]               @relation("TripCancelledBy")
+  company             TransportCompany?    @relation("UserCompany", fields: [companyId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_6f9395c9037632a31107c8a9e58")
 
   @@unique([id, companyId], map: "UQ_users_id_company")
   @@map("users")

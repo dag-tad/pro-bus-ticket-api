@@ -10,6 +10,7 @@ import { BoardingController } from './boarding.controller';
 import { BoardingService } from './boarding.service';
 import { SalesController } from './sales.controller';
 import { SalesService } from './sales.service';
+import { SalesShiftService } from './sales-shift.service';
 import { TripChangesController } from './trip-changes.controller';
 import { TripChangesService } from './trip-changes.service';
 import { SavedPassengersController } from './saved-passengers.controller';
@@ -39,6 +40,7 @@ import { GuestSessionGuard, GuestSessions } from './guest-session';
     BookingCancellationService,
     BoardingService,
     SalesService,
+    SalesShiftService,
     TripChangesService,
     SavedPassengersService,
     StarPayClient,
