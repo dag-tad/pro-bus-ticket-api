@@ -373,7 +373,7 @@ function formatPublicTrip<T extends TripPublicRow>(trip: T) {
 }
 
 /** A booking as its booker sees it (F28, PB10): getMyBookings and getMyBooking. */
-const myBookingSelect = {
+export const myBookingSelect = {
   id: true,
   bookingReference: true,
   bookingType: true,
@@ -394,6 +394,8 @@ const myBookingSelect = {
       destinationCity: { select: { cityName: true } },
       originTerminal: { select: { name: true } },
       destinationTerminal: { select: { name: true } },
+      // My bookings: the card's bus class
+      bus: { select: { model: { select: { class: true } } } },
     },
   },
   passengers: {
@@ -407,9 +409,16 @@ const myBookingSelect = {
       passenger: { select: { fullName: true, phoneNumber: true } },
     },
   },
+  // My bookings: "Paid via …"
+  payments: {
+    where: { status: DbPaymentStatus.completed },
+    select: { paymentMetadata: true },
+    orderBy: { paymentInitiatedAt: 'desc' },
+    take: 1,
+  },
 } satisfies Prisma.BookingSelect;
 
-function formatMyBooking(
+export function formatMyBooking(
   row: Prisma.BookingGetPayload<{ select: typeof myBookingSelect }>,
 ) {
   return {
@@ -423,6 +432,10 @@ function formatMyBooking(
     expiresAt: row.expiresAt,
     createdAt: row.createdAt,
     tripId: row.tripId,
+    // The gateway of the completed payment; null while unpaid.
+    paymentGateway: row.payments[0]
+      ? gatewayOf(row.payments[0].paymentMetadata)
+      : null,
     trip: {
       company: row.trip.company.name,
       origin: row.trip.originCity.cityName,
@@ -432,6 +445,7 @@ function formatMyBooking(
       departureTime: row.trip.departureTime,
       arrivalTime: row.trip.arrivalTime,
       status: row.trip.status,
+      busClass: row.trip.bus.model.class,
     },
     passengers: row.passengers
       .map((p) => ({

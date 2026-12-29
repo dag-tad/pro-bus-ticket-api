@@ -158,6 +158,54 @@ export function refundRuleFor(
 }
 
 /**
+ * What cancelling `seats` refunds under `percentage` (F29): a percentage of
+ * each seat's fare, the service fee kept; after the departure moved (F40), the
+ * full amount paid, service fee included.
+ */
+export function refundForSeats(
+  seats: { totalAmount: Prisma.Decimal; platformFee: Prisma.Decimal }[],
+  percentage: Prisma.Decimal,
+  scheduleChanged: boolean,
+): {
+  originalAmount: Prisma.Decimal;
+  refundAmount: Prisma.Decimal;
+  feeRefunded: Prisma.Decimal;
+} {
+  let originalAmount = new Prisma.Decimal(0);
+  let refundAmount = new Prisma.Decimal(0);
+  let feeRefunded = new Prisma.Decimal(0);
+  for (const p of seats) {
+    originalAmount = originalAmount.plus(p.totalAmount);
+    if (scheduleChanged) {
+      refundAmount = refundAmount.plus(p.totalAmount);
+      feeRefunded = feeRefunded.plus(p.platformFee);
+      continue;
+    }
+    refundAmount = refundAmount.plus(
+      money(p.totalAmount.minus(p.platformFee).times(percentage).div(100)),
+    );
+  }
+  return { originalAmount, refundAmount, feeRefunded };
+}
+
+/**
+ * What cancelling a whole booking now would do, without doing it: for the
+ * "Confirm cancel" box of My bookings. `cancellable` false comes with the
+ * reason the cancellation itself would give.
+ */
+export type CancellationQuote = {
+  bookingReference: string;
+  cancellable: boolean;
+  reason: string | null;
+  paid: boolean;
+  seats: string[];
+  refundPercentage: string | null;
+  originalAmount: string;
+  refundAmount: string;
+  collectFrom: string;
+};
+
+/**
  * Cancellation by the booker and refunds collected at the company (audit F29,
  * user decisions):
  * - the booker cancels the whole booking or chosen seats until departure,
@@ -260,6 +308,215 @@ export class BookingCancellationService {
       throw new UnauthorizedException(INVALID_CODE);
     }
     return this.cancel(booking.id, seats, 'sms_code');
+  }
+
+  /**
+   * My bookings, guest session (user decisions 2026-12-29): the phone was
+   * proven with an SMS code, so a booking whose contact phone it is can be
+   * cancelled without a second code. A passenger's own phone cannot (AP03).
+   */
+  async cancelByVerifiedContact(
+    reference: string,
+    phone: string,
+    seats?: string[],
+  ): Promise<CancellationResult> {
+    const booking = await this.findByContact(
+      normalizeReference(reference),
+      phone,
+    );
+    if (!booking) {
+      throw new NotFoundException('Booking not found.');
+    }
+    return this.cancel(booking.id, seats, 'sms_code');
+  }
+
+  /** The refund preview of one of the signed-in booker's bookings. */
+  async quoteOwnCancellation(
+    userId: string,
+    reference: string,
+  ): Promise<CancellationQuote> {
+    const booking = await this.prisma.booking.findFirst({
+      where: {
+        bookingReference: normalizeReference(reference),
+        bookerId: userId,
+      },
+      select: { id: true },
+    });
+    if (!booking) {
+      throw new NotFoundException('Booking not found.');
+    }
+    return this.quote(booking.id);
+  }
+
+  /** The refund preview for a guest session whose phone is the contact phone. */
+  async quoteVerifiedContactCancellation(
+    reference: string,
+    phone: string,
+  ): Promise<CancellationQuote> {
+    const booking = await this.findByContact(
+      normalizeReference(reference),
+      phone,
+    );
+    if (!booking) {
+      throw new NotFoundException('Booking not found.');
+    }
+    return this.quote(booking.id);
+  }
+
+  /**
+   * What cancelling the whole booking now would refund, with the same checks
+   * and rule as `cancel`, but nothing written. The amount can still change
+   * before the cancellation (a refund band passes); `cancel` decides.
+   */
+  private async quote(bookingId: string): Promise<CancellationQuote> {
+    const booking = await this.prisma.booking.findUniqueOrThrow({
+      where: { id: bookingId },
+      select: {
+        bookingReference: true,
+        status: true,
+        bookerId: true,
+        cancellationPolicyId: true,
+        scheduleChangedAt: true,
+        trip: {
+          select: {
+            status: true,
+            departureTime: true,
+            company: { select: { name: true } },
+          },
+        },
+        passengers: {
+          select: {
+            seatNumber: true,
+            totalAmount: true,
+            platformFee: true,
+            cancelledAt: true,
+            isBoarded: true,
+          },
+        },
+      },
+    });
+    const active = booking.passengers.filter((p) => !p.cancelledAt);
+    const seats = active.map((p) => p.seatNumber).sort(bySeat);
+    const collectFrom = booking.trip.company.name;
+    const refused = (reason: string): CancellationQuote => ({
+      bookingReference: booking.bookingReference,
+      cancellable: false,
+      reason,
+      paid: booking.status === DbBookingStatus.confirmed,
+      seats,
+      refundPercentage: null,
+      originalAmount: '0.00',
+      refundAmount: '0.00',
+      collectFrom,
+    });
+
+    const tripStatus = booking.trip.status as string as TripStatus;
+    if (
+      tripStatus === TripStatus.CANCELLED ||
+      tripStatus === TripStatus.COMPLETED
+    ) {
+      return refused(
+        'The trip was cancelled or has ended; this booking can no longer be cancelled online.',
+      );
+    }
+    const hoursLeft =
+      (booking.trip.departureTime.getTime() - Date.now()) / 3_600_000;
+    if (hoursLeft <= 0) {
+      return refused(
+        'The trip has already departed; this booking can no longer be cancelled.',
+      );
+    }
+    const boarded = active.filter((p) => p.isBoarded);
+    if (boarded.length > 0) {
+      return refused(
+        `Already boarded: seat(s) ${boarded
+          .map((p) => p.seatNumber)
+          .sort(bySeat)
+          .join(', ')}. A boarded seat can no longer be cancelled.`,
+      );
+    }
+    if (booking.status === DbBookingStatus.pending) {
+      return {
+        ...refused(''),
+        cancellable: true,
+        reason: null,
+        paid: false,
+      };
+    }
+    if (booking.status !== DbBookingStatus.confirmed) {
+      return refused(
+        booking.status === DbBookingStatus.cancelled ||
+          booking.status === DbBookingStatus.expired
+          ? 'This booking is already cancelled.'
+          : 'This booking can no longer be cancelled.',
+      );
+    }
+    if (active.length === 0) {
+      return refused('Every seat of this booking is already cancelled.');
+    }
+    if (!booking.bookerId) {
+      return refused(
+        'This booking has no booker on record; please contact the company.',
+      );
+    }
+
+    const scheduleChanged = booking.scheduleChangedAt !== null;
+    const rule = await this.refundRule(
+      this.prisma,
+      booking.cancellationPolicyId,
+      scheduleChanged,
+      hoursLeft,
+    );
+    const { originalAmount, refundAmount } = refundForSeats(
+      active,
+      rule.refundPercentage,
+      scheduleChanged,
+    );
+    return {
+      bookingReference: booking.bookingReference,
+      cancellable: true,
+      reason: null,
+      paid: true,
+      seats,
+      refundPercentage: rule.refundPercentage.toString(),
+      originalAmount: formatDecimal(originalAmount),
+      refundAmount: formatDecimal(refundAmount),
+      collectFrom,
+    };
+  }
+
+  /**
+   * The refund rule of a booking cancelled `hoursLeft` hours before departure:
+   * its company policy tiers or BR02; 100 % after a schedule change (F40).
+   */
+  private async refundRule(
+    db: Prisma.TransactionClient,
+    cancellationPolicyId: string | null,
+    scheduleChanged: boolean,
+    hoursLeft: number,
+  ): Promise<
+    Omit<RefundRule, 'rule'> & {
+      rule: RefundRule['rule'] | 'schedule_change';
+    }
+  > {
+    if (scheduleChanged) {
+      return {
+        refundPercentage: new Prisma.Decimal(100),
+        rule: 'schedule_change',
+        tierId: null,
+      };
+    }
+    const tiers = cancellationPolicyId
+      ? await db.cancellationPolicyTier.findMany({
+          where: { policy_tier_id: cancellationPolicyId },
+          select: {
+            id: true,
+            hoursBeforeDeparture: true,
+            refundPercentage: true,
+          },
+        })
+      : [];
+    return refundRuleFor(hoursLeft, tiers);
   }
 
   // ---------------------------------------------------------------- sales
@@ -676,45 +933,17 @@ export class BookingCancellationService {
       // Refund: a percentage of each seat's fare; the service fee is kept.
       // F40: after the departure moved by an hour or more, the full amount.
       const scheduleChanged = booking.scheduleChangedAt !== null;
-      const tiers =
-        !scheduleChanged && booking.cancellationPolicyId
-          ? await tx.cancellationPolicyTier.findMany({
-              where: { policy_tier_id: booking.cancellationPolicyId },
-              select: {
-                id: true,
-                hoursBeforeDeparture: true,
-                refundPercentage: true,
-              },
-            })
-          : [];
-      const rule: Omit<RefundRule, 'rule'> & {
-        rule: RefundRule['rule'] | 'schedule_change';
-      } = scheduleChanged
-        ? {
-            refundPercentage: new Prisma.Decimal(100),
-            rule: 'schedule_change',
-            tierId: null,
-          }
-        : refundRuleFor(hoursLeft, tiers);
-      let originalAmount = new Prisma.Decimal(0);
-      let refundAmount = new Prisma.Decimal(0);
-      let feeRefunded = new Prisma.Decimal(0);
-      for (const p of selected) {
-        originalAmount = originalAmount.plus(p.totalAmount);
-        if (scheduleChanged) {
-          refundAmount = refundAmount.plus(p.totalAmount);
-          feeRefunded = feeRefunded.plus(p.platformFee);
-          continue;
-        }
-        refundAmount = refundAmount.plus(
-          money(
-            p.totalAmount
-              .minus(p.platformFee)
-              .times(rule.refundPercentage)
-              .div(100),
-          ),
-        );
-      }
+      const rule = await this.refundRule(
+        tx,
+        booking.cancellationPolicyId,
+        scheduleChanged,
+        hoursLeft,
+      );
+      const { originalAmount, refundAmount, feeRefunded } = refundForSeats(
+        selected,
+        rule.refundPercentage,
+        scheduleChanged,
+      );
 
       const released = await this.seatInventory.releaseSeats(
         tx,

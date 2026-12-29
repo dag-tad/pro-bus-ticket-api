@@ -16,6 +16,9 @@ import { SavedPassengersController } from './saved-passengers.controller';
 import { SavedPassengersService } from './saved-passengers.service';
 import { StarPayClient } from './starpay.client';
 import { ChapaClient } from './chapa.client';
+import { PassengerBookingsController } from './passenger-bookings.controller';
+import { PassengerBookingsService } from './passenger-bookings.service';
+import { GuestSessionGuard, GuestSessions } from './guest-session';
 
 @Module({
   exports: [BookingService],
@@ -26,6 +29,7 @@ import { ChapaClient } from './chapa.client';
     SalesController,
     TripChangesController,
     SavedPassengersController,
+    PassengerBookingsController,
   ],
   providers: [
     BookingService,
@@ -39,6 +43,9 @@ import { ChapaClient } from './chapa.client';
     SavedPassengersService,
     StarPayClient,
     ChapaClient,
+    PassengerBookingsService,
+    GuestSessions,
+    GuestSessionGuard,
   ],
 })
 export class BookingModule {}

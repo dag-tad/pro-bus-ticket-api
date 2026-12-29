@@ -682,11 +682,13 @@ exports[`F28: guests book for themselves; signed-in passengers book for themselv
       "ticketNumber": "<ticket>",
     },
   ],
+  "paymentGateway": "starpay",
   "platformFee": "0.00",
   "status": "confirmed",
   "totalAmount": "400.00",
   "trip": {
     "arrivalTime": "<date>",
+    "busClass": "standard",
     "company": "Selam Bus",
     "departureTime": "<date>",
     "destination": "Adama",
