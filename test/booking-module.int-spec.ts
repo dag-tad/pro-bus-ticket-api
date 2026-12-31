@@ -2652,6 +2652,39 @@ describe('F29: cancellation by the booker; refunds collected at the company', ()
     });
   });
 
+  it("keeps the booker's optional reason with the cancellation, the refund and the audit", async () => {
+    const booking = await paidBooking(trips.far, [
+      { fullName: 'Bona Booker', seatNumber: '1' },
+    ]);
+    await c.cancelOwnBooking(
+      booker,
+      booking.bookingReference,
+      undefined,
+      'earlier_departure',
+    );
+    const row = await prisma.booking.findUniqueOrThrow({
+      where: { id: booking.id },
+      select: {
+        cancellationReason: true,
+        refunds: { select: { reasonDescription: true } },
+      },
+    });
+    expect(row).toEqual({
+      cancellationReason: 'Cancelled by the booker: Found an earlier departure',
+      refunds: [
+        {
+          reasonDescription:
+            'Cancelled by the booker: Found an earlier departure',
+        },
+      ],
+    });
+    const audit = await prisma.auditLog.findFirstOrThrow({
+      where: { entityId: booking.id, action: 'booking.cancelled' },
+      select: { details: true },
+    });
+    expect(audit.details).toMatchObject({ reason: 'earlier_departure' });
+  });
+
   it('by reference: a code to the contact phone, then the cancellation (5 h before: 50 %)', async () => {
     const booking = await paidBooking(trips.near, [
       { fullName: 'Bona Booker', seatNumber: '1' },
@@ -6167,6 +6200,19 @@ describe('F42: saved passengers (PB09, PR01–PR07)', () => {
       selam.id,
       (await seatsOf(first.booking.id))[1].savedPassengerId,
     ]);
+
+    // "N trips booked" counts paid bookings only (decision 2026-12-31)
+    const tripCount = async () => (await saved.get(owner, selam.id)).tripCount;
+    expect(await tripCount()).toBe(0);
+    await prisma.booking.update({
+      where: { id: first.booking.id },
+      data: { status: 'confirmed' },
+    });
+    expect(await tripCount()).toBe(1);
+    await prisma.booking.update({
+      where: { id: first.booking.id },
+      data: { status: 'pending' },
+    });
 
     // a refused booking saves nothing
     expect(

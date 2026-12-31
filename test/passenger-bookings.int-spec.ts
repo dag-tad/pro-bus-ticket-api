@@ -24,6 +24,7 @@ import { SavedPassengersService } from 'src/booking/saved-passengers.service';
 import { SeatInventoryService } from 'src/booking/seat-inventory.service';
 import { StarPayClient } from 'src/booking/starpay.client';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { PassengerProfileService } from 'src/user/passenger-profile.service';
 import { FakeRedis } from './support/fake-redis';
 import {
   resetSchemaFromMigrations,
@@ -464,8 +465,94 @@ describe('ticket resend', () => {
   });
 });
 
-describe('guest cancellation (runs last: it cancels the group booking)', () => {
-  it('previews the refund for the contact phone and the booker', async () => {
+describe('passenger profile (decisions 2026-12-31)', () => {
+  const profile = () => new PassengerProfileService(prisma);
+  const setStatus = (ref: string, status: string) =>
+    prisma.$executeRaw`UPDATE bookings SET status = ${status}::bookings_status_enum
+                       WHERE "bookingReference" = ${ref}`;
+
+  it('reads your own account; completed trips count only your own completed bookings', async () => {
+    expect(await profile().get(ids.booker)).toMatchObject({
+      firstName: 'Hana',
+      lastName: 'Contact',
+      phone: CONTACT,
+      email: null,
+      nationalId: null,
+      city: null,
+      status: 'active',
+      completedTrips: 0,
+    });
+
+    // the one-seat booking is "self"; the group booking is "proxy" (not counted)
+    await setStatus(bookings.cancelled, 'completed');
+    await setStatus(bookings.group, 'completed');
+    try {
+      expect((await profile().get(ids.booker)).completedTrips).toBe(1);
+    } finally {
+      await setStatus(bookings.cancelled, 'cancelled');
+      await setStatus(bookings.group, 'confirmed');
+    }
+  });
+
+  it('edits name, email, national ID and city, clears with null, and audits field names only', async () => {
+    const updated = await profile().update(
+      { userId: ids.booker, role: 'PASSANGER' },
+      {
+        firstName: 'Hanna',
+        email: 'hanna@x.test',
+        nationalId: 'ETH-FYD-1',
+        city: 'Adama',
+      },
+    );
+    expect(updated).toMatchObject({
+      firstName: 'Hanna',
+      lastName: 'Contact',
+      email: 'hanna@x.test',
+      nationalId: 'ETH-FYD-1',
+      city: 'Adama',
+      phone: CONTACT,
+    });
+    const audit = await prisma.auditLog.findFirstOrThrow({
+      where: { entityId: ids.booker, action: 'user.updated' },
+      orderBy: { createdAt: 'desc' },
+    });
+    expect(audit).toMatchObject({
+      actorId: ids.booker,
+      details: {
+        fields: ['city', 'email', 'firstName', 'nationalId'],
+        self: true,
+      },
+    });
+    expect(JSON.stringify(audit.details)).not.toContain('ETH-FYD-1');
+
+    const cleared = await profile().update(
+      { userId: ids.booker },
+      { firstName: 'Hana', email: null, nationalId: null, city: null },
+    );
+    expect(cleared).toMatchObject({
+      firstName: 'Hana',
+      email: null,
+      nationalId: null,
+      city: null,
+    });
+
+    expect(
+      await errorOf(() => profile().update({ userId: ids.booker }, {})),
+    ).toEqual({
+      status: 400,
+      message: 'Nothing to change.',
+    });
+    expect(await errorOf(() => profile().get(randomUUID()))).toMatchObject({
+      status: 404,
+    });
+  });
+});
+
+describe('My bookings cancellation with an SMS code (runs last: it cancels the group booking)', () => {
+  const contact = { kind: 'guest' as const, phone: '+251911500001' };
+  const rider = { kind: 'guest' as const, phone: RIDER };
+
+  it('previews the refund for the contact phone and the booker, and says where the code goes', async () => {
     const expected = {
       bookingReference: bookings.group,
       cancellable: true,
@@ -477,20 +564,31 @@ describe('guest cancellation (runs last: it cancels the group booking)', () => {
       // (500 - 20 platform fee) x 80 %, per seat
       refundAmount: '768.00',
       collectFrom: 'Selam Bus',
+      codeRecipient: 'contact',
+      codePhoneEnding: '001',
     };
     expect(
-      await cancellations.quoteVerifiedContactCancellation(
+      await cancellations.quoteMyCancellation(contact, bookings.group),
+    ).toEqual(expected);
+    expect(
+      await cancellations.quoteMyCancellation(
+        { kind: 'booker', userId: ids.booker },
         bookings.group,
-        '+251911500001',
       ),
     ).toEqual(expected);
+    // One seat of a booking with several passengers: that passenger's phone.
     expect(
-      await cancellations.quoteOwnCancellation(ids.booker, bookings.group),
-    ).toEqual(expected);
+      await cancellations.quoteMyCancellation(contact, bookings.group, ['2']),
+    ).toMatchObject({
+      seats: ['2'],
+      refundAmount: '384.00',
+      codeRecipient: 'passenger',
+      codePhoneEnding: '002',
+    });
     expect(
-      await cancellations.quoteVerifiedContactCancellation(
+      await cancellations.quoteMyCancellation(
+        { kind: 'guest', phone: CONTACT },
         bookings.cancelled,
-        CONTACT,
       ),
     ).toMatchObject({
       cancellable: false,
@@ -498,28 +596,93 @@ describe('guest cancellation (runs last: it cancels the group booking)', () => {
     });
   });
 
-  it('a passenger phone can neither preview nor cancel (AP03)', async () => {
+  it('a passenger may cancel only their own seat', async () => {
+    expect(
+      await cancellations.quoteMyCancellation(rider, bookings.group),
+    ).toMatchObject({ seats: ['2'], codeRecipient: 'passenger' });
     expect(
       await errorOf(() =>
-        cancellations.quoteVerifiedContactCancellation(bookings.group, RIDER),
+        cancellations.requestMyCancellationCode(rider, bookings.group, ['1']),
       ),
-    ).toEqual({ status: 404, message: 'Booking not found.' });
+    ).toEqual({
+      status: 403,
+      message:
+        'You can cancel only your own seat. The booker can cancel the others.',
+    });
     expect(
       await errorOf(() =>
-        cancellations.cancelByVerifiedContact(bookings.group, RIDER),
+        cancellations.quoteMyCancellation(
+          { kind: 'guest', phone: '0911500099' },
+          bookings.group,
+        ),
       ),
     ).toEqual({ status: 404, message: 'Booking not found.' });
   });
 
-  it('the contact phone cancels with the previewed refund', async () => {
-    const result = await cancellations.cancelByVerifiedContact(
+  it('refuses a cancellation without the right code, or with a code for other seats', async () => {
+    await cancellations.requestMyCancellationCode(contact, bookings.group, [
+      '2',
+    ]);
+    expect(await smsCount(1)).toBe(1);
+    expect(lastSms().phone).toBe(RIDER);
+    const seatCode = codeIn(lastSms().message);
+
+    expect(
+      await errorOf(() =>
+        cancellations.confirmMyCancellation(contact, bookings.group, '000000'),
+      ),
+    ).toEqual({ status: 401, message: 'The code is invalid or has expired.' });
+    // The code for seat 2 does not cancel the whole booking.
+    expect(
+      await errorOf(() =>
+        cancellations.confirmMyCancellation(contact, bookings.group, seatCode),
+      ),
+    ).toEqual({ status: 401, message: 'The code is invalid or has expired.' });
+    // One code request a minute per phone.
+    expect(
+      await errorOf(() =>
+        cancellations.requestMyCancellationCode(contact, bookings.group, ['2']),
+      ),
+    ).toMatchObject({ status: 429 });
+  });
+
+  it("the passenger cancels their seat with the code sent to their phone, keeping the booker's reason optional", async () => {
+    const sent = await cancellations.requestMyCancellationCode(
+      rider,
       bookings.group,
-      CONTACT,
+    );
+    expect(sent).toMatchObject({ recipient: 'passenger', phoneEnding: '002' });
+    expect(await smsCount(1)).toBe(1);
+    expect(lastSms().phone).toBe(RIDER);
+
+    const result = await cancellations.confirmMyCancellation(
+      rider,
+      bookings.group,
+      codeIn(lastSms().message),
+      undefined,
+      'change_of_plans',
+    );
+    expect(result).toMatchObject({
+      bookingStatus: 'confirmed',
+      cancelledSeats: ['2'],
+      refund: { refundAmount: '384.00', collectFrom: 'Selam Bus' },
+    });
+  });
+
+  it('the contact cancels the rest with the code sent to the contact phone', async () => {
+    await cancellations.requestMyCancellationCode(contact, bookings.group);
+    expect(await smsCount(1)).toBe(1);
+    expect(lastSms().phone).toBe(CONTACT);
+
+    const result = await cancellations.confirmMyCancellation(
+      contact,
+      bookings.group,
+      codeIn(lastSms().message),
     );
     expect(result).toMatchObject({
       bookingStatus: 'cancelled',
-      cancelledSeats: ['1', '2'],
-      refund: { refundAmount: '768.00', collectFrom: 'Selam Bus' },
+      cancelledSeats: ['1'],
+      refund: { refundAmount: '384.00', collectFrom: 'Selam Bus' },
     });
     const row = await prisma.booking.findFirstOrThrow({
       where: { bookingReference: bookings.group },

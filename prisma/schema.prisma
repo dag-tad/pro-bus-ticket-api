@@ -816,6 +816,10 @@ model User {
   realm               Realm
   role                Role
   profilePictureUrl   String?
+  /// Passenger profile (2026-12-31): the passenger's own national ID / Fayda number, optional.
+  nationalId          String?              @db.VarChar(50)
+  /// Passenger profile (2026-12-31): home city, free text, optional.
+  city                String?              @db.VarChar(100)
   lastLogin           DateTime?            @db.Timestamptz(6)
   createdAt           DateTime             @default(now()) @db.Timestamptz(6)
   updatedAt           DateTime             @default(now()) @db.Timestamptz(6)

@@ -394,14 +394,23 @@ export const myBookingSelect = {
       destinationCity: { select: { cityName: true } },
       originTerminal: { select: { name: true } },
       destinationTerminal: { select: { name: true } },
-      // My bookings: the card's bus class
-      bus: { select: { model: { select: { class: true } } } },
+      // My bookings: the card's bus class; the boarding pass's coach and
+      // plate (user decision 2026-12-31: the bus, not crew data)
+      bus: {
+        select: {
+          busNumber: true,
+          plateNumber: true,
+          model: { select: { class: true } },
+        },
+      },
     },
   },
   passengers: {
     select: {
       seatNumber: true,
       ticketNumber: true,
+      // The boarding pass's "Fare paid" for this seat
+      totalAmount: true,
       cancelledAt: true,
       isBoarded: true,
       boardingToken: true,
@@ -446,6 +455,8 @@ export function formatMyBooking(
       arrivalTime: row.trip.arrivalTime,
       status: row.trip.status,
       busClass: row.trip.bus.model.class,
+      busNumber: row.trip.bus.busNumber,
+      plateNumber: row.trip.bus.plateNumber,
     },
     passengers: row.passengers
       .map((p) => ({
@@ -453,6 +464,7 @@ export function formatMyBooking(
         phone: p.passenger.phoneNumber,
         seat: p.seatNumber,
         ticketNumber: p.ticketNumber,
+        amount: formatDecimal(p.totalAmount),
         cancelled: p.cancelledAt !== null,
         boarded: p.isBoarded,
         qrToken: activeQrToken(row.status, p),

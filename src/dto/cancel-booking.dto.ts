@@ -2,6 +2,7 @@ import { ApiProperty } from '@nestjs/swagger';
 import {
   ArrayMaxSize,
   IsArray,
+  IsIn,
   IsInt,
   IsNotEmpty,
   IsOptional,
@@ -16,6 +17,19 @@ import {
 } from 'src/common/ethiopian-phone';
 import { MAX_SEATS_PER_BOOKING } from './create-booking.dto';
 
+/**
+ * Why the booker cancels, chosen in My bookings (optional, user decision
+ * 2026-12-31). Stored in words with the cancellation, after who cancelled.
+ */
+export const CANCELLATION_REASONS = {
+  change_of_plans: 'Change of travel plans',
+  earlier_departure: 'Found an earlier departure',
+  wrong_booking: 'Booked wrong date or seat',
+  other: 'Other reason',
+} as const;
+
+export type CancellationReasonCode = keyof typeof CANCELLATION_REASONS;
+
 /** Seats to cancel (audit F29); omitted means every remaining seat. */
 export class CancelSeatsDto {
   @ApiProperty({
@@ -29,6 +43,55 @@ export class CancelSeatsDto {
   @ArrayMaxSize(MAX_SEATS_PER_BOOKING)
   @IsString({ each: true })
   seats?: string[];
+
+  @ApiProperty({
+    description: 'Why the booker cancels; optional',
+    required: false,
+    enum: Object.keys(CANCELLATION_REASONS),
+    example: 'change_of_plans',
+  })
+  @IsOptional()
+  @IsIn(Object.keys(CANCELLATION_REASONS), {
+    message: `reason must be one of: ${Object.keys(CANCELLATION_REASONS).join(', ')}`,
+  })
+  reason?: CancellationReasonCode;
+}
+
+/**
+ * My bookings cancel, step 1 (user decision 2026-12-31): the seats the code
+ * is for; omitted means every seat the caller may cancel.
+ */
+export class MyCancelCodeDto {
+  @ApiProperty({
+    description:
+      'Seat numbers to cancel; omit for every seat you may cancel (the whole booking as its contact)',
+    required: false,
+    example: ['12'],
+  })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(MAX_SEATS_PER_BOOKING)
+  @IsString({ each: true })
+  seats?: string[];
+}
+
+/** My bookings cancel, step 2: the same seats, the SMS code and an optional reason. */
+export class MyCancelDto extends CancelSeatsDto {
+  @ApiProperty({ description: 'Code received by SMS', example: '123456' })
+  @IsString()
+  @Matches(/^\d{6}$/, { message: 'code must be the 6-digit code from the SMS' })
+  code: string;
+}
+
+/** The refund preview of chosen seats: `seats=12,13`; omitted means every seat you may cancel. */
+export class MyCancelQuoteQueryDto {
+  @ApiProperty({ required: false, example: '12,13' })
+  @IsOptional()
+  @IsString()
+  @Matches(/^[^,]+(,[^,]+){0,9}$/, {
+    message: 'seats must be seat numbers separated by commas',
+  })
+  seats?: string;
 }
 
 /** Cancellation by reference, step 1 (audit F29). */

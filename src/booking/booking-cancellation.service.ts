@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Inject,
   Injectable,
   Logger,
@@ -42,6 +43,10 @@ import { BOOKING_REFERENCE_ALPHABET } from './booking-reference';
 import { SmsCodes } from './sms-codes';
 import { auditActor, type AuditActor, recordAudit } from 'src/audit/audit-log';
 import { ROLE } from 'src/enums/role.enum';
+import {
+  CANCELLATION_REASONS,
+  type CancellationReasonCode,
+} from 'src/dto/cancel-booking.dto';
 
 const TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 } as const;
 
@@ -205,6 +210,27 @@ export type CancellationQuote = {
   collectFrom: string;
 };
 
+/** Who cancels from My bookings: the signed-in booker, or a guest session's phone. */
+export type MyCanceller =
+  | { kind: 'booker'; userId: string }
+  | { kind: 'guest'; phone: string };
+
+type MyCancellationTarget = {
+  bookingId: string;
+  reference: string;
+  /** null: the whole booking. */
+  seats: string[] | null;
+  sendTo: string;
+  recipient: 'contact' | 'passenger';
+  subject: string;
+};
+
+/** The My bookings quote, with where the cancel code will go (last 3 digits only). */
+export type MyCancellationQuote = CancellationQuote & {
+  codeRecipient: 'contact' | 'passenger';
+  codePhoneEnding: string;
+};
+
 /** The sales cancellation preview: the quote, with what the seller needs to see. */
 export type SalesCancellationPreview = CancellationQuote & {
   status: string;
@@ -247,6 +273,7 @@ export class BookingCancellationService {
   private readonly cancelCodes: SmsCodes;
   private readonly collectCodes: SmsCodes;
   private readonly salesCancelCodes: SmsCodes;
+  private readonly myCancelCodes: SmsCodes;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -257,6 +284,7 @@ export class BookingCancellationService {
     this.cancelCodes = new SmsCodes(redis, 'booking:cancel');
     this.collectCodes = new SmsCodes(redis, 'refund:collect');
     this.salesCancelCodes = new SmsCodes(redis, 'booking:sales-cancel');
+    this.myCancelCodes = new SmsCodes(redis, 'booking:my-cancel');
   }
 
   // ---------------------------------------------------------------- booker
@@ -266,6 +294,7 @@ export class BookingCancellationService {
     userId: string,
     reference: string,
     seats?: string[],
+    why?: CancellationReasonCode,
   ): Promise<CancellationResult> {
     const booking = await this.prisma.booking.findFirst({
       where: {
@@ -277,9 +306,14 @@ export class BookingCancellationService {
     if (!booking) {
       throw new NotFoundException('Booking not found.');
     }
-    return this.cancel(booking.id, seats, 'account', undefined, {
-      userId,
-    });
+    return this.cancel(
+      booking.id,
+      seats,
+      'account',
+      undefined,
+      { userId },
+      why,
+    );
   }
 
   /**
@@ -330,57 +364,200 @@ export class BookingCancellationService {
     return this.cancel(booking.id, seats, 'sms_code');
   }
 
-  /**
-   * My bookings, guest session (user decisions 2026-12-29): the phone was
-   * proven with an SMS code, so a booking whose contact phone it is can be
-   * cancelled without a second code. A passenger's own phone cannot (AP03).
-   */
-  async cancelByVerifiedContact(
-    reference: string,
-    phone: string,
-    seats?: string[],
-  ): Promise<CancellationResult> {
-    const booking = await this.findByContact(
-      normalizeReference(reference),
-      phone,
-    );
-    if (!booking) {
-      throw new NotFoundException('Booking not found.');
-    }
-    return this.cancel(booking.id, seats, 'sms_code');
-  }
+  // ------------------------------------------- My bookings, with an SMS code
 
-  /** The refund preview of one of the signed-in booker's bookings. */
-  async quoteOwnCancellation(
-    userId: string,
+  /**
+   * What a My bookings caller may cancel, and where its code goes (user
+   * decisions 2026-12-31):
+   * - the booker (signed in, or a guest session on the contact phone) may
+   *   cancel the whole booking or chosen seats;
+   * - a passenger (a guest session on their own phone) may cancel only their
+   *   own seats;
+   * - the code goes to the booking's contact phone, except one seat of a
+   *   booking with several passengers: to that passenger's phone when it has
+   *   one; a passenger's own cancellation: to their phone.
+   */
+  private async resolveMyCancellation(
+    caller: MyCanceller,
     reference: string,
-  ): Promise<CancellationQuote> {
+    seats?: string[],
+  ): Promise<MyCancellationTarget> {
+    const ref = normalizeReference(reference);
+    const phones =
+      caller.kind === 'guest' ? phoneSpellings(String(caller.phone ?? '')) : [];
     const booking = await this.prisma.booking.findFirst({
-      where: {
-        bookingReference: normalizeReference(reference),
-        bookerId: userId,
+      where:
+        caller.kind === 'booker'
+          ? { bookingReference: ref, bookerId: caller.userId }
+          : {
+              bookingReference: ref,
+              OR: [
+                { contactPhone: { in: phones } },
+                {
+                  passengers: {
+                    some: { passenger: { phoneNumber: { in: phones } } },
+                  },
+                },
+              ],
+            },
+      select: {
+        id: true,
+        bookingReference: true,
+        contactPhone: true,
+        booker: { select: { phone: true } },
+        passengers: {
+          select: {
+            seatNumber: true,
+            cancelledAt: true,
+            passenger: { select: { phoneNumber: true } },
+          },
+        },
       },
-      select: { id: true },
     });
     if (!booking) {
       throw new NotFoundException('Booking not found.');
     }
-    return this.quote(booking.id);
+
+    const isContact =
+      caller.kind === 'booker' ||
+      (!!booking.contactPhone && phones.includes(booking.contactPhone));
+    const active = booking.passengers.filter((p) => !p.cancelledAt);
+    const requested =
+      seats === undefined ? null : [...new Set(seats.map(String))].sort(bySeat);
+    if (requested && requested.length === 0) {
+      throw new BadRequestException('Choose at least one seat to cancel.');
+    }
+
+    let selected: string[] | null;
+    let sendTo: string | null | undefined;
+    if (isContact) {
+      selected = requested;
+      const single =
+        active.length > 1 && requested?.length === 1
+          ? active.find((p) => p.seatNumber === requested[0])
+          : undefined;
+      sendTo =
+        single?.passenger.phoneNumber?.trim() ||
+        booking.contactPhone?.trim() ||
+        booking.booker?.phone?.trim();
+    } else {
+      const own = active.filter(
+        (p) =>
+          !!p.passenger.phoneNumber && phones.includes(p.passenger.phoneNumber),
+      );
+      if (own.length === 0) {
+        throw new ConflictException(
+          'You have no active seat in this booking to cancel.',
+        );
+      }
+      const ownSeats = own.map((p) => p.seatNumber).sort(bySeat);
+      if (requested && requested.some((s) => !ownSeats.includes(s))) {
+        throw new ForbiddenException(
+          'You can cancel only your own seat. The booker can cancel the others.',
+        );
+      }
+      selected = requested ?? ownSeats;
+      sendTo = own[0]?.passenger.phoneNumber?.trim();
+    }
+    if (!sendTo) {
+      throw new ConflictException(
+        'This booking has no phone on record for a code; please contact the company.',
+      );
+    }
+    return {
+      bookingId: booking.id,
+      reference: booking.bookingReference,
+      seats: selected,
+      sendTo,
+      recipient:
+        normalizeEthiopianPhone(sendTo) ===
+        normalizeEthiopianPhone(booking.contactPhone ?? '')
+          ? 'contact'
+          : 'passenger',
+      // A code is good only for the seats it was sent for.
+      subject: `${booking.id}:${selected ? selected.join(',') : 'all'}`,
+    };
   }
 
-  /** The refund preview for a guest session whose phone is the contact phone. */
-  async quoteVerifiedContactCancellation(
+  /** My bookings: the refund preview of the seats the caller would cancel. */
+  async quoteMyCancellation(
+    caller: MyCanceller,
     reference: string,
-    phone: string,
-  ): Promise<CancellationQuote> {
-    const booking = await this.findByContact(
-      normalizeReference(reference),
-      phone,
+    seats?: string[],
+  ): Promise<MyCancellationQuote> {
+    const target = await this.resolveMyCancellation(caller, reference, seats);
+    return {
+      ...(await this.quote(target.bookingId, target.seats ?? undefined)),
+      codeRecipient: target.recipient,
+      codePhoneEnding: target.sendTo.replace(/\D/g, '').slice(-3),
+    };
+  }
+
+  /** My bookings, step 1: a code for these seats, by SMS. */
+  async requestMyCancellationCode(
+    caller: MyCanceller,
+    reference: string,
+    seats?: string[],
+  ): Promise<{
+    message: string;
+    recipient: 'contact' | 'passenger';
+    phoneEnding: string;
+    expiresInSeconds: number;
+  }> {
+    const target = await this.resolveMyCancellation(caller, reference, seats);
+    // One spelling per number, so 09… and +2519… share the limits.
+    await this.myCancelCodes.allowRequest(
+      `phone:${normalizeEthiopianPhone(target.sendTo)}`,
     );
-    if (!booking) {
-      throw new NotFoundException('Booking not found.');
+    const code = await this.myCancelCodes.issue(target.subject);
+    const what = target.seats
+      ? `seat(s) ${target.seats.join(', ')} of booking ${target.reference}`
+      : `booking ${target.reference}`;
+    // Never throws (F09); recorded without the code (F44).
+    void sendAndLog(
+      this.prisma,
+      'code',
+      target.sendTo,
+      `Your code to cancel ${what} is ${code}. It expires in 5 minutes. Do not share it.`,
+    );
+    const phoneEnding = target.sendTo.replace(/\D/g, '').slice(-3);
+    return {
+      message: `We sent a 6-digit code to the phone ending in ${phoneEnding}.`,
+      recipient: target.recipient,
+      phoneEnding,
+      expiresInSeconds: 300,
+    };
+  }
+
+  /** My bookings, step 2: the code for exactly these seats, then the cancellation. */
+  async confirmMyCancellation(
+    caller: MyCanceller,
+    reference: string,
+    code: string,
+    seats?: string[],
+    why?: CancellationReasonCode,
+  ): Promise<CancellationResult> {
+    const target = await this.resolveMyCancellation(caller, reference, seats);
+    if (!(await this.myCancelCodes.consume(target.subject, code))) {
+      throw new UnauthorizedException(INVALID_CODE);
     }
-    return this.quote(booking.id);
+    return caller.kind === 'booker'
+      ? this.cancel(
+          target.bookingId,
+          target.seats ?? undefined,
+          'account',
+          undefined,
+          { userId: caller.userId },
+          why,
+        )
+      : this.cancel(
+          target.bookingId,
+          target.seats ?? undefined,
+          'sms_code',
+          undefined,
+          null,
+          why,
+        );
   }
 
   /**
@@ -388,7 +565,11 @@ export class BookingCancellationService {
    * and rule as `cancel`, but nothing written. The amount can still change
    * before the cancellation (a refund band passes); `cancel` decides.
    */
-  private async quote(bookingId: string): Promise<CancellationQuote> {
+  private async quote(
+    bookingId: string,
+    // Chosen seats (My bookings); omitted means every active seat.
+    only?: string[],
+  ): Promise<CancellationQuote> {
     const booking = await this.prisma.booking.findUniqueOrThrow({
       where: { id: bookingId },
       select: {
@@ -415,7 +596,10 @@ export class BookingCancellationService {
         },
       },
     });
-    const active = booking.passengers.filter((p) => !p.cancelledAt);
+    const allActive = booking.passengers.filter((p) => !p.cancelledAt);
+    const active = only
+      ? allActive.filter((p) => only.includes(p.seatNumber))
+      : allActive;
     const seats = active.map((p) => p.seatNumber).sort(bySeat);
     const collectFrom = booking.trip.company.name;
     const refused = (reason: string): CancellationQuote => ({
@@ -444,6 +628,14 @@ export class BookingCancellationService {
     if (hoursLeft <= 0) {
       return refused(
         'The trip has already departed; this booking can no longer be cancelled.',
+      );
+    }
+    const unknown = (only ?? []).filter(
+      (s) => !allActive.some((p) => p.seatNumber === s),
+    );
+    if (unknown.length > 0) {
+      return refused(
+        `Seat ${unknown.join(', ')} is not an active seat of this booking.`,
       );
     }
     const boarded = active.filter((p) => p.isBoarded);
@@ -877,11 +1069,15 @@ export class BookingCancellationService {
     cancelledById?: string,
     // F51: who cancelled; null when the booker confirmed with an SMS code
     actor: AuditActor | null = null,
+    // The booker's own reason, optional (My bookings, 2026-12-31)
+    why?: CancellationReasonCode,
   ): Promise<CancellationResult> {
     const notifications: Notification[] = [];
     let outbox: OutboxItem[] = [];
-    const reason =
-      channel === 'sales' ? CANCELLED_BY_SALES : CANCELLED_BY_BOOKER;
+    const who = channel === 'sales' ? CANCELLED_BY_SALES : CANCELLED_BY_BOOKER;
+    // "Cancelled by the booker: Change of travel plans", like a trip's
+    // "Trip cancelled by the company: <reason>".
+    const reason = why ? `${who}: ${CANCELLATION_REASONS[why]}` : who;
 
     const result = await this.prisma.$transaction(async (tx) => {
       const [locked] = await tx.$queryRaw<LockedBooking[]>`
@@ -987,7 +1183,9 @@ export class BookingCancellationService {
           tx,
           locked,
           BookingStatus.CANCELLED,
-          CANCELLED_BY_BOOKER,
+          why
+            ? `${CANCELLED_BY_BOOKER}: ${CANCELLATION_REASONS[why]}`
+            : CANCELLED_BY_BOOKER,
           DbPaymentStatus.cancelled,
         );
         await recordAudit(tx, {
@@ -996,7 +1194,12 @@ export class BookingCancellationService {
           entityType: 'booking',
           entityId: locked.id,
           companyId: booking.trip.companyId,
-          details: { channel, paid: false, seats: cancelledSeats.length },
+          details: {
+            channel,
+            paid: false,
+            seats: cancelledSeats.length,
+            ...(why ? { reason: why } : {}),
+          },
         });
         return {
           bookingReference: booking.bookingReference,
@@ -1129,6 +1332,7 @@ export class BookingCancellationService {
           refundId: refund.id,
           refundAmount: formatDecimal(refundAmount),
           refundPercentage: rule.refundPercentage.toString(),
+          ...(why ? { reason: why } : {}),
         },
       });
 

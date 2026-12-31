@@ -5,6 +5,7 @@ import {
   HttpCode,
   Param,
   Post,
+  Query,
   UseGuards,
 } from '@nestjs/common';
 import { ApiHeader, ApiOperation } from '@nestjs/swagger';
@@ -13,7 +14,11 @@ import { AccessGuard } from 'src/auth/guard/access.guard';
 import { RequireAccess } from 'src/decorators/access.decorator';
 import { CurrentUser } from 'src/decorators/current-user.decorator';
 import { REALM } from 'src/enums/realm.enum';
-import { CancelSeatsDto } from 'src/dto/cancel-booking.dto';
+import {
+  MyCancelCodeDto,
+  MyCancelDto,
+  MyCancelQuoteQueryDto,
+} from 'src/dto/cancel-booking.dto';
 import {
   GuestCodeRequestDto,
   GuestCodeVerifyDto,
@@ -27,6 +32,15 @@ import {
   GuestSessionToken,
 } from './guest-session';
 import { PassengerBookingsService } from './passenger-bookings.service';
+
+/** `seats=12,13` → ["12", "13"]; omitted → every seat the caller may cancel. */
+const seatsOf = (seats?: string) =>
+  seats === undefined
+    ? undefined
+    : seats
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
 
 const guestHeader = {
   name: GUEST_SESSION_HEADER,
@@ -84,16 +98,40 @@ export class PassengerBookingsController {
   @ApiHeader(guestHeader)
   @ApiOperation({
     summary:
-      'What cancelling the whole booking would refund now (contact phone only); nothing is changed',
+      'What cancelling would refund now: the whole booking or chosen seats as its contact, your own seats as a passenger; nothing is changed',
   })
   async quoteGuestCancellation(
     @GuestPhone() phone: string,
     @Param('reference') reference: string,
+    @Query() query: MyCancelQuoteQueryDto,
   ) {
     return {
-      data: await this.cancellations.quoteVerifiedContactCancellation(
+      data: await this.cancellations.quoteMyCancellation(
+        { kind: 'guest', phone },
         reference,
-        phone,
+        seatsOf(query.seats),
+      ),
+    };
+  }
+
+  @Post('guest/mine/:reference/cancel-code')
+  @HttpCode(200)
+  @UseGuards(GuestSessionGuard)
+  @ApiHeader(guestHeader)
+  @ApiOperation({
+    summary:
+      "Cancel step 1: a code by SMS, to the contact phone, or to one passenger's phone for that seat alone (user decision 2026-12-31)",
+  })
+  async requestGuestCancelCode(
+    @GuestPhone() phone: string,
+    @Param('reference') reference: string,
+    @Body() body: MyCancelCodeDto,
+  ) {
+    return {
+      data: await this.cancellations.requestMyCancellationCode(
+        { kind: 'guest', phone },
+        reference,
+        body.seats,
       ),
     };
   }
@@ -103,18 +141,20 @@ export class PassengerBookingsController {
   @ApiHeader(guestHeader)
   @ApiOperation({
     summary:
-      'Cancel a booking whose contact phone the session proved (AP03: not a passenger of a proxy booking)',
+      'Cancel step 2: the SMS code for these seats; the contact may cancel any seat, a passenger their own',
   })
   async cancelGuestBooking(
     @GuestPhone() phone: string,
     @Param('reference') reference: string,
-    @Body() body: CancelSeatsDto,
+    @Body() body: MyCancelDto,
   ) {
     return {
-      data: await this.cancellations.cancelByVerifiedContact(
+      data: await this.cancellations.confirmMyCancellation(
+        { kind: 'guest', phone },
         reference,
-        phone,
+        body.code,
         body.seats,
+        body.reason,
       ),
     };
   }
@@ -157,9 +197,59 @@ export class PassengerBookingsController {
   async quoteOwnCancellation(
     @CurrentUser('userId') userId: string,
     @Param('reference') reference: string,
+    @Query() query: MyCancelQuoteQueryDto,
   ) {
     return {
-      data: await this.cancellations.quoteOwnCancellation(userId, reference),
+      data: await this.cancellations.quoteMyCancellation(
+        { kind: 'booker', userId },
+        reference,
+        seatsOf(query.seats),
+      ),
+    };
+  }
+
+  @Post('mine/:reference/cancel-code')
+  @HttpCode(200)
+  @UseGuards(AccessTokenJWTGuard, AccessGuard)
+  @RequireAccess([REALM.PASSANGER, REALM.PROXY_BOOKER], ['*'])
+  @ApiOperation({
+    summary:
+      "Cancel step 1: a code by SMS, to the contact phone, or to one passenger's phone for that seat alone (user decision 2026-12-31)",
+  })
+  async requestOwnCancelCode(
+    @CurrentUser('userId') userId: string,
+    @Param('reference') reference: string,
+    @Body() body: MyCancelCodeDto,
+  ) {
+    return {
+      data: await this.cancellations.requestMyCancellationCode(
+        { kind: 'booker', userId },
+        reference,
+        body.seats,
+      ),
+    };
+  }
+
+  @Post('mine/:reference/cancel')
+  @UseGuards(AccessTokenJWTGuard, AccessGuard)
+  @RequireAccess([REALM.PASSANGER, REALM.PROXY_BOOKER], ['*'])
+  @ApiOperation({
+    summary:
+      'Cancel step 2: the SMS code for these seats (whole or chosen seats, F29); a paid seat gets a refund to collect from the company',
+  })
+  async cancelOwnBooking(
+    @CurrentUser('userId') userId: string,
+    @Param('reference') reference: string,
+    @Body() body: MyCancelDto,
+  ) {
+    return {
+      data: await this.cancellations.confirmMyCancellation(
+        { kind: 'booker', userId },
+        reference,
+        body.code,
+        body.seats,
+        body.reason,
+      ),
     };
   }
 

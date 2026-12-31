@@ -18,11 +18,7 @@ import { CurrentUser } from 'src/decorators/current-user.decorator';
 import { REALM } from 'src/enums/realm.enum';
 import { BookingService } from './booking.service';
 import { BookingCancellationService } from './booking-cancellation.service';
-import {
-  CancelConfirmDto,
-  CancelRequestDto,
-  CancelSeatsDto,
-} from 'src/dto/cancel-booking.dto';
+import { CancelConfirmDto, CancelRequestDto } from 'src/dto/cancel-booking.dto';
 import { NormalizeQueryPipe } from 'src/pipes/normalize-query.pipe';
 import { ApiBody, ApiOperation, ApiQuery, ApiResponse } from '@nestjs/swagger';
 import { CreateBookingDTO } from 'src/dto/create-booking.dto';
@@ -136,26 +132,8 @@ export class BookingController {
     return { data: await this.service.getMyBooking(userId, id) };
   }
 
-  @Post('mine/:reference/cancel')
-  @UseGuards(AccessTokenJWTGuard, AccessGuard)
-  @RequireAccess([REALM.PASSANGER, REALM.PROXY_BOOKER], ['*'])
-  @ApiOperation({
-    summary:
-      'Cancel one of your bookings, whole or chosen seats (F29); a paid seat gets a refund to collect from the company',
-  })
-  async cancelOwnBooking(
-    @CurrentUser('userId') userId: string,
-    @Param('reference') reference: string,
-    @Body() body: CancelSeatsDto,
-  ) {
-    return {
-      data: await this.cancellations.cancelOwnBooking(
-        userId,
-        reference,
-        body.seats,
-      ),
-    };
-  }
+  // POST mine/:reference/cancel (with its SMS code) is in
+  // PassengerBookingsController, with the other My bookings actions.
 
   @Post('cancel/request')
   @ApiOperation({

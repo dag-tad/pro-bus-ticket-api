@@ -29,6 +29,18 @@ const FIELDS = {
   idNumber: true,
   createdAt: true,
   updatedAt: true,
+  // "N trips booked" (decision 2026-12-31): seats still held on a paid booking.
+  // One seat per booking: a saved passenger appears once in a booking.
+  _count: {
+    select: {
+      bookingPassengers: {
+        where: {
+          cancelledAt: null,
+          booking: { status: { in: ['confirmed', 'completed'] } },
+        },
+      },
+    },
+  },
 } satisfies Prisma.SavedPassengerSelect;
 
 type Row = Prisma.SavedPassengerGetPayload<{ select: typeof FIELDS }>;
@@ -58,6 +70,7 @@ function toResponse(row: Row) {
     fullName: row.fullName,
     phone: row.phoneNumber,
     idNumber: row.idNumber,
+    tripCount: row._count.bookingPassengers,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
