@@ -21,7 +21,10 @@ import { normalizeEthiopianPhone } from 'src/common/ethiopian-phone';
  */
 export const GUEST_SESSION_TTL_S = 1800;
 
-/** The header the web app's server sends the token in (never the browser). */
+/**
+ * The header the token travels in: sent by the web app's server (never the
+ * browser) and by the mobile app, which keeps it in the device's secure storage.
+ */
 export const GUEST_SESSION_HEADER = 'x-guest-session';
 
 export const GUEST_SESSION_ENDED =
