@@ -236,7 +236,7 @@ export class AuthController {
   async mobileRegisterConfirm(
     @Body() body: RegisterConfirmDto,
   ): Promise<MobileTokens> {
-    const tokens = await this.authService.registerConfirm(body);
+    const tokens = await this.authService.registerConfirm(body, 'mobile');
     return { status: 'signed-in', ...tokens };
   }
 
@@ -279,7 +279,7 @@ export class AuthController {
     @Body() body: RegisterConfirmDto,
     @Res({ passthrough: true }) response: Response,
   ): Promise<{ success: boolean }> {
-    const tokens = await this.authService.registerConfirm(body);
+    const tokens = await this.authService.registerConfirm(body, 'web');
     setSessionCookies(response, tokens);
     return { success: true };
   }

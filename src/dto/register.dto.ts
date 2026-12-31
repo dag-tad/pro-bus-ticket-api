@@ -1,5 +1,6 @@
 import { ApiProperty } from '@nestjs/swagger';
 import {
+  Equals,
   IsEmail,
   IsNotEmpty,
   IsOptional,
@@ -13,6 +14,13 @@ import {
   ETHIOPIAN_MOBILE_MESSAGE,
 } from 'src/common/ethiopian-phone';
 import { Match } from '../util/match.decorator';
+import { CONSENT_REQUIRED_MESSAGE } from '../auth/consent';
+import {
+  PASSWORD_MAX_LENGTH,
+  PASSWORD_MAX_MESSAGE,
+  PASSWORD_MIN_LENGTH,
+  PASSWORD_MIN_MESSAGE,
+} from 'src/common/password';
 
 /** Passenger sign-up, step 1: a code by SMS (audit F28). */
 export class RegisterRequestDto {
@@ -53,12 +61,20 @@ export class RegisterConfirmDto extends RegisterRequestDto {
 
   @ApiProperty({ example: 'password' })
   @IsString()
-  @MinLength(4)
-  @MaxLength(32)
+  @MinLength(PASSWORD_MIN_LENGTH, { message: PASSWORD_MIN_MESSAGE })
+  @MaxLength(PASSWORD_MAX_LENGTH, { message: PASSWORD_MAX_MESSAGE })
   password: string;
 
   @ApiProperty({ example: 'password' })
   @IsString()
   @Match('password', { message: 'Confirm password must match password' })
   confirmPassword: string;
+
+  @ApiProperty({
+    description:
+      'The sign-up box: agrees to the booking terms and SMS boarding notifications. Must be true; recorded in user_consents.',
+    example: true,
+  })
+  @Equals(true, { message: CONSENT_REQUIRED_MESSAGE })
+  acceptTerms: boolean;
 }

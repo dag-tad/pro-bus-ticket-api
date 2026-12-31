@@ -30,6 +30,7 @@ import { DriverStatus } from 'src/enums/driver-status.enum';
 import { DriverLicenseDTO } from 'src/dto/driver-license.dto';
 import { StaffListQueryDto, StaffStatus } from 'src/dto/staff-list-query.dto';
 import { StaffAssignment, staffAssignment } from './staff-assignment';
+import { twoStepRequired } from 'src/auth/two-step';
 import {
   UserCompanyDetail,
   UserPublicRow,
@@ -387,7 +388,8 @@ export class UserService {
             password: hashedPassword,
             passwordHistory,
             enabled: true,
-            enable2FA: data.enable2FA ?? false,
+            // Always on for sales people (two-step.ts).
+            enable2FA: twoStepRequired(data.role) || (data.enable2FA ?? false),
             gender: data.gender as string as Gender | undefined,
           },
           select: userPublicSelect,
@@ -416,7 +418,8 @@ export class UserService {
           details: {
             role: data.role,
             realm: data.realm,
-            enable2FA: data.enable2FA ? true : undefined,
+            enable2FA:
+              twoStepRequired(data.role) || data.enable2FA ? true : undefined,
           },
         });
         return created;
@@ -490,6 +493,8 @@ export class UserService {
     }
 
     const changes = userUpdateData(data);
+    // A sales person keeps two-step sign-in on, also when made one by this edit.
+    if (twoStepRequired(data.role ?? target.role)) changes.enable2FA = true;
     const count = await this.prisma.$transaction(async (tx) => {
       const updated = await tx.user.updateMany({
         where: { id },

@@ -22,6 +22,7 @@ import { JwtService } from '@nestjs/jwt';
 import type Redis from 'ioredis';
 import { UserService } from 'src/user/user.service';
 import { AuthService } from 'src/auth/auth.service';
+import { TERMS_VERSION } from 'src/auth/consent';
 import { PaginationDto } from 'src/dto/pagination.dto';
 import { CreateUserDTO } from 'src/dto/create-user.dto';
 import { UpdateUserDTO } from 'src/dto/update-user.dto';
@@ -1645,6 +1646,48 @@ describe('F12: password reset cannot be brute-forced or used to probe numbers', 
       ),
     ).toBe('no error');
   });
+
+  it('the +251 spelling finds the account stored as 09…, and shares its limits', async () => {
+    mockedSendSMS.mockClear();
+    await s.auth.resetPasswordRequest('+251911000009');
+    expect(mockedSendSMS).toHaveBeenCalledTimes(1);
+    const otp = redis.store.get(otpKey)!;
+    expect(otp).toMatch(/^\d{6}$/);
+    // The cooldown is per number, whatever the spelling.
+    expect(await errorOf(() => s.auth.resetPasswordRequest(PHONE))).toEqual(
+      tooMany('Please wait a minute before asking for another code.'),
+    );
+    expect(
+      await errorOf(() =>
+        s.auth.VerifyResetPasswordRequest('Spelled#1', '+251911000009', otp),
+      ),
+    ).toBe('no error');
+    const row = await userRow(ids.resetuser);
+    expect(await bcrypt.compare('Spelled#1', row.password!)).toBe(true);
+  });
+
+  it('a passenger row made at booking has no account to reset: it signs up instead', async () => {
+    await prisma.user.create({
+      data: {
+        firstName: 'Booked',
+        lastName: 'Rider',
+        phone: '0988000091',
+        role: 'PASSANGER',
+        realm: 'PASSANGER',
+      },
+    });
+    mockedSendSMS.mockClear();
+    expect(await s.auth.resetPasswordRequest('0988000091')).toEqual({
+      message:
+        'If this phone number is registered, a one-time password has been sent to it.',
+    });
+    expect(mockedSendSMS).not.toHaveBeenCalled();
+    expect(
+      await errorOf(() =>
+        s.auth.VerifyResetPasswordRequest('Booked#1', '0988000091', '123456'),
+      ),
+    ).toEqual(invalid);
+  });
 });
 
 // ---------------------------------------------------------------- F16a
@@ -2039,15 +2082,23 @@ describe('F28: passenger sign-up with an SMS code; claims the passwordless user 
       if (key.startsWith('auth:register')) redis.store.delete(key);
     }
   };
-  const confirm = (phone: string, otp: string, over: object = {}) =>
-    s.auth.registerConfirm({
-      phone,
-      otp,
-      firstName: ' Abebe ',
-      lastName: 'Kebede ',
-      password: 'secret-1',
-      ...over,
-    });
+  const confirm = (
+    phone: string,
+    otp: string,
+    over: object = {},
+    channel: 'web' | 'mobile' = 'web',
+  ) =>
+    s.auth.registerConfirm(
+      {
+        phone,
+        otp,
+        firstName: ' Abebe ',
+        lastName: 'Kebede ',
+        password: 'secret-1',
+        ...over,
+      },
+      channel,
+    );
 
   beforeEach(() => {
     clearKeys();
@@ -2233,6 +2284,7 @@ describe('F28: passenger sign-up with an SMS code; claims the passwordless user 
             lastName: 'B',
             password: 'secret-1',
             confirmPassword: 'secret-1',
+            acceptTerms: true,
             ...over,
           }),
         )
@@ -2246,6 +2298,38 @@ describe('F28: passenger sign-up with an SMS code; claims the passwordless user 
     ]);
     expect(await errorsFor({ firstName: '' })).toEqual([
       'firstName should not be empty',
+    ]);
+    // At least 8 characters (decision 2026-12-31).
+    expect(
+      await errorsFor({ password: 'short12', confirmPassword: 'short12' }),
+    ).toEqual(['Password must be at least 8 characters']);
+    // The sign-up box must be ticked.
+    const noConsent =
+      'Agree to the booking terms and SMS boarding notifications to create an account';
+    expect(await errorsFor({ acceptTerms: undefined })).toEqual([noConsent]);
+    expect(await errorsFor({ acceptTerms: false })).toEqual([noConsent]);
+  });
+
+  it('records both sign-up consents with the terms version and where they were given', async () => {
+    await s.auth.registerRequest('0988000090');
+    const code = redis.store.get(codeKey('0988000090'))!;
+    await confirm('0988000090', code, {}, 'mobile');
+    const user = await prisma.user.findFirstOrThrow({
+      where: { phone: '0988000090' },
+    });
+    const consents = await prisma.userConsent.findMany({
+      where: { userId: user.id },
+      orderBy: { kind: 'asc' },
+    });
+    expect(
+      consents.map(({ kind, version, channel }) => ({
+        kind,
+        version,
+        channel,
+      })),
+    ).toEqual([
+      { kind: 'booking_terms', version: TERMS_VERSION, channel: 'mobile' },
+      { kind: 'sms_notifications', version: TERMS_VERSION, channel: 'mobile' },
     ]);
   });
 });

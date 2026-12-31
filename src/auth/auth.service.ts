@@ -21,6 +21,8 @@ import { sendAndLog } from 'src/notification/outbox';
 import { Prisma, type User } from '../generated/prisma/client';
 import { Realm, Role } from '../generated/prisma/enums';
 import { staffAssignment } from '../user/staff-assignment';
+import { needsSignInCode } from './two-step';
+import { type ConsentChannel, recordSignUpConsents } from './consent';
 import {
   normalizeEthiopianPhone,
   phoneSpellings,
@@ -288,7 +290,8 @@ export class AuthService {
       throw new ForbiddenException(MOBILE_REFUSED);
     }
 
-    if (user.enable2FA) {
+    // Sales people always get the code, whatever enable2FA says (two-step.ts).
+    if (needsSignInCode(user)) {
       // No session yet (F17): only a short-lived token that can do nothing
       // but verify the code sent to the user's phone.
       const otp = generateOtp();
@@ -601,7 +604,9 @@ export class AuthService {
    * not the number is registered.
    */
   async resetPasswordRequest(phone: string): Promise<{ message: string }> {
-    const key = String(phone ?? '').trim();
+    // One spelling per number (09… / +2519…), so the limits cannot be dodged
+    // by typing the same number another way.
+    const key = normalizeEthiopianPhone(String(phone ?? ''));
     const cooldown = await this.redis.set(
       `auth:reset-password:cooldown:phone:${key}`,
       '1',
@@ -625,10 +630,7 @@ export class AuthService {
       );
     }
 
-    const user = await this.prisma.user.findUnique({
-      where: { phone: key },
-      select: { id: true, phone: true },
-    });
+    const user = await this.findResetUser(key);
     if (user) {
       const otp = generateOtp();
       // A new code replaces the previous one and gets fresh attempts.
@@ -663,10 +665,7 @@ export class AuthService {
     phone: string,
     otp: string,
   ): Promise<{ message: string }> {
-    const user = await this.prisma.user.findUnique({
-      where: { phone: String(phone ?? '').trim() },
-      select: { id: true, passwordHistory: true },
-    });
+    const user = await this.findResetUser(String(phone ?? ''));
     if (!user) {
       throw new UnauthorizedException(RESET_INVALID_CODE);
     }
@@ -738,9 +737,34 @@ export class AuthService {
     return { message: 'your password is successfully changed' };
   }
 
-  /** The user with this phone number in any spelling (F26), if any. */
-  private findSignUpUser(phone: string): Promise<SignUpUser | null> {
+  /**
+   * The account a password reset is for: this number in any spelling, as at
+   * login (staff numbers are stored as typed). Not a passenger without a
+   * password: that row was made at booking (F26), has no account yet, and
+   * signs up instead, which records the consents. Staff are told to use
+   * Forgot password at sign-up, so they keep it even without a password.
+   * With several, the oldest, in login's order. Request and confirm pick the
+   * same user, whose id keys the code.
+   */
+  private findResetUser(
+    phone: string,
+  ): Promise<{ id: string; phone: string; passwordHistory: string[] } | null> {
     return this.prisma.user.findFirst({
+      where: {
+        phone: { in: phoneSpellings(phone) },
+        OR: [{ password: { not: null } }, { role: { not: Role.PASSANGER } }],
+      },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      select: { id: true, phone: true, passwordHistory: true },
+    });
+  }
+
+  /** The user with this phone number in any spelling (F26), if any. */
+  private findSignUpUser(
+    phone: string,
+    db: Prisma.TransactionClient = this.prisma,
+  ): Promise<SignUpUser | null> {
+    return db.user.findFirst({
       where: { phone: { in: phoneSpellings(phone) } },
       select: {
         id: true,
@@ -805,14 +829,18 @@ export class AuthService {
    * session starts. 5 tries per code, counted before the comparison; the code
    * works once.
    */
-  async registerConfirm(input: {
-    phone: string;
-    otp: string;
-    firstName: string;
-    lastName: string;
-    password: string;
-    email?: string;
-  }): Promise<{ accessToken: string; refreshToken: string }> {
+  async registerConfirm(
+    input: {
+      phone: string;
+      otp: string;
+      firstName: string;
+      lastName: string;
+      password: string;
+      email?: string;
+    },
+    /** Where the user agreed to the terms; the DTO requires acceptTerms. */
+    channel: ConsentChannel,
+  ): Promise<{ accessToken: string; refreshToken: string }> {
     const phone = normalizeEthiopianPhone(String(input.phone ?? ''));
     const otpKey = registerOtpKey(phone);
     const attemptsKey = registerOtpAttemptsKey(phone);
@@ -854,31 +882,13 @@ export class AuthService {
       ...(email ? { email } : {}),
     };
 
-    const claim = async (): Promise<User> => {
-      const existing = await this.findSignUpUser(phone);
-      if (!existing) {
-        return this.prisma.user.create({
-          data: {
-            ...data,
-            phone,
-            role: Role.PASSANGER,
-            realm: Realm.PASSANGER,
-          },
-        });
-      }
-      if (!claimable(existing)) {
-        throw new ConflictException(REGISTER_ACCOUNT_EXISTS);
-      }
-      // Only while it still has no password: two confirmations cannot both win.
-      const taken = await this.prisma.user.updateMany({
-        where: { id: existing.id, password: null },
-        data,
+    // The account and its consents are saved together, or neither is.
+    const claim = (): Promise<User> =>
+      this.prisma.$transaction(async (tx) => {
+        const user = await this.claimSignUpUser(tx, phone, data);
+        await recordSignUpConsents(tx, user.id, channel);
+        return user;
       });
-      if (taken.count !== 1) {
-        throw new ConflictException(REGISTER_ACCOUNT_EXISTS);
-      }
-      return this.prisma.user.findUniqueOrThrow({ where: { id: existing.id } });
-    };
 
     let user: User;
     try {
@@ -896,6 +906,44 @@ export class AuthService {
     }
 
     return this.startSession(user);
+  }
+
+  /** Creates the passenger, or takes over the passwordless passenger of this number. */
+  private async claimSignUpUser(
+    tx: Prisma.TransactionClient,
+    phone: string,
+    data: {
+      firstName: string;
+      lastName: string;
+      password: string;
+      passwordHistory: string[];
+      passwordSet: boolean;
+      email?: string;
+    },
+  ): Promise<User> {
+    const existing = await this.findSignUpUser(phone, tx);
+    if (!existing) {
+      return tx.user.create({
+        data: {
+          ...data,
+          phone,
+          role: Role.PASSANGER,
+          realm: Realm.PASSANGER,
+        },
+      });
+    }
+    if (!claimable(existing)) {
+      throw new ConflictException(REGISTER_ACCOUNT_EXISTS);
+    }
+    // Only while it still has no password: two confirmations cannot both win.
+    const taken = await tx.user.updateMany({
+      where: { id: existing.id, password: null },
+      data,
+    });
+    if (taken.count !== 1) {
+      throw new ConflictException(REGISTER_ACCOUNT_EXISTS);
+    }
+    return tx.user.findUniqueOrThrow({ where: { id: existing.id } });
   }
 
   /**

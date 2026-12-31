@@ -388,11 +388,30 @@ describe('mobile sessions: Bearer tokens, one session per device', () => {
         .post('/auth/login')
         .send({ phone: admins.company.phone, password: PASSWORD })
         .expect(201);
+      // Sales people always get the SMS code (two-step.ts), though enable2FA is off.
       const res = await request(app.getHttpServer())
         .post('/auth/mobile/login')
         .send({ phone: sales.phone, password: PASSWORD })
         .expect(201);
-      expect((res.body as Tokens).status).toBe('signed-in');
+      const body = res.body as { status: string; otpToken: string };
+      expect(body.status).toBe('code-required');
+      const otp = redis.store.get(`auth:otp:user:${sales.id}`);
+      const verified = await request(app.getHttpServer())
+        .post('/auth/mobile/verify-otp')
+        .set('Authorization', `Bearer ${body.otpToken}`)
+        .send({ otp })
+        .expect(201);
+      expect((verified.body as Tokens).status).toBe('signed-in');
+    });
+
+    it('the web sign-in also asks a sales person for the code', async () => {
+      const res = await request(app.getHttpServer())
+        .post('/auth/login')
+        .send({ phone: sales.phone, password: PASSWORD })
+        .expect(201);
+      // Only the short-lived OTP token, no refresh token until the code is verified.
+      const cookies = res.headers['set-cookie'] as unknown as string[];
+      expect(cookies.map((c) => c.split('=')[0])).toEqual(['access_token']);
     });
 
     it('a wrong password is still the ordinary refusal, not the web-portal message', async () => {

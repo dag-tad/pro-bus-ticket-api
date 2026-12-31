@@ -510,6 +510,22 @@ model SalesShiftHandover {
   @@map("sales_shift_handovers")
 }
 
+/// What a user agreed to at sign-up (decisions 2026-12-31), kept as history: rows are
+/// only added. kind: booking_terms | sms_notifications; channel: web | mobile.
+model UserConsent {
+  id         String   @id(map: "PK_user_consents") @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  userId     String   @db.Uuid
+  kind       String   @db.VarChar(32)
+  /// The terms version the user saw (TERMS_VERSION in src/auth/consent.ts).
+  version    String   @db.VarChar(32)
+  channel    String   @db.VarChar(16)
+  acceptedAt DateTime @default(now()) @db.Timestamptz(6)
+  user       User     @relation(fields: [userId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_user_consents_userId")
+
+  @@index([userId, kind, acceptedAt], map: "IDX_user_consents_user_kind")
+  @@map("user_consents")
+}
+
 /// Table created outside TypeORM (no entity, not used by the code). Kept as is.
 model PlatformSetting {
   key         String   @id @db.VarChar
@@ -822,6 +838,7 @@ model User {
   createdGatewayFees  GatewayFee[]         @relation("GatewayFeeCreatedBy")
   updatedGatewayFees  GatewayFee[]         @relation("GatewayFeeUpdatedBy")
   salesShiftHandovers SalesShiftHandover[]
+  consents            UserConsent[]
   platformSettings    PlatformSetting[]
   refundRequests      Refund[]
   payments            Payment[]            @relation("PaymentPayer")
