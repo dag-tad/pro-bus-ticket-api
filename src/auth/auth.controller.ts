@@ -11,7 +11,7 @@ import {
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { LoginDTO } from '../dto/loing.dto';
-import { AuthService } from './auth.service';
+import { AuthService, MOBILE_REFUSED_ROLES } from './auth.service';
 import { VerifyOtpDTO } from '../dto/verify-otp.dto';
 import { OTPVerifyJWTGuard } from './guard/otp-verify-jwt.guard';
 import { RefreshJwtAuthGuard } from './guard/refresh-token-jwt.guard';
@@ -197,8 +197,11 @@ export class AuthController {
       'Mobile sign-in: tokens in the body, or an OTP token when a code is required',
   })
   async mobileLogin(@Body() loginDTO: LoginDTO): Promise<MobileSignIn> {
-    // Refusals are thrown (401/429/503); a returned result is a success.
-    const result = await this.authService.login(loginDTO);
+    // Refusals are thrown (401/403/429/503); a returned result is a success.
+    // Super admins and company admins are refused (403): they use the web portal.
+    const result = await this.authService.login(loginDTO, {
+      refuseRoles: MOBILE_REFUSED_ROLES,
+    });
 
     // 2FA (F17): the OTP token is accepted only by /auth/mobile/verify-otp.
     if ('otpToken' in result) {
@@ -220,7 +223,9 @@ export class AuthController {
     @Body() otpDto: VerifyOtpDTO,
     @CurrentUser('userId') userId: string,
   ): Promise<MobileTokens> {
-    const tokens = await this.authService.verifyOTP(userId, otpDto.otp);
+    const tokens = await this.authService.verifyOTP(userId, otpDto.otp, {
+      refuseRoles: MOBILE_REFUSED_ROLES,
+    });
     return { status: 'signed-in', ...tokens };
   }
 

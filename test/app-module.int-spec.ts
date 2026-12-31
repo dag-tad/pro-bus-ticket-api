@@ -266,6 +266,146 @@ describe('mobile sessions: Bearer tokens, one session per device', () => {
       .expect(200);
   });
 
+  describe('super admins and company admins cannot sign in to the mobile app', () => {
+    const admins = {
+      company: {
+        id: randomUUID(),
+        phone: '0933000011',
+        role: 'COMPANY_ADMIN',
+        twoFA: false,
+      },
+      superAdmin: {
+        id: randomUUID(),
+        phone: '0933000012',
+        role: 'SUPER_ADMIN',
+        twoFA: false,
+      },
+      company2fa: {
+        id: randomUUID(),
+        phone: '0933000013',
+        role: 'COMPANY_ADMIN',
+        twoFA: true,
+      },
+    };
+    const sales = { id: randomUUID(), phone: '0933000014' };
+    const companyId = randomUUID();
+    const REFUSED =
+      'This account uses the Pro-Bus web portal. The mobile app is for passengers, sales people, drivers and conductors.';
+
+    beforeAll(async () => {
+      const prisma = app.get(PrismaService);
+      const hash = await bcrypt.hash(PASSWORD, 4);
+      await prisma.$executeRaw`
+        INSERT INTO transport_companies (id, "licenseNumber", name, "phoneNumber", region, city,
+                                         status, "commissionValue", "createdAt", "updatedAt")
+        VALUES (${companyId}::uuid, 'LIC-MOBILE', 'Mobile Test Bus', '0911111111', 'Addis Ababa',
+                'Addis Ababa', 'ACTIVE', 7.5, now(), now())`;
+      const rows = [
+        ...Object.values(admins).map((a) => ({
+          ...a,
+          realm: a.role === 'SUPER_ADMIN' ? 'SYSTEM' : 'TRANSPORT_COMPANY',
+          company: a.role === 'SUPER_ADMIN' ? null : companyId,
+        })),
+        {
+          ...sales,
+          role: 'SALES',
+          realm: 'TRANSPORT_COMPANY',
+          company: companyId,
+          twoFA: false,
+        },
+      ];
+      for (const [n, u] of rows.entries()) {
+        await prisma.$executeRawUnsafe(
+          `INSERT INTO users (id, "firstName", "lastName", email, phone, password, "passwordHistory",
+                              "fanNumber", realm, role, enabled, "enable2FA", gender, "profilePictureUrl",
+                              "companyId", "createdAt", "updatedAt")
+           VALUES ($1::uuid, 'Staff', 'Tester', $2, $3, $4, ARRAY[$4]::text[], 'FAN',
+                   $5::users_realm_enum, $6::users_role_enum, true, $7, 'MALE', 'https://img/p.png',
+                   $8::uuid, now(), now())`,
+          u.id,
+          `staff${n}@example.com`,
+          u.phone,
+          hash,
+          u.realm,
+          u.role,
+          u.twoFA,
+          u.company,
+        );
+      }
+    });
+
+    it.each([
+      ['a company admin', admins.company],
+      ['a super admin', admins.superAdmin],
+    ])('refuses %s with 403 and no session', async (_label, admin) => {
+      const keysBefore = [...redis.store.keys()].filter((k) =>
+        k.includes(admin.id),
+      );
+      const res = await request(app.getHttpServer())
+        .post('/auth/mobile/login')
+        .send({ phone: admin.phone, password: PASSWORD })
+        .expect(403);
+      expect((res.body as { message?: unknown }).message).toBe(REFUSED);
+      expect(res.body).not.toHaveProperty('accessToken');
+      expect(res.headers['set-cookie']).toBeUndefined();
+      // no session or login code was stored for the account
+      const keysAfter = [...redis.store.keys()].filter((k) =>
+        k.includes(admin.id),
+      );
+      expect(keysAfter).toEqual(keysBefore);
+    });
+
+    it('refuses a company admin with 2FA before any code is sent', async () => {
+      await request(app.getHttpServer())
+        .post('/auth/mobile/login')
+        .send({ phone: admins.company2fa.phone, password: PASSWORD })
+        .expect(403);
+      expect(
+        redis.store.get(`auth:otp:user:${admins.company2fa.id}`),
+      ).toBeUndefined();
+    });
+
+    it('a code from the web sign-in cannot open a mobile session', async () => {
+      const web = await request(app.getHttpServer())
+        .post('/auth/login')
+        .send({ phone: admins.company2fa.phone, password: PASSWORD })
+        .expect(201);
+      const cookie = (web.headers['set-cookie'] as unknown as string[]).find(
+        (c) => c.startsWith('access_token='),
+      );
+      const otpToken = cookie!.split(';')[0].slice('access_token='.length);
+      const otp = redis.store.get(`auth:otp:user:${admins.company2fa.id}`);
+      const res = await request(app.getHttpServer())
+        .post('/auth/mobile/verify-otp')
+        .set('Authorization', `Bearer ${otpToken}`)
+        .send({ otp })
+        .expect(403);
+      expect((res.body as { message?: unknown }).message).toBe(REFUSED);
+    });
+
+    it('company admins still sign in on the web; sales staff still sign in on mobile', async () => {
+      await request(app.getHttpServer())
+        .post('/auth/login')
+        .send({ phone: admins.company.phone, password: PASSWORD })
+        .expect(201);
+      const res = await request(app.getHttpServer())
+        .post('/auth/mobile/login')
+        .send({ phone: sales.phone, password: PASSWORD })
+        .expect(201);
+      expect((res.body as Tokens).status).toBe('signed-in');
+    });
+
+    it('a wrong password is still the ordinary refusal, not the web-portal message', async () => {
+      const res = await request(app.getHttpServer())
+        .post('/auth/mobile/login')
+        .send({ phone: admins.superAdmin.phone, password: 'Wrong#123' })
+        .expect(401);
+      expect((res.body as { message?: unknown }).message).toBe(
+        'Invalid phone number or password',
+      );
+    });
+  });
+
   it('a password change ends every device and returns a new session', async () => {
     const a = (await signIn(users.plain.phone)).body as Tokens;
     const b = (await signIn(users.plain.phone)).body as Tokens;

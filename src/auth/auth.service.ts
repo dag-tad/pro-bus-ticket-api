@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   HttpException,
   HttpStatus,
   Inject,
@@ -147,6 +148,21 @@ const successorKey = (token: string) =>
   `auth:refreshToken:next:${createHash('sha256').update(token).digest('hex')}`;
 const REFRESH_REFUSED = 'Refresh token revoked or expired';
 
+/**
+ * Roles the mobile app does not serve (user decision 2026-12-31): super admins
+ * and company admins work in the web portal. The mobile sign-in routes refuse
+ * them before a code is sent or a session is started.
+ */
+export const MOBILE_REFUSED_ROLES: readonly Role[] = [
+  Role.SUPER_ADMIN,
+  Role.COMPANY_ADMIN,
+];
+export const MOBILE_REFUSED =
+  'This account uses the Pro-Bus web portal. The mobile app is for passengers, sales people, drivers and conductors.';
+
+/** Options of a sign-in: roles this route does not sign in. */
+type SignInOptions = { refuseRoles?: readonly Role[] };
+
 /** Constant-time comparison of two codes. */
 function sameCode(expected: string, given: string): boolean {
   const a = Buffer.from(String(expected));
@@ -203,6 +219,7 @@ export class AuthService {
 
   async login(
     loginDTO: LoginDTO,
+    options: SignInOptions = {},
   ): Promise<
     | { accessToken: string; refreshToken: string; success: boolean }
     | { otpToken: string; success: boolean }
@@ -266,6 +283,11 @@ export class AuthService {
       );
     }
 
+    // Told only to someone who knows the password, like a blocked account.
+    if (options.refuseRoles?.includes(user.role)) {
+      throw new ForbiddenException(MOBILE_REFUSED);
+    }
+
     if (user.enable2FA) {
       // No session yet (F17): only a short-lived token that can do nothing
       // but verify the code sent to the user's phone.
@@ -307,6 +329,7 @@ export class AuthService {
   async verifyOTP(
     userId: string,
     otp: string,
+    options: SignInOptions = {},
   ): Promise<{ accessToken: string; refreshToken: string }> {
     const codeKey = loginOtpKey(userId);
     const attemptsKey = loginOtpAttemptsKey(userId);
@@ -336,6 +359,10 @@ export class AuthService {
     const user = await this.prisma.user.findUnique({ where: { id: userId } });
     if (!user || !user.enabled) {
       throw new UnauthorizedException(LOGIN_INVALID_CODE);
+    }
+    // A code asked for through the web sign-in cannot open a mobile session.
+    if (options.refuseRoles?.includes(user.role)) {
+      throw new ForbiddenException(MOBILE_REFUSED);
     }
 
     await this.recordSignIn(user.id);
