@@ -23,6 +23,7 @@ import {
   phoneSpellings,
 } from 'src/common/ethiopian-phone';
 import { deliverQueued, queueSms, sendAndLog } from 'src/notification/outbox';
+import { recordAudit, type AuditActor } from 'src/audit/audit-log';
 import { BOOKING_REFERENCE_PATTERN } from './booking-reference';
 import { formatMyBooking, myBookingSelect } from './booking.service';
 import { GUEST_SESSION_TTL_S, GuestSessions } from './guest-session';
@@ -236,11 +237,34 @@ export class PassengerBookingsService {
     return this.resend(seenBy(phoneSpellings(phone)), phone, reference, seat);
   }
 
+  /**
+   * Mobile sales checkout (user decision 2027-01-01): the sales person sends a
+   * seat's ticket SMS again, for a sale they made on their company's trip.
+   * Same checks and limits as the booker's resend; audit-logged.
+   */
+  resendForSeller(
+    seller: { userId: string; companyId: string; role?: string },
+    reference: string,
+    seat: string,
+  ) {
+    return this.resend(
+      { createdById: seller.userId, trip: { companyId: seller.companyId } },
+      null,
+      reference,
+      seat,
+      {
+        actor: { userId: seller.userId, role: seller.role ?? null },
+        companyId: seller.companyId,
+      },
+    );
+  }
+
   private async resend(
     scope: Prisma.BookingWhereInput,
     guestPhone: string | null,
     reference: string,
     seat: string,
+    audit?: { actor: AuditActor; companyId: string },
   ): Promise<{ sent: boolean; sentTo: string; message: string }> {
     const booking = await this.prisma.booking.findFirst({
       where: {
@@ -334,6 +358,16 @@ export class PassengerBookingsService {
         message: `Dear ${ticket.passenger.fullName}. Booking ref. = ${booking.bookingReference}. Ticket no. = ${ticket.ticketNumber} and seat no. = ${ticket.seatNumber}${bookedBy}`,
       },
     ]);
+    if (audit) {
+      await recordAudit(this.prisma, {
+        actor: audit.actor,
+        action: 'booking.ticket_resent',
+        entityType: 'booking',
+        entityId: booking.id,
+        companyId: audit.companyId,
+        details: { seat: ticket.seatNumber },
+      });
+    }
     const sent = (await deliverQueued(this.prisma, outbox)) === outbox.length;
     if (!sent) {
       this.logger.error(

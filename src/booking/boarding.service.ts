@@ -6,7 +6,7 @@ import {
   Inject,
   Injectable,
   Logger,
-  NotFoundException
+  NotFoundException,
 } from '@nestjs/common';
 import Redis from 'ioredis';
 import { Prisma } from 'src/generated/prisma/client';
@@ -22,6 +22,13 @@ import { buildPaginatedResponse, toSkipTake } from 'src/common/pagination';
 import { OutboxItem, deliverQueued } from 'src/notification/outbox';
 import { createRatingPrompts } from 'src/rating/rating-prompts';
 import { recordAudit } from 'src/audit/audit-log';
+import {
+  ETHIOPIAN_UTC_OFFSET,
+  ethiopianDayFrom,
+  ethiopianDayOf,
+  ethiopianDayRange,
+} from 'src/common/ethiopian-time';
+import { staffAssignment } from 'src/user/staff-assignment';
 
 /** A credential stops working two hours after the scheduled departure (BV). */
 export const CREDENTIAL_VALID_AFTER_DEPARTURE_MS = 2 * 3_600_000;
@@ -36,6 +43,11 @@ export const BOARDING_FAILURE_WINDOW_S = 900;
 export const BOARDING_LOCK_S = 900;
 export const BOARDING_LOCKED =
   'Too many unknown tickets. Please wait before trying again.';
+
+/** The driver app's schedule: one request covers at most this many days. */
+export const SCHEDULE_MAX_DAYS = 31;
+/** A crew member never has this many trips in a month; a safety cap. */
+const SCHEDULE_MAX_TRIPS = 200;
 
 const TRIP_NOT_FOUND = 'Trip not found.';
 const TICKET_NOT_FOUND = 'No ticket of this trip matches.';
@@ -64,13 +76,24 @@ const crewTripSelect = {
   status: true,
   departureTime: true,
   arrivalTime: true,
+  totalSeats: true,
   conductorId: true,
+  departedAt: true,
   completedAt: true,
   driver: { select: { userId: true } },
+  conductor: { select: { firstName: true, lastName: true } },
   company: { select: { name: true } },
-  bus: { select: { plateNumber: true, busNumber: true } },
+  bus: {
+    select: {
+      plateNumber: true,
+      busNumber: true,
+      model: { select: { manufacturer: true, model: true } },
+    },
+  },
   originCity: { select: { cityName: true } },
   destinationCity: { select: { cityName: true } },
+  originTerminal: { select: { name: true } },
+  destinationTerminal: { select: { name: true } },
 } satisfies Prisma.TripSelect;
 type CrewTrip = Prisma.TripGetPayload<{ select: typeof crewTripSelect }>;
 
@@ -83,9 +106,14 @@ const seatSelect = {
   isBoarded: true,
   boardedAt: true,
   cancelledAt: true,
-  passenger: { select: { fullName: true } },
+  passenger: { select: { fullName: true, phoneNumber: true } },
   booking: {
-    select: { status: true, bookingType: true, contactName: true },
+    select: {
+      status: true,
+      bookingType: true,
+      contactName: true,
+      bookingReference: true,
+    },
   },
 } satisfies Prisma.BookingPassengerSelect;
 type Seat = Prisma.BookingPassengerGetPayload<{ select: typeof seatSelect }>;
@@ -109,7 +137,31 @@ function tripSummary(trip: CrewTrip) {
     status: trip.status,
     plateNumber: trip.bus.plateNumber,
     busNumber: trip.bus.busNumber,
+    // Driver app (2026-12-31): the card's coach, terminals, seats and crew.
+    busModel: `${trip.bus.model.manufacturer} ${trip.bus.model.model}`.trim(),
+    originTerminal: trip.originTerminal.name,
+    destinationTerminal: trip.destinationTerminal.name,
+    totalSeats: trip.totalSeats,
+    conductorName: trip.conductor
+      ? `${trip.conductor.firstName} ${trip.conductor.lastName}`.trim()
+      : null,
+    departedAt: trip.departedAt,
   };
+}
+
+/** Paid seats still held: the manifest's passengers. */
+const PAID_SEAT: Prisma.BookingPassengerWhereInput = {
+  cancelledAt: null,
+  booking: {
+    status: { in: [DbBookingStatus.confirmed, DbBookingStatus.completed] },
+  },
+};
+
+/** The first instant of this calendar month in Ethiopian time (UTC+3). */
+function ethiopianMonthStart(now: Date): Date {
+  return new Date(
+    `${ethiopianDayOf(now).slice(0, 7)}-01T00:00:00.000${ETHIOPIAN_UTC_OFFSET}`,
+  );
 }
 
 /**
@@ -150,8 +202,30 @@ export class BoardingService {
       }),
       this.prisma.trip.count({ where }),
     ]);
+    // Driver app (2026-12-31): paid seats and boarded seats of each trip.
+    const tripIds = rows.map((t) => t.id);
+    const [paid, boarded] = tripIds.length
+      ? await Promise.all([
+          this.prisma.bookingPassenger.groupBy({
+            by: ['tripId'],
+            where: { ...PAID_SEAT, tripId: { in: tripIds } },
+            _count: { _all: true },
+          }),
+          this.prisma.bookingPassenger.groupBy({
+            by: ['tripId'],
+            where: { ...PAID_SEAT, tripId: { in: tripIds }, isBoarded: true },
+            _count: { _all: true },
+          }),
+        ])
+      : [[], []];
+    const countOf = (groups: typeof paid, id: string) =>
+      groups.find((g) => g.tripId === id)?._count._all ?? 0;
     return buildPaginatedResponse(
-      rows.map(tripSummary),
+      rows.map((trip) => ({
+        ...tripSummary(trip),
+        passengers: countOf(paid, trip.id),
+        boarded: countOf(boarded, trip.id),
+      })),
       totalItems,
       page,
       limit,
@@ -159,8 +233,179 @@ export class BoardingService {
   }
 
   /**
-   * The paid seats of the trip: name, seat, booking type, booker of a proxy
-   * booking, the ticket number's last two digits and the boarding state.
+   * The driver app's schedule (decisions 2026-12-31): the crew member's trips
+   * of every status departing on Ethiopian days `from`..`to` (at most 31),
+   * with paid and boarded seats, soonest first.
+   */
+  async schedule(actor: CrewActor, from: string, to: string) {
+    const fromDay = ethiopianDayFrom(from);
+    const toDay = ethiopianDayFrom(to);
+    if (!fromDay || !toDay || fromDay !== from || toDay !== to) {
+      throw new BadRequestException(
+        'Give from and to as real dates (YYYY-MM-DD).',
+      );
+    }
+    const range = ethiopianDayRange(fromDay, toDay);
+    const days = (range.lte.getTime() + 1 - range.gte.getTime()) / 86_400_000;
+    if (days < 1 || days > SCHEDULE_MAX_DAYS) {
+      throw new BadRequestException(
+        `The schedule covers 1 to ${SCHEDULE_MAX_DAYS} days, from before to.`,
+      );
+    }
+    const rows = await this.prisma.trip.findMany({
+      where: {
+        companyId: actor.companyId ?? '',
+        departureTime: range,
+        OR: [
+          { driver: { userId: actor.userId ?? '' } },
+          { conductorId: actor.userId ?? '' },
+        ],
+      },
+      select: crewTripSelect,
+      orderBy: [{ departureTime: 'asc' }, { id: 'asc' }],
+      take: SCHEDULE_MAX_TRIPS,
+    });
+    const tripIds = rows.map((t) => t.id);
+    const [paid, boarded] = tripIds.length
+      ? await Promise.all([
+          this.prisma.bookingPassenger.groupBy({
+            by: ['tripId'],
+            where: { ...PAID_SEAT, tripId: { in: tripIds } },
+            _count: { _all: true },
+          }),
+          this.prisma.bookingPassenger.groupBy({
+            by: ['tripId'],
+            where: { ...PAID_SEAT, tripId: { in: tripIds }, isBoarded: true },
+            _count: { _all: true },
+          }),
+        ])
+      : [[], []];
+    const countOf = (groups: typeof paid, id: string) =>
+      groups.find((g) => g.tripId === id)?._count._all ?? 0;
+    return {
+      from: fromDay,
+      to: toDay,
+      data: rows.map((trip) => ({
+        ...tripSummary(trip),
+        completedAt: trip.completedAt,
+        passengers: countOf(paid, trip.id),
+        boarded: countOf(boarded, trip.id),
+      })),
+    };
+  }
+
+  /**
+   * The driver app's dashboard (decisions 2026-12-31): the crew member's
+   * completed trips and boarded passengers, in total and this month (Ethiopian
+   * calendar month boundaries, UTC+3), and a driver's duty status as the
+   * company set it (read-only here).
+   */
+  async dashboard(actor: CrewActor, now = new Date()) {
+    const mine: Prisma.TripWhereInput = {
+      companyId: actor.companyId ?? '',
+      status: DbTripStatus.completed,
+      OR: [
+        { driver: { userId: actor.userId ?? '' } },
+        { conductorId: actor.userId ?? '' },
+      ],
+    };
+    const monthStart = ethiopianMonthStart(now);
+    const thisMonth: Prisma.TripWhereInput = {
+      ...mine,
+      completedAt: { gte: monthStart },
+    };
+    const boardedOn = (trip: Prisma.TripWhereInput) =>
+      this.prisma.bookingPassenger.count({
+        where: { ...PAID_SEAT, isBoarded: true, trip },
+      });
+    const [
+      totalTrips,
+      tripsThisMonth,
+      passengersServed,
+      passengersThisMonth,
+      driver,
+      assignment,
+    ] = await Promise.all([
+      this.prisma.trip.count({ where: mine }),
+      this.prisma.trip.count({ where: thisMonth }),
+      boardedOn(mine),
+      boardedOn(thisMonth),
+      actor.role === (ROLE.DRIVER as string)
+        ? this.prisma.driver.findUnique({
+            where: { userId: actor.userId ?? '' },
+            select: { status: true },
+          })
+        : Promise.resolve(null),
+      // The same bus /auth/me shows: a driver's assigned bus, a conductor's next trip's.
+      staffAssignment(
+        this.prisma,
+        { id: actor.userId ?? '', role: actor.role ?? '' },
+        now,
+      ),
+    ]);
+    const bus = assignment.assignedBus;
+    return {
+      assignedBus: bus
+        ? { busNumber: bus.busNumber, plateNumber: bus.plateNumber }
+        : null,
+      totalTrips,
+      tripsThisMonth,
+      passengersServed,
+      passengersThisMonth,
+      dutyStatus: driver?.status ?? null,
+    };
+  }
+
+  /**
+   * "Start departure" (decisions 2026-12-31): records when the open trip
+   * actually left, once. The crew must do this before marking it arrived.
+   */
+  async departTrip(actor: CrewActor, tripId: string) {
+    const trip = await this.findCrewTrip(actor, tripId);
+    if (!OPEN_TRIP_STATUSES.includes(trip.status)) {
+      throw new ConflictException(
+        trip.status === DbTripStatus.completed
+          ? 'The trip is already completed.'
+          : 'The trip was cancelled.',
+      );
+    }
+    if (trip.departedAt) {
+      throw new ConflictException('The trip has already departed.');
+    }
+
+    const now = new Date();
+    await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.trip.updateMany({
+        where: {
+          id: tripId,
+          status: { in: OPEN_TRIP_STATUSES },
+          departedAt: null,
+        },
+        data: { departedAt: now, departedById: actor.userId ?? null },
+      });
+      if (updated.count !== 1) {
+        throw new ConflictException('The trip has already departed.');
+      }
+      await recordAudit(tx, {
+        actor,
+        action: 'trip.departed',
+        entityType: 'trip',
+        entityId: tripId,
+        companyId: trip.companyId,
+        details: {
+          minutesAfterSchedule: Math.round(
+            (now.getTime() - trip.departureTime.getTime()) / 60_000,
+          ),
+        },
+      });
+    });
+    return { tripId, departedAt: now };
+  }
+
+  /**
+   * The paid seats of the trip: name, phone, booking reference, seat, booking
+   * type, booker of a proxy booking, the ticket number's last two digits and
+   * the boarding state.
    */
   async getManifest(
     actor: CrewActor,
@@ -200,6 +445,10 @@ export class BoardingService {
         sorted.slice(skip, skip + take).map((seat) => ({
           seat: seat.seatNumber,
           passengerName: seat.passenger.fullName,
+          // Driver app (user decision 2026-12-31): the full phone, to call a
+          // late passenger, and the booking reference, for search.
+          phone: seat.passenger.phoneNumber,
+          bookingReference: seat.booking.bookingReference,
           bookingType: seat.booking.bookingType,
           bookedBy: this.bookedBy(seat),
           ticketNumber: maskTicketNumber(seat.ticketNumber),
@@ -296,6 +545,16 @@ export class BoardingService {
     }
     if (trip.departureTime.getTime() > Date.now()) {
       throw new ConflictException('The trip has not departed yet.');
+    }
+    // Decision 2026-12-31: the crew starts the departure first; a company
+    // admin may still complete the trip from the web portal without it.
+    if (
+      actor.role !== (ROLE.COMPANY_ADMIN as string) &&
+      trip.departedAt === null
+    ) {
+      throw new ConflictException(
+        'Start the departure before marking the trip arrived.',
+      );
     }
 
     let outbox: OutboxItem[] = [];
@@ -544,6 +803,9 @@ export class BoardingService {
     return {
       seat: seat.seatNumber,
       passengerName: seat.passenger.fullName,
+      // Driver app (user decision 2026-12-31): as on the manifest.
+      phone: seat.passenger.phoneNumber,
+      bookingReference: seat.booking.bookingReference,
       bookingType: seat.booking.bookingType,
       bookedBy: this.bookedBy(seat),
       boarded: seat.isBoarded,

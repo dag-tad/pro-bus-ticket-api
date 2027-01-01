@@ -89,8 +89,36 @@ export class SalesCancelRequestDto {
   reference: string;
 }
 
-/** Step 2: the code the booker received, and optionally the seats. */
+/**
+ * Why a sales person cancels (mobile Cancel Booking design, user decision
+ * 2027-01-01). Stored in words on the booking and refund, as a code in the
+ * audit log.
+ */
+export const SALES_CANCELLATION_REASONS = {
+  counter_request: 'Passenger requested at counter',
+  schedule_delay: 'Departure schedule delay',
+  duplicate_ticket: 'Duplicate ticket issued',
+  emergency: 'Medical or travel emergency',
+} as const;
+
+export type SalesCancellationReasonCode =
+  keyof typeof SALES_CANCELLATION_REASONS;
+
+/** Step 2: the code the booker received, and optionally the seats and the reason. */
 export class SalesCancelConfirmDto extends SalesCancelRequestDto {
+  @ApiProperty({
+    description:
+      'Why the sales person cancels (the mobile app always sends one; optional for older clients)',
+    required: false,
+    enum: Object.keys(SALES_CANCELLATION_REASONS),
+    example: 'counter_request',
+  })
+  @IsOptional()
+  @IsIn(Object.keys(SALES_CANCELLATION_REASONS), {
+    message: `reason must be one of: ${Object.keys(SALES_CANCELLATION_REASONS).join(', ')}`,
+  })
+  reason?: SalesCancellationReasonCode;
+
   @ApiProperty({
     description: 'The code the booker received by SMS',
     example: '123456',
@@ -187,6 +215,19 @@ export class SalesCancelQuoteQueryDto {
   @IsNotEmpty()
   @MaxLength(20)
   reference: string;
+
+  @ApiProperty({
+    required: false,
+    description:
+      'The seats to quote, separated by commas; omitted means every remaining seat',
+    example: '12,13',
+  })
+  @IsOptional()
+  @IsString()
+  @Matches(/^[^,]+(,[^,]+){0,9}$/, {
+    message: 'seats must be seat numbers separated by commas',
+  })
+  seats?: string;
 }
 
 export class SalesPageQueryDto {

@@ -2681,8 +2681,9 @@ describe('AuthService getMe: the profile page extras', () => {
         (${p.termB}::uuid, 'Adama Main', true, ${p.cityB}::uuid, ${day(1)}, ${day(1)})`;
     await prisma.$executeRaw`
       INSERT INTO bus_models (id, model, manufacturer, "yearOfManufacture", "totalSeats",
-                              enabled, "createdById", "createdAt", "updatedAt")
-      VALUES (${p.model}::uuid, 'ZK6122', 'Yutong', 2022, 49, true, ${ids.admin}::uuid,
+                              class, amenities, enabled, "createdById", "createdAt", "updatedAt")
+      VALUES (${p.model}::uuid, 'ZK6122', 'Yutong', 2022, 49, 'vip'::bus_models_class_enum,
+              '{"ac":true,"wifi":true,"tv":false}'::json, true, ${ids.admin}::uuid,
               ${day(1)}, ${day(1)})`;
     for (const [id, plate, num] of [
       [p.busOld, 'PF-OLD', 'B-1'],
@@ -2767,9 +2768,13 @@ describe('AuthService getMe: the profile page extras', () => {
     expect(me.assignedBus).toEqual({
       busNumber: 'B-2',
       plateNumber: 'PF-NOW',
+      status: 'active',
       manufacturer: 'Yutong',
       model: 'ZK6122',
       totalSeats: 49,
+      // mobile driver profile (2027-01-01): class and the amenities that are on
+      busClass: 'vip',
+      amenities: ['ac', 'wifi'],
       trip: null,
     });
   });

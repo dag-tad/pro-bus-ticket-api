@@ -463,6 +463,50 @@ describe('ticket resend', () => {
       await errorOf(() => s.resendForGuest(CONTACT, bookings.group, '1')),
     ).toMatchObject({ status: 429 });
   });
+
+  it('the seller resends a sale they made, on their company only; audit-logged', async () => {
+    for (const key of redis.store.keys()) {
+      if (key.includes('ticket-resend')) redis.store.delete(key);
+    }
+    // The group booking as a counter sale by ids.booker (any user will do).
+    await prisma.$executeRaw`UPDATE bookings SET "createdById" = ${ids.booker}::uuid
+                             WHERE "bookingReference" = ${bookings.group}`;
+    const seller = {
+      userId: ids.booker,
+      companyId: ids.company,
+      role: 'SALES',
+    };
+    expect((await s.resendForSeller(seller, bookings.group, '2')).sentTo).toBe(
+      RIDER,
+    );
+    const entry = await prisma.auditLog.findFirst({
+      where: { action: 'booking.ticket_resent', actorId: ids.booker },
+    });
+    expect(entry).toMatchObject({
+      entityType: 'booking',
+      companyId: ids.company,
+      details: { seat: '2' },
+    });
+    // Another seller, or another company: not theirs.
+    expect(
+      await errorOf(() =>
+        s.resendForSeller(
+          { ...seller, userId: randomUUID() },
+          bookings.group,
+          '1',
+        ),
+      ),
+    ).toMatchObject({ status: 404 });
+    expect(
+      await errorOf(() =>
+        s.resendForSeller(
+          { ...seller, companyId: randomUUID() },
+          bookings.group,
+          '1',
+        ),
+      ),
+    ).toMatchObject({ status: 404 });
+  });
 });
 
 describe('passenger profile (decisions 2026-12-31)', () => {

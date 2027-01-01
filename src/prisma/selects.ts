@@ -2,7 +2,14 @@ import { Prisma } from '../generated/prisma/client';
 import { formatDecimal } from './decimal';
 import { regionFromPrisma } from './region';
 import { REGION } from '../enums/region.enum';
-import { DriverStatus, Gender, Realm, Role } from '../generated/prisma/enums';
+import {
+  BusClass,
+  BusStatus,
+  DriverStatus,
+  Gender,
+  Realm,
+  Role,
+} from '../generated/prisma/enums';
 
 /**
  * Field selections that reproduce what the TypeORM entities returned. TypeORM only
@@ -78,11 +85,20 @@ export interface UserCompanyDetail {
   companyCity?: string;
 }
 
-/** A bus as the profile shows it: number, plate and model. */
+/** A bus as the profile shows it: number, plate, status and model. */
 export const profileBusSelect = {
   busNumber: true,
   plateNumber: true,
-  model: { select: { manufacturer: true, model: true, totalSeats: true } },
+  status: true,
+  model: {
+    select: {
+      manufacturer: true,
+      model: true,
+      totalSeats: true,
+      class: true,
+      amenities: true,
+    },
+  },
 } satisfies Prisma.BusSelect;
 
 type ProfileBusRow = Prisma.BusGetPayload<{ select: typeof profileBusSelect }>;
@@ -90,18 +106,34 @@ type ProfileBusRow = Prisma.BusGetPayload<{ select: typeof profileBusSelect }>;
 export interface ProfileBus {
   busNumber: string;
   plateNumber: string;
+  /** active, maintenance, retired or inactive (mobile driver profile, 2027-01-01). */
+  status: BusStatus;
   manufacturer: string;
   model: string;
   totalSeats: number;
+  busClass: BusClass | null;
+  /** The bus model's amenities that are on: tv, wifi, ac, … */
+  amenities: string[];
+}
+
+/** The keys of a bus model's amenities JSON ({ tv: true, wifi: false, … }) that are true. */
+function amenitiesOn(value: Prisma.JsonValue | null): string[] {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
+  return Object.entries(value)
+    .filter(([, on]) => on === true)
+    .map(([key]) => key);
 }
 
 export function toProfileBus(bus: ProfileBusRow): ProfileBus {
   return {
     busNumber: bus.busNumber,
     plateNumber: bus.plateNumber,
+    status: bus.status,
     manufacturer: bus.model.manufacturer,
     model: bus.model.model,
     totalSeats: bus.model.totalSeats,
+    busClass: bus.model.class,
+    amenities: amenitiesOn(bus.model.amenities),
   };
 }
 

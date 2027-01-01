@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  HttpCode,
   Param,
   Post,
   Query,
@@ -25,6 +26,8 @@ import {
   SalesTicketLookupQueryDto,
   SalesTripQueryDto,
 } from 'src/dto/sales.dto';
+import { ResendTicketDto } from 'src/dto/guest-bookings.dto';
+import { PassengerBookingsService } from './passenger-bookings.service';
 import { SalesService } from './sales.service';
 import { SalesShiftService } from './sales-shift.service';
 import type { SalesActor } from './sales.service';
@@ -39,6 +42,7 @@ export class SalesController {
   constructor(
     private readonly sales: SalesService,
     private readonly shifts: SalesShiftService,
+    private readonly passengerBookings: PassengerBookingsService,
   ) {}
 
   @Get('trips')
@@ -71,7 +75,13 @@ export class SalesController {
     @CurrentUser() actor: SalesActor,
     @Query() query: SalesCancelQuoteQueryDto,
   ) {
-    return { data: await this.sales.quoteCancellation(actor, query.reference) };
+    return {
+      data: await this.sales.quoteCancellation(
+        actor,
+        query.reference,
+        query.seats?.split(',').map((s) => s.trim()),
+      ),
+    };
   }
 
   @Get('shift')
@@ -121,6 +131,7 @@ export class SalesController {
       body.reference,
       body.otp,
       body.seats,
+      body.reason,
     );
   }
 
@@ -155,6 +166,27 @@ export class SalesController {
     @Param('reference') reference: string,
   ) {
     return { data: await this.sales.getMyBooking(actor, reference) };
+  }
+
+  @Post('bookings/:reference/resend')
+  @HttpCode(200)
+  @ApiOperation({
+    summary:
+      "Send a seat's ticket SMS again, for a paid sale the sales person made (10-minute cooldown, 3 a day)",
+  })
+  async resendTicket(
+    @CurrentUser() actor: SalesActor,
+    @Param('reference') reference: string,
+    @Body() body: ResendTicketDto,
+  ) {
+    const seller = this.sales.seller(actor);
+    return {
+      data: await this.passengerBookings.resendForSeller(
+        { ...seller, role: actor.role },
+        reference,
+        body.seat,
+      ),
+    };
   }
 
   @Get('tickets/lookup')

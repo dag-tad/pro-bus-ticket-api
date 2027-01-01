@@ -64,3 +64,19 @@ export class BoardingPageQueryDto {
   @Max(100)
   limit?: number = 100;
 }
+
+/**
+ * The driver app's schedule (decisions 2026-12-31): Ethiopian calendar days
+ * `from`..`to` (YYYY-MM-DD, inclusive), at most 31 days.
+ */
+export class BoardingScheduleQueryDto {
+  @ApiProperty({ example: '2026-12-28' })
+  @IsString()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'from must be YYYY-MM-DD' })
+  from!: string;
+
+  @ApiProperty({ example: '2027-01-03' })
+  @IsString()
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, { message: 'to must be YYYY-MM-DD' })
+  to!: string;
+}

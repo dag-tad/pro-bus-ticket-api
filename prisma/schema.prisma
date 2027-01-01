@@ -764,6 +764,9 @@ model Trip {
   arrivalTime              DateTime                 @db.Timestamptz(6)
   /// F30: the conductor the company admin assigned to the trip.
   conductorId              String?                  @db.Uuid
+  /// Driver app (2026-12-31): when the crew started the departure ("Start departure"), and who.
+  departedAt               DateTime?                @db.Timestamptz(6)
+  departedById             String?                  @db.Uuid
   completedAt              DateTime?                @db.Timestamptz(6)
   completedById            String?                  @db.Uuid
   /// F40: when, by whom and why the company cancelled the trip.
@@ -789,6 +792,7 @@ model Trip {
   originTerminal           Terminal                 @relation("TripOriginTerminal", fields: [originTerminalId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_eaee6e71cfe37fde5f7f31a37e9")
   driver                   Driver                   @relation(fields: [driverId, companyId], references: [id, companyId], onDelete: NoAction, onUpdate: NoAction, map: "FK_trips_driver_company")
   conductor                User?                    @relation("TripConductor", fields: [conductorId, companyId], references: [id, companyId], onDelete: NoAction, onUpdate: NoAction, map: "FK_trips_conductor_company")
+  departedBy               User?                    @relation("TripDepartedBy", fields: [departedById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_trips_departedById")
   completedBy              User?                    @relation("TripCompletedBy", fields: [completedById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_trips_completedById")
   cancelledBy              User?                    @relation("TripCancelledBy", fields: [cancelledById], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_trips_cancelledById")
 
@@ -860,6 +864,7 @@ model User {
   createdUsers        User[]               @relation("UserCreatedBy")
   boardedPassengers   BookingPassenger[]   @relation("BookingPassengerBoardedBy")
   conductedTrips      Trip[]               @relation("TripConductor")
+  departedTrips       Trip[]               @relation("TripDepartedBy")
   completedTrips      Trip[]               @relation("TripCompletedBy")
   cancelledTrips      Trip[]               @relation("TripCancelledBy")
   company             TransportCompany?    @relation("UserCompany", fields: [companyId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "FK_6f9395c9037632a31107c8a9e58")

@@ -3249,18 +3249,64 @@ describe('F30: boarding by QR token or ticket number; crew access; trip completi
     expect((await b.listCrewTrips(idle, {})).data).toEqual([]);
   });
 
+  it('the schedule lists the crew member’s trips of every status for a range of Ethiopian days (decisions 2026-12-31)', async () => {
+    const day = (offsetDays: number) =>
+      ethiopianDayOf(new Date(Date.now() + offsetDays * 24 * hour));
+    const week = await b.schedule(cond, day(-1), day(1));
+    expect(week).toMatchObject({ from: day(-1), to: day(1) });
+    expect(week.data.map((t) => t.id).sort()).toEqual(
+      [trips.soon, trips.departed, trips.old].sort(),
+    );
+    // Soonest first, with counts and the completion time.
+    const times = week.data.map((t) => t.departureTime.getTime());
+    expect(times).toEqual([...times].sort((x, y) => x - y));
+    expect(week.data[0]).toHaveProperty('passengers');
+    expect(week.data[0]).toHaveProperty('boarded');
+    expect(week.data[0]).toHaveProperty('completedAt');
+    // Another crew member, another company's trips or days outside: none.
+    expect((await b.schedule(idle, day(-1), day(1))).data).toEqual([]);
+    expect((await b.schedule(cond, day(5), day(6))).data).toEqual([]);
+
+    const badRequest = { status: 400 };
+    for (const [from, to] of [
+      [day(1), day(-1)],
+      [day(0), day(31)],
+      ['2026-02-30', '2026-03-01'],
+      ['yesterday', day(0)],
+    ]) {
+      expect(await failure(() => b.schedule(cond, from, to))).toMatchObject(
+        badRequest,
+      );
+    }
+  });
+
   it('the manifest lists paid seats with the last two digits of each ticket number', async () => {
     const manifest = await b.getManifest(cond, trips.soon, {});
     const seat1 = await prisma.bookingPassenger.findFirstOrThrow({
       where: { tripId: trips.soon, seatNumber: '1' },
-      include: { booking: true },
+      include: { booking: true, passenger: true },
     });
     expect(manifest.passengers).toBe(1);
     expect(manifest.boarded).toBe(0);
+    // Driver app (2026-12-31): the trip list carries the same counts.
+    const listed = (await b.listCrewTrips(cond, {})).data.find(
+      (t) => t.id === trips.soon,
+    );
+    expect(listed).toMatchObject({
+      passengers: 1,
+      boarded: 0,
+      departedAt: null,
+    });
+    expect(listed).toHaveProperty('totalSeats');
+    expect(listed).toHaveProperty('busModel');
+    expect(listed).toHaveProperty('originTerminal');
     expect(manifest.data).toEqual([
       {
         seat: '1',
         passengerName: 'Rita Crew',
+        // Driver app (user decision 2026-12-31): full phone and reference.
+        phone: seat1.passenger.phoneNumber,
+        bookingReference: seat1.booking.bookingReference,
         bookingType: seat1.booking.bookingType,
         bookedBy:
           seat1.booking.bookingType === 'proxy'
@@ -3302,6 +3348,9 @@ describe('F30: boarding by QR token or ticket number; crew access; trip completi
       canBoard: true,
       reason: null,
     });
+    // Driver app (user decision 2026-12-31): phone and reference, as listed.
+    expect(check.bookingReference).toBe(booking.bookingReference);
+    expect(check.phone).toMatch(/978000302$/);
     expect(
       (
         await prisma.bookingPassenger.findUniqueOrThrow({
@@ -3514,7 +3563,51 @@ describe('F30: boarding by QR token or ticket number; crew access; trip completi
       message: 'Trip not found.',
     });
 
+    // Decision 2026-12-31: the crew starts the departure first, once.
+    expect(await failure(() => b.completeTrip(driver, trips.departed))).toEqual(
+      {
+        status: 409,
+        message: 'Start the departure before marking the trip arrived.',
+      },
+    );
+    expect(await failure(() => b.departTrip(idle, trips.departed))).toEqual({
+      status: 404,
+      message: 'Trip not found.',
+    });
+    const departed = await b.departTrip(driver, trips.departed);
+    expect(departed).toMatchObject({ tripId: trips.departed });
+    expect(await failure(() => b.departTrip(cond, trips.departed))).toEqual({
+      status: 409,
+      message: 'The trip has already departed.',
+    });
+    expect(
+      await prisma.trip.findUniqueOrThrow({
+        where: { id: trips.departed },
+        select: { departedAt: true, departedById: true },
+      }),
+    ).toEqual({
+      departedAt: departed.departedAt,
+      departedById: ids.userDriver,
+    });
+    expect(
+      await prisma.auditLog.count({
+        where: { entityId: trips.departed, action: 'trip.departed' },
+      }),
+    ).toBe(1);
+
+    const before = await b.dashboard(driver);
+    const condBefore = await b.dashboard(cond);
     const done = await b.completeTrip(driver, trips.departed);
+    // The driver app's counts: one more trip, its boarded passengers.
+    expect(await b.dashboard(driver)).toMatchObject({
+      totalTrips: before.totalTrips + 1,
+      tripsThisMonth: before.tripsThisMonth + 1,
+      passengersServed: before.passengersServed + 3,
+      passengersThisMonth: before.passengersThisMonth + 3,
+    });
+    expect((await b.dashboard(cond)).totalTrips).toBe(
+      condBefore.totalTrips + 1,
+    );
     // F45: its rating prompts are sent after commit.
     await new Promise((resolve) => setTimeout(resolve, 50));
     mockedSendSMS.mockClear();
@@ -3868,6 +3961,20 @@ describe('F31: sales staff sell their company trips, by StarPay or cash', () => 
       availableSeats: 3,
       totalSeats: 6,
     });
+    // Mobile sales dashboard (2027-01-01): the coach class (or null).
+    expect(onDay.data.find((t) => t.id === trips.mine)).toHaveProperty(
+      'busClass',
+    );
+    // Mobile trips page (2027-01-01): terminals, and a delay only when delayed.
+    const mine = onDay.data.find((t) => t.id === trips.mine);
+    expect(typeof mine?.originTerminal).toBe('string');
+    expect(typeof mine?.destinationTerminal).toBe('string');
+    for (const trip of onDay.data) {
+      if (trip.status !== 'delayed') {
+        expect(trip.delayMinutes).toBeNull();
+        expect(trip.delayReason).toBeNull();
+      }
+    }
     expect(
       (
         await sales.listTrips(asSeller, {
@@ -3909,7 +4016,22 @@ describe('F31: sales staff sell their company trips, by StarPay or cash', () => 
 
     const ref = mine.data[1].bookingReference;
     const one = await sales.getMyBooking(asSeller, ref.toLowerCase());
-    expect(one).toEqual(mine.data[1]);
+    // The detail adds each seat's QR token (mobile sales checkout, 2027-01-01).
+    expect(one).toEqual({
+      ...mine.data[1],
+      passengers: mine.data[1].passengers.map((p, i) => ({
+        ...p,
+        qrToken: one.passengers[i].qrToken,
+      })),
+    });
+    expect(one.passengers.map((p) => p.qrToken)).toEqual(
+      one.status === 'confirmed'
+        ? [
+            expect.stringMatching(/^[0-9a-f]{64}$/),
+            expect.stringMatching(/^[0-9a-f]{64}$/),
+          ]
+        : [null, null],
+    );
     expect(one.passengers.map((p) => p.ticketNumber)).toEqual([
       expect.stringMatching(/^\d{6}$/),
       expect.stringMatching(/^\d{6}$/),
@@ -4108,9 +4230,48 @@ describe('F31: sales staff sell their company trips, by StarPay or cash', () => 
       '0978000401',
       `Selam Bus staff asked to cancel your booking ${ref}. If you agree, give them this code: ${code}. It expires in 5 minutes.`,
     ]);
+    // Staff-initiated: the code request is audit-logged, without the phone or code.
+    const requested = await prisma.auditLog.findMany({
+      where: {
+        action: 'booking.cancel_code_requested',
+        entityId: starpaySale.id,
+      },
+      select: {
+        actorId: true,
+        actorRole: true,
+        companyId: true,
+        entityType: true,
+        details: true,
+      },
+    });
+    expect(requested).toEqual([
+      {
+        actorId: seller,
+        actorRole: 'SALES',
+        companyId: ids.company1,
+        entityType: 'booking',
+        details: { channel: 'sales' },
+      },
+    ]);
+    expect(JSON.stringify(requested)).not.toContain(code);
+    // the preview of the chosen seat only
+    const seatQuote = await sales.quoteCancellation(asSeller, ref, ['2']);
+    expect(seatQuote).toMatchObject({ cancellable: true, seats: ['2'] });
+    expect(
+      (await sales.quoteCancellation(asSeller, ref, ['99'])).cancellable,
+    ).toBe(false);
     expect(
       await failure(() => sales.requestCancellationCode(asSeller, ref)),
     ).toMatchObject({ status: 429 });
+    // a refused request (cooldown) is not logged again
+    expect(
+      await prisma.auditLog.count({
+        where: {
+          action: 'booking.cancel_code_requested',
+          entityId: starpaySale.id,
+        },
+      }),
+    ).toBe(1);
     expect(
       await failure(() =>
         sales.confirmCancellation(asSeller2, ref, code, ['2']),
@@ -4174,7 +4335,15 @@ describe('F31: sales staff sell their company trips, by StarPay or cash', () => 
     ]);
     expect(to).toBe('0978000499');
     const code = /code: (\d{6})\./.exec(message)![1];
-    expect(await sales.confirmCancellation(asSeller, ref, code)).toMatchObject({
+    expect(
+      await sales.confirmCancellation(
+        asSeller,
+        ref,
+        code,
+        undefined,
+        'duplicate_ticket',
+      ),
+    ).toMatchObject({
       bookingStatus: 'cancelled',
       cancelledSeats: ['4'],
     });
@@ -4186,8 +4355,19 @@ describe('F31: sales staff sell their company trips, by StarPay or cash', () => 
     ).toEqual({
       status: 'cancelled',
       cancellationReason:
-        "Cancelled by company sales staff with the booker's code",
+        "Cancelled by company sales staff with the booker's code: Duplicate ticket issued",
       createdById: null,
+    });
+    // The seller's reason, as a code, with the seller as the actor.
+    expect(
+      await prisma.auditLog.findFirstOrThrow({
+        where: { entityId: online.booking.id, action: 'booking.cancelled' },
+        select: { actorId: true, actorRole: true, details: true },
+      }),
+    ).toMatchObject({
+      actorId: seller,
+      actorRole: 'SALES',
+      details: { channel: 'sales', reason: 'duplicate_ticket' },
     });
     expect(
       await failure(() => sales.requestCancellationCode(asSeller, ref)),
@@ -7126,6 +7306,7 @@ describe('F45: rating prompts on trip completion; ratings, replies and hiding (F
   it('completing the trip asks each boarded passenger once, by SMS; a proxy booker is never asked', async () => {
     delete process.env.RATING_URL;
     mockedSendSMS.mockClear();
+    await boarding.departTrip(driver, trip);
     const done = await boarding.completeTrip(driver, trip);
     expect(done).toMatchObject({ boarded: 5, notBoarded: 1, ratingPrompts: 3 });
     await new Promise((resolve) => setTimeout(resolve, 50));

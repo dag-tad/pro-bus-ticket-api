@@ -20,7 +20,11 @@ import {
   ethiopianDayRange,
 } from 'src/common/ethiopian-time';
 import { phoneSpellings } from 'src/common/ethiopian-phone';
-import { SalesBookingDto } from 'src/dto/sales.dto';
+import {
+  SalesBookingDto,
+  type SalesCancellationReasonCode,
+} from 'src/dto/sales.dto';
+import { activeQrToken } from './boarding-token';
 import { BOOKING_REFERENCE_PATTERN } from './booking-reference';
 import { BookingService, gatewayOf } from './booking.service';
 import { BookingCancellationService } from './booking-cancellation.service';
@@ -140,7 +144,7 @@ export class SalesService {
   ) {}
 
   /** The sales person and their company; a sales user without one is 403. */
-  private seller(actor: SalesActor) {
+  seller(actor: SalesActor) {
     if (!actor.userId || !actor.companyId) {
       throw new ForbiddenException('Your account is not linked to a company.');
     }
@@ -190,9 +194,19 @@ export class SalesService {
           baseFare: true,
           totalSeats: true,
           availableSeats: true,
+          delayMinutes: true,
+          delayReason: true,
           originCity: { select: { cityName: true } },
           destinationCity: { select: { cityName: true } },
-          bus: { select: { plateNumber: true, busNumber: true } },
+          originTerminal: { select: { name: true } },
+          destinationTerminal: { select: { name: true } },
+          bus: {
+            select: {
+              plateNumber: true,
+              busNumber: true,
+              model: { select: { class: true } },
+            },
+          },
         },
         orderBy: [{ departureTime: 'asc' }, { id: 'asc' }],
         ...toSkipTake(page, limit),
@@ -212,6 +226,13 @@ export class SalesService {
         availableSeats: trip.availableSeats,
         plateNumber: trip.bus.plateNumber,
         busNumber: trip.bus.busNumber,
+        // Mobile sales dashboard (2027-01-01): the coach class for its filter.
+        busClass: trip.bus.model.class,
+        // Mobile trips page (2027-01-01): terminals and the announced delay.
+        originTerminal: trip.originTerminal.name,
+        destinationTerminal: trip.destinationTerminal.name,
+        delayMinutes: trip.status === 'delayed' ? trip.delayMinutes : null,
+        delayReason: trip.status === 'delayed' ? trip.delayReason : null,
       })),
       totalItems,
       page,
@@ -232,16 +253,23 @@ export class SalesService {
 
   /** Step 1 of a sales cancellation (SP05): a code to the booker. */
   /** Before step 1: the booking, its seats and the refund (nothing changed). */
-  async quoteCancellation(actor: SalesActor, reference: string) {
+  /** The refund of cancelling `seats` (every remaining seat when omitted) now. */
+  async quoteCancellation(
+    actor: SalesActor,
+    reference: string,
+    seats?: string[],
+  ) {
     return this.cancellations.quoteSalesCancellation(
       this.seller(actor),
       reference,
+      seats,
     );
   }
 
+  /** Step 1: the code to the booker; audit-logged (user decision 2027-01-01). */
   async requestCancellationCode(actor: SalesActor, reference: string) {
     return this.cancellations.requestSalesCancellationCode(
-      this.seller(actor),
+      { ...this.seller(actor), role: actor.role },
       reference,
     );
   }
@@ -252,12 +280,14 @@ export class SalesService {
     reference: string,
     code: string,
     seats?: string[],
+    reason?: SalesCancellationReasonCode,
   ) {
     return this.cancellations.confirmSalesCancellation(
       this.seller(actor),
       reference,
       code,
       seats,
+      reason,
     );
   }
 
@@ -382,7 +412,28 @@ export class SalesService {
         })
       : null;
     if (!row) throw new NotFoundException('Booking not found.');
-    return formatSalesBooking(row);
+    // Mobile sales checkout (user decision 2027-01-01): each seat's QR for the
+    // customer to scan or photograph, only while it can still be used.
+    const tokens = await this.prisma.bookingPassenger.findMany({
+      where: { bookingId: row.id },
+      select: {
+        seatNumber: true,
+        boardingToken: true,
+        cancelledAt: true,
+        isBoarded: true,
+      },
+    });
+    const qrBySeat = new Map(
+      tokens.map((t) => [t.seatNumber, activeQrToken(row.status, t)]),
+    );
+    const booking = formatSalesBooking(row);
+    return {
+      ...booking,
+      passengers: booking.passengers.map((p) => ({
+        ...p,
+        qrToken: qrBySeat.get(p.seat) ?? null,
+      })),
+    };
   }
 
   /**

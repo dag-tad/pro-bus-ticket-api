@@ -47,6 +47,10 @@ import {
   CANCELLATION_REASONS,
   type CancellationReasonCode,
 } from 'src/dto/cancel-booking.dto';
+import {
+  SALES_CANCELLATION_REASONS,
+  type SalesCancellationReasonCode,
+} from 'src/dto/sales.dto';
 
 const TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 } as const;
 
@@ -110,6 +114,16 @@ export type CancellationResult = {
     collectFrom: string;
   } | null;
 };
+
+/** The words of a cancel reason code: the sales list for sales staff, else the booker's. */
+function reasonLabel(
+  channel: 'account' | 'sms_code' | 'sales',
+  why: string,
+): string | null {
+  const list: Record<string, string> =
+    channel === 'sales' ? SALES_CANCELLATION_REASONS : CANCELLATION_REASONS;
+  return list[why] ?? null;
+}
 
 function money(value: Prisma.Decimal): Prisma.Decimal {
   return value.toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
@@ -739,7 +753,7 @@ export class BookingCancellationService {
    * booking's contact phone. Step 1: the code.
    */
   async requestSalesCancellationCode(
-    seller: { userId: string; companyId: string },
+    seller: { userId: string; companyId: string; role?: string },
     reference: string,
   ): Promise<{ message: string }> {
     const ref = normalizeReference(reference);
@@ -748,6 +762,16 @@ export class BookingCancellationService {
     const booking = await this.findSellerBooking(seller.companyId, ref);
     await this.salesCancelCodes.allowRequest(ref);
     const code = await this.salesCancelCodes.issue(ref);
+    // Staff-initiated (user decision 2027-01-01): who asked the customer for a
+    // cancel code, without the phone or the code.
+    await recordAudit(this.prisma, {
+      actor: { userId: seller.userId, role: seller.role ?? ROLE.SALES },
+      action: 'booking.cancel_code_requested',
+      entityType: 'booking',
+      entityId: booking.id,
+      companyId: seller.companyId,
+      details: { channel: 'sales' },
+    });
     // Never throws (F09); recorded without the code (F44).
     void sendAndLog(
       this.prisma,
@@ -767,6 +791,8 @@ export class BookingCancellationService {
   async quoteSalesCancellation(
     seller: { companyId: string },
     reference: string,
+    // Chosen seats (mobile, 2027-01-01); omitted means every active seat.
+    seats?: string[],
   ): Promise<SalesCancellationPreview> {
     const ref = normalizeReference(reference);
     const booking = await this.prisma.booking.findFirst({
@@ -799,7 +825,10 @@ export class BookingCancellationService {
     if (!booking) {
       throw new NotFoundException('Booking not found.');
     }
-    const quote = await this.quote(booking.id);
+    const quote = await this.quote(
+      booking.id,
+      seats ? [...new Set(seats)] : undefined,
+    );
     // Only a paid booking can be cancelled here (findSellerBooking).
     const notPaid =
       booking.status === DbBookingStatus.pending
@@ -839,16 +868,22 @@ export class BookingCancellationService {
     reference: string,
     code: string,
     seats?: string[],
+    // Why the seller cancels (mobile always sends it; 2027-01-01).
+    why?: SalesCancellationReasonCode,
   ): Promise<CancellationResult> {
     const ref = normalizeReference(reference);
     const booking = await this.findSellerBooking(seller.companyId, ref);
     if (!(await this.salesCancelCodes.consume(ref, code))) {
       throw new UnauthorizedException(INVALID_CODE);
     }
-    return this.cancel(booking.id, seats, 'sales', seller.userId, {
-      userId: seller.userId,
-      role: ROLE.SALES,
-    });
+    return this.cancel(
+      booking.id,
+      seats,
+      'sales',
+      seller.userId,
+      { userId: seller.userId, role: ROLE.SALES },
+      why,
+    );
   }
 
   /**
@@ -1069,15 +1104,17 @@ export class BookingCancellationService {
     cancelledById?: string,
     // F51: who cancelled; null when the booker confirmed with an SMS code
     actor: AuditActor | null = null,
-    // The booker's own reason, optional (My bookings, 2026-12-31)
-    why?: CancellationReasonCode,
+    // The booker's own reason, optional (My bookings, 2026-12-31), or the
+    // sales person's (mobile Cancel Booking, 2027-01-01)
+    why?: CancellationReasonCode | SalesCancellationReasonCode,
   ): Promise<CancellationResult> {
     const notifications: Notification[] = [];
     let outbox: OutboxItem[] = [];
     const who = channel === 'sales' ? CANCELLED_BY_SALES : CANCELLED_BY_BOOKER;
     // "Cancelled by the booker: Change of travel plans", like a trip's
     // "Trip cancelled by the company: <reason>".
-    const reason = why ? `${who}: ${CANCELLATION_REASONS[why]}` : who;
+    const label = why ? reasonLabel(channel, why) : null;
+    const reason = label ? `${who}: ${label}` : who;
 
     const result = await this.prisma.$transaction(async (tx) => {
       const [locked] = await tx.$queryRaw<LockedBooking[]>`
@@ -1183,9 +1220,7 @@ export class BookingCancellationService {
           tx,
           locked,
           BookingStatus.CANCELLED,
-          why
-            ? `${CANCELLED_BY_BOOKER}: ${CANCELLATION_REASONS[why]}`
-            : CANCELLED_BY_BOOKER,
+          label ? `${CANCELLED_BY_BOOKER}: ${label}` : CANCELLED_BY_BOOKER,
           DbPaymentStatus.cancelled,
         );
         await recordAudit(tx, {
